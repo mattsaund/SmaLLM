@@ -36,8 +36,8 @@ mod until;
 pub use constraint::{Constraint, TokenBytes};
 pub use schema::Tags;
 pub(crate) use schema::{
-    ANY_WORD, Builder, Notation, is_word, kind_of, literal, marker, optional, repeat, rule, takes,
-    word,
+    ANY_WORD, Builder, ITEM, NO_TEXTS, Notation, is_word, kind_of, literal, marker, optional,
+    repeat, resolve, rule, takes, word,
 };
 
 use std::collections::{HashMap, HashSet};

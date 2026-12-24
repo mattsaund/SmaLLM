@@ -107,8 +107,9 @@ RWKV World and Inkling. System messages may stand anywhere in a chat. Where a
 template takes one at the start alone, the others are put another way.
 
 **Tool calls.** The server takes OpenAI's `tools` and answers with
-`tool_calls`. How a model writes calls is learned from its template. Whatever
-notation that is, every call is held to the tools there are: their names, the
+`tool_calls`. How a model writes calls is learned from its template, whether that
+is JSON, markers around each argument or elements in elements. Whatever
+notation it is, every call is held to the tools there are: their names, the
 arguments that are required, and the type of each value. Models whose template has
 no tools are told about them in words. A stream sends a call while the model writes
 it.

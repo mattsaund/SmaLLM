@@ -919,8 +919,10 @@ arguments it made up, next to a plain answer, and reads the syntax off the
 difference: JSON objects after a marker, a name and JSON with a marker
 between them, markers around each argument, or calls as Python writes them.
 Writing two calls shows what comes between them, and a value of several lines
-whether its marker stands on a line of its own. gpt-oss, Inkling, Gemma 4 and
-Muse have notations of their own.
+whether its marker stands on a line of its own. Where the marker after a value
+names the argument again, as in MiniMax M3's `<days>3</days>`, lists and objects
+are elements in elements, and `chat/tools/elements.rs` reads those by the tool's
+schema. gpt-oss, Inkling, Gemma 4 and Muse have notations of their own.
 
 While an answer is written, `generate/calls.rs` holds back text that could be
 the beginning of a call. From a call on, nothing is answer any more. The call is
@@ -930,9 +932,10 @@ Inkling and Muse name the tool in the header of a message, and are held from the
 on. A model that has to call a tool finds its call begun at the end of the prompt.
 
 `grammar/schema.rs` writes the values of a schema in each notation: JSON,
-Python's literals, Gemma 4's, and values between markers. A text between markers
-stands as it is, so it may have the marker of its own end in it. It ends where
-another argument or the end of the call follows that marker (`until.rs`). What a
+Python's literals, Gemma 4's, values between markers, and elements. A text
+between markers stands as it is, so it may have the marker of its own end in it.
+It ends where another argument or the end of the call follows that marker
+(`until.rs`). In an element it ends at the tag with the element's name. What a
 tool's schema says that cannot be followed is left open, and the rest of it holds.
 
 A stream sends calls while they are written, which `chat/tools/live.rs` reads

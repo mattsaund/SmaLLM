@@ -359,6 +359,7 @@ pub(super) mod tests {
                 python: false,
                 cdata: false,
                 lines: named == ">",
+                elements: false,
             },
             again,
         }
@@ -376,6 +377,25 @@ pub(super) mod tests {
                 "<tool_call>\n<function=",
             ],
         )
+    }
+
+    /// MiniMax M3's, where every tag has a `mark` before it.
+    pub(in crate::chat::tools) fn elements(mark: &str) -> Syntax {
+        let mut syntax = tagged(
+            &format!("{mark}<tool_call>\n{mark}<invoke name=\""),
+            "\">",
+            &format!("{mark}<"),
+            [">", ">"],
+            [
+                &format!("{mark}</"),
+                &format!("{mark}</invoke>"),
+                &format!("{mark}<invoke name=\""),
+            ],
+        );
+        if let Syntax::Tagged { tags, .. } = &mut syntax {
+            tags.elements = true;
+        }
+        syntax
     }
 
     /// The notations there are, each with the marker of a first call and that
@@ -492,6 +512,12 @@ pub(super) mod tests {
                 "<|tool_call_start|>",
             ),
             (Syntax::Gemma, "<|tool_call>", "<|tool_call>"),
+            (
+                // M3's mark is longer, which random texts would hardly ever write.
+                elements("~"),
+                "~<tool_call>",
+                "\n~<invoke name=\"",
+            ),
         ]
     }
 
@@ -598,7 +624,10 @@ pub(super) mod tests {
                 let begun = begun.unwrap_or_else(|| panic!("{syntax:?} lost {start:?}"));
                 let grammar = begun.grammar.unwrap();
                 let mut read = 0;
-                for _ in 0..100 {
+                for _ in 0..400 {
+                    if read > 20 {
+                        break;
+                    }
                     let rest = random_text(&grammar, &start[begun.at..], &mut next);
                     let Some(rest) = rest.map(|rest| String::from_utf8(rest).unwrap()) else {
                         continue;
@@ -653,6 +682,12 @@ pub(super) mod tests {
             "<tool_call>\n|<function=any",
         ];
         assert_eq!(marks(&qwen_coder()), expected);
+        let expected = [
+            "|~<tool_call>",
+            "~<tool_call>\n|~<invoke name=\"now",
+            "~<tool_call>\n|~<invoke name=\"any",
+        ];
+        assert_eq!(marks(&elements("~")), expected);
         assert_eq!(marks(&of("<call name=")), ["|<call name="]);
         // Where the next line is no tag, the whole marker is needed.
         assert_eq!(marks(&of("Action:\nname=")), ["|Action:\nname="]);
@@ -807,6 +842,40 @@ pub(super) mod tests {
         ] {
             let text = call(name, arguments);
             assert_eq!(takes_call(&qwen, "<tool_call>", &text), good, "{text}");
+        }
+
+        let minimax = elements("~");
+        for (call, good) in [
+            (
+                "run\">~<command>~<item>ls~</item>~<item>-la~</item>~</command>",
+                true,
+            ),
+            (
+                "run\">~<command>~<item>ls~</item>~</command>~<env>~<A>b~</A>~</env>",
+                true,
+            ),
+            // A list is made of items, and this one has one at least.
+            ("run\">~<command>ls -la~</command>", false),
+            ("run\">~<command>~</command>", false),
+            ("run\">~<command>~<item>ls~</command>", false),
+            ("run\">~<command>~<arg>ls~</arg>~</command>", false),
+            ("run\">~<timeout>5~</timeout>", false),
+            ("run\">", false),
+            ("now\">", true),
+            ("now\">~<zone>x~</zone>", false),
+            ("any\">~<whatever>it is~</whatever>", true),
+            // A text ends with its own tag, and may have others in it.
+            (
+                "write\">~<path>a~</path>~<content><b>~</path> 1 < 2~</content>",
+                true,
+            ),
+            ("write\">~<path>a~</path>~<content>b~</path>", false),
+            ("write\">~<path>a~</path>", false),
+            ("run_unit\">~<unit>celsius~</unit>", true),
+            ("run_unit\">~<unit>kelvin~</unit>", false),
+        ] {
+            let text = format!("\n~<invoke name=\"{call}~</invoke>");
+            assert_eq!(takes_call(&minimax, "~<tool_call>", &text), good, "{text}");
         }
 
         let python = Syntax::Python {

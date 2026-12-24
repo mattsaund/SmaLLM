@@ -8,7 +8,8 @@
 //! - A JSON object with the name and the arguments, between two markers, or
 //!   a list of them (Qwen, Llama, Granite, Nemotron).
 //! - The name, a marker and the arguments as JSON (DeepSeek, Mistral, Kimi).
-//! - A marker before the name and each argument (LFM3, Qwen3-Coder, GLM).
+//! - A marker before the name and each argument (LFM3, Qwen3-Coder, GLM), or
+//!   a tag with the name of the argument (MiniMax M3), see `elements.rs`.
 //! - A list of calls as Python writes them (LFM2).
 //! - A notation of its own (Gemma 4).
 //!
@@ -21,6 +22,7 @@
 //! From its marker on, a call is held to the tools there are and to what they
 //! take, see `held.rs`. `live.rs` reads calls while they are written.
 
+mod elements;
 mod held;
 mod live;
 
@@ -32,7 +34,7 @@ pub use live::Live;
 use std::sync::LazyLock;
 
 use super::{Message, Role, ToolCall, Vocabulary};
-use crate::grammar::{ANY_WORD, Tags, is_word, kind_of, takes};
+use crate::grammar::{ANY_WORD, NO_TEXTS, Tags, is_word, kind_of, takes};
 use crate::json::Json;
 
 /// What the calls that syntax is learned from hold.
@@ -109,6 +111,7 @@ static ATEM: LazyLock<Syntax> = LazyLock::new(|| Syntax::Tagged {
         python: false,
         cdata: false,
         lines: false,
+        elements: false,
     },
     again: String::new(),
 });
@@ -320,6 +323,15 @@ impl Syntax {
             let close = marker(end.trim_start().trim_start_matches([')', ']']));
             return (!open.is_empty()).then_some(Syntax::Python { open, close });
         }
+        // Tags that have the names of the arguments.
+        if let Some(mark) = element_mark(after) {
+            return Some(Syntax::of_elements(
+                marker(&turn[..name_at]),
+                after,
+                &up_to_second(name_end - name_at),
+                &mark,
+            ));
+        }
         // From the end of the name to that of the next marker.
         let before_key = marker(&after[..first]);
         let mut keyed = [
@@ -365,6 +377,7 @@ impl Syntax {
                 python: false,
                 cdata: false,
                 lines,
+                elements: false,
             },
             again: again.trim().to_string(),
         };
@@ -379,6 +392,46 @@ impl Syntax {
         let markers = [open, &tags.key, &tags.keyed[0], &tags.value];
         let good = markers.into_iter().all(usable);
         good.then_some(syntax)
+    }
+
+    /// The syntax of calls whose arguments are elements, with `mark` before
+    /// every tag. `open` is what comes before the name of the first, `one` what
+    /// follows it to the end of the answer, and `two` that up to the name of
+    /// another.
+    fn of_elements(open: String, one: &str, two: &str, mark: &str) -> Syntax {
+        // The mark may look like the end of a tag. One character does not.
+        const MARK: &str = "\u{e000}";
+        let swap = |text: &str, from: &str, to: &str| match mark.is_empty() {
+            true => text.trim().to_string(),
+            false => text.trim().replace(from, to),
+        };
+        let after = |text: &str| {
+            let last = format!("{mark}</{}>", PROBE_KEYS[1]);
+            let after = text.split_once(last.as_str()).map(|(_, after)| after);
+            swap(after.unwrap_or_default(), mark, MARK)
+        };
+        let (to_end, to_next_call) = (after(one), after(two));
+        let close = match to_next_call.is_empty() {
+            true => to_end.as_str(),
+            false => same_tags(&to_next_call, &to_end),
+        };
+        let again = to_next_call.get(close.len()..).unwrap_or_default();
+        let named = one.split(&format!("{mark}<{}>", PROBE_KEYS[0])).next();
+        Syntax::Tagged {
+            open,
+            named: named.unwrap_or_default().trim().to_string(),
+            tags: Tags {
+                key: format!("{mark}<"),
+                keyed: [">", ">"].map(str::to_string),
+                value: format!("{mark}</"),
+                close: swap(close, MARK, mark),
+                python: false,
+                cdata: false,
+                lines: false,
+                elements: true,
+            },
+            again: swap(again, MARK, mark),
+        }
     }
 
     /// The syntax of a model whose template shows the tools there are, but
@@ -450,14 +503,18 @@ impl Syntax {
     /// says so as well, a model may leave out the first one.
     pub fn marks(&self, tools: &[Json]) -> Vec<(String, String)> {
         let open = self.open();
-        let line = open.find('\n').filter(|at| open[at + 1..].starts_with('<'));
+        let is_tag = |line: &str| match self {
+            Syntax::Tagged { tags, .. } if tags.elements => line.starts_with(&tags.key),
+            _ => line.starts_with('<'),
+        };
+        let line = open.find('\n').filter(|at| is_tag(&open[at + 1..]));
         let end = line.or(open.find(ANY_WORD)).unwrap_or(open.len());
         let mut marks = vec![(open[..end].to_string(), String::new())];
         if let (Syntax::Tagged { .. }, Some(line)) = (self, open.rfind('\n')) {
             let (missing, line) = open.split_at(line + 1);
             let names = tools.iter().filter_map(name_of);
             let marks_of = names.map(|name| (format!("{line}{name}"), missing.to_string()));
-            marks.extend(marks_of.filter(|_| line.starts_with('<')));
+            marks.extend(marks_of.filter(|_| is_tag(line)));
         }
         marks.retain(|(mark, _)| !mark.is_empty());
         marks
@@ -632,15 +689,24 @@ impl Syntax {
             } => {
                 let mut rest = skip(text, open)?;
                 loop {
-                    let call = Tagged::read(rest, named, tags)?;
-                    let members = call.arguments.iter().map(|&(key, value, _)| {
-                        let value = value_of(tools, call.name, key, plain(value, tags));
-                        (key.to_string(), value)
-                    });
-                    calls.push(new_call(call.name, &Json::Object(members.collect())));
+                    let after = if tags.elements {
+                        let (name, after) = name_before(rest, named)?;
+                        let takes = parameters(tools, name);
+                        let (arguments, after) = elements::read(after, tags, takes, false)?;
+                        calls.push(new_call(name, &Json::parse(&arguments).ok()?));
+                        after
+                    } else {
+                        let call = Tagged::read(rest, named, tags)?;
+                        let members = call.arguments.iter().map(|&(key, value, _)| {
+                            let value = value_of(tools, call.name, key, plain(value, tags));
+                            (key.to_string(), value)
+                        });
+                        calls.push(new_call(call.name, &Json::Object(members.collect())));
+                        call.rest
+                    };
                     // The name of the next one follows its marker, or one that
                     // opens the calls anew.
-                    let after = call.rest.unwrap_or_default();
+                    let after = after.unwrap_or_default();
                     let next = Some(again).filter(|again| !again.is_empty());
                     let next = next.and_then(|again| skip(after, again));
                     match next.or_else(|| skip_anywhere(after, open)) {
@@ -837,6 +903,26 @@ impl<'t> Tagged<'t> {
     }
 }
 
+/// The name that `text` starts with, and what follows it after the marker
+/// `named`. Nothing while that is not whole.
+fn name_before<'t>(text: &'t str, named: &str) -> Option<(&'t str, &'t str)> {
+    let (name, after) = split(text, named)?;
+    Some((name.trim(), after))
+}
+
+/// What stands before every tag of a call, if its arguments are tags with their
+/// names. `call` is what a template writes after the name of [`probe_call`].
+fn element_mark(call: &str) -> Option<String> {
+    let key = PROBE_KEYS[0];
+    let (before, _) = call.split_once(&format!("<{key}>"))?;
+    let (value, _) = call.split_once(&format!("</{key}>"))?;
+    let same = before.chars().rev().zip(value.chars().rev());
+    let mark: Vec<char> = same.take_while(|(a, b)| a == b).map(|(a, _)| a).collect();
+    let mark: String = mark.into_iter().rev().collect();
+    let other = format!("{mark}</{}>", PROBE_KEYS[1]);
+    call.contains(&other).then(|| mark.trim().to_string())
+}
+
 /// What stands around a text with characters that XML has a use for.
 const CDATA: [&str; 2] = ["<![CDATA[", "]]>"];
 
@@ -892,9 +978,14 @@ fn varying(a: &str, b: &str) -> String {
 fn value_of(tools: &[Json], name: &str, key: &str, text: &str) -> Json {
     let schemas = parameters(tools, name);
     let schema = schemas.and_then(|schemas| Some((schemas, schemas.get("properties")?.get(key)?)));
+    scalar(schema, text)
+}
+
+/// A value written as plain text, as what `schema` describes: a part of a
+/// document, which comes first.
+fn scalar(schema: Option<(&Json, &Json)>, text: &str) -> Json {
     let fits = |kind: &str| schema.is_none_or(|(document, schema)| takes(document, schema, kind));
-    let others = ["null", "boolean", "integer", "number", "array", "object"];
-    if fits("string") && !others.into_iter().any(fits) {
+    if fits("string") && !NO_TEXTS.into_iter().any(fits) {
         return Json::string(text);
     }
     // Python's spellings come up as well.

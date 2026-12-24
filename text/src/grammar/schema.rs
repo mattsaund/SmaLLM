@@ -121,7 +121,8 @@ pub(crate) enum Notation {
     Gemma,
     /// Arguments between markers, see [`Tags`].
     Tags,
-    /// One value between those: a text as it is, and anything else in JSON.
+    /// One value between those: a text as it is, and anything else in JSON,
+    /// or in elements.
     Tagged,
 }
 
@@ -143,7 +144,25 @@ pub struct Tags {
     pub cdata: bool,
     /// A value stands on lines of its own, whose ends are none of it.
     pub lines: bool,
+    /// An argument is an element that has its name, `<name>value</name>`, and
+    /// so are the members of an object, and the items of a list as `<item>`.
+    /// The marker `value` is what the tag at the end has before the name, and
+    /// `key` is the same without its slash.
+    pub elements: bool,
 }
+
+/// The name of the elements that a list has.
+pub(crate) const ITEM: &str = "item";
+
+impl Tags {
+    /// The tag at the end of the element `name`.
+    pub fn end_of(&self, name: &str) -> String {
+        format!("{}{name}{}", self.value, self.keyed[0])
+    }
+}
+
+/// The types there are besides texts.
+pub(crate) const NO_TEXTS: [&str; 6] = ["null", "boolean", "integer", "number", "array", "object"];
 
 /// Which values are meant, where the marker before a value tells texts from
 /// others.
@@ -226,6 +245,8 @@ pub(crate) struct Builder {
     document: bool,
     /// How many schemas were read, which may have the same names in them.
     schemas: usize,
+    /// The rules there are of texts in elements.
+    texts: HashSet<String>,
 }
 
 impl Builder {
@@ -237,6 +258,7 @@ impl Builder {
             tags: None,
             document: true,
             schemas: 0,
+            texts: HashSet::new(),
         })
     }
 
@@ -253,7 +275,9 @@ impl Builder {
         if notation == Notation::Gemma {
             until::add(&mut rules, "text", GEMMA_QUOTE, &[], false);
         }
-        if let Some(tags) = &tags {
+        if let Some(tags) = tags.as_ref().filter(|tags| tags.elements) {
+            elements(&mut rules, tags);
+        } else if let Some(tags) = &tags {
             // A text ends before the next argument or the end of the call.
             let next = format!("{}{}", tags.value, tags.key);
             let close = format!("{}{}", tags.value, tags.close);
@@ -270,6 +294,7 @@ impl Builder {
             tags,
             document: false,
             schemas: 0,
+            texts: HashSet::new(),
         })
     }
 
@@ -321,8 +346,72 @@ impl Builder {
     }
 }
 
+/// Adds the rules of elements that a schema says nothing of. Where a value is
+/// not known to be a text, one ends at the first tag, so that it cannot be
+/// taken for the elements of a list or an object.
+fn elements(rules: &mut Rules, tags: &Tags) {
+    until::add(rules, TO_TAG, &tags.key, &[], false);
+    // What an end has after the beginning that all tags have.
+    let slash = tags.value.strip_prefix(tags.key.as_str()).unwrap_or("/");
+    let after = &tags.keyed[0];
+    let any_name = || differing(&[&[]], None);
+    // The end repeats the name only where that is known here.
+    let ends = [
+        ("any end", any_name(), "any value"),
+        ("end of an item", literal(ITEM), "any item"),
+    ];
+    for (end, name, value) in ends {
+        let rest = vec![literal(slash), name, literal(after)];
+        rules.push((end.to_string(), Node::Sequence(rest)));
+        let text = Node::Sequence(vec![rule(TO_TAG), rule(end)]);
+        let nested = [
+            rule("any elements"),
+            rule("gap"),
+            literal(&tags.key),
+            rule(end),
+        ];
+        let nested = Node::Sequence(nested.into_iter().collect());
+        rules.push((value.to_string(), Node::Choice(vec![text, nested])));
+    }
+    let element = |name: Node, value: &str| {
+        let parts = [literal(&tags.key), name, literal(after), rule(value)];
+        Node::Sequence([rule("gap")].into_iter().chain(parts).collect())
+    };
+    // The name of the first one tells a list from an object.
+    let item: Vec<char> = ITEM.chars().collect();
+    let items = repeat(element(literal(ITEM), "any item"), 1, None);
+    let members = Node::Sequence(vec![
+        element(differing(&[&[], &item], None), "any value"),
+        repeat(element(any_name(), "any value"), 0, None),
+    ]);
+    rules.push((
+        "any elements".to_string(),
+        Node::Choice(vec![items, members]),
+    ));
+}
+
+/// The rule of a text up to the first tag, and with what that begins with.
+const TO_TAG: &str = "text to a tag";
+
+/// A value written as elements, the way that MiniMax M3's template does it.
+fn in_elements(value: &Json, tags: &Tags) -> String {
+    let element = |name: &str, value: &Json| {
+        let start = format!("{}{name}{}", tags.key, tags.keyed[0]);
+        format!("{start}{}{}", in_elements(value, tags), tags.end_of(name))
+    };
+    match value {
+        Json::String(text) => text.clone(),
+        Json::Array(items) => items.iter().map(|item| element(ITEM, item)).collect(),
+        Json::Object(members) => {
+            let there = members.iter().filter(|(_, value)| *value != Json::Null);
+            there.map(|(name, value)| element(name, value)).collect()
+        }
+        other => other.to_text(),
+    }
+}
+
 /// What `target`, such as `#/$defs/name`, points to in `document`.
-fn resolve<'a>(document: &'a Json, target: &str) -> Option<&'a Json> {
+pub(crate) fn resolve<'a>(document: &'a Json, target: &str) -> Option<&'a Json> {
     let mut at = document;
     for part in target.strip_prefix('#')?.split('/').skip(1) {
         let part = part.replace("~1", "/").replace("~0", "~");
@@ -407,6 +496,17 @@ struct Converter<'a, 'b> {
     /// argument that is missing.
     kinds: Kinds,
     early: bool,
+    /// The element whose value is read, where arguments are elements.
+    element: Element,
+}
+
+/// What a value in an element depends on.
+#[derive(Clone, Debug, Default)]
+struct Element {
+    /// The name, which the end repeats. Nothing where it may be any.
+    name: Option<String>,
+    /// Nothing but a text fits. Such a text may have tags in it.
+    text: bool,
 }
 
 impl<'a, 'b> Converter<'a, 'b> {
@@ -419,7 +519,52 @@ impl<'a, 'b> Converter<'a, 'b> {
             notation: build.notation,
             kinds: Kinds::All,
             early: false,
+            element: Element::default(),
             build,
+        }
+    }
+
+    /// The tags around arguments that are elements.
+    fn elements(&self) -> Option<&Tags> {
+        self.build.tags.as_ref().filter(|tags| tags.elements)
+    }
+
+    /// What `make` makes of the value of the element `name`, which `schema`
+    /// describes. Nothing changes where arguments are no elements.
+    fn inside<T>(
+        &mut self,
+        name: Option<&str>,
+        schema: &Json,
+        make: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(tags) = self.elements() else {
+            return make(self);
+        };
+        let fits = |kind: &&str| takes(self.document, schema, kind);
+        let inner = Element {
+            name: name.map(str::to_string),
+            text: !NO_TEXTS.iter().any(fits),
+        };
+        if let Some(name) = name.filter(|_| inner.text) {
+            let (rule, end) = (text_in(name), tags.end_of(name));
+            if self.build.texts.insert(rule.clone()) {
+                until::add(&mut self.build.rules, &rule, &end, &[], false);
+            }
+        }
+        let outer = std::mem::replace(&mut self.element, inner);
+        let made = make(self);
+        self.element = outer;
+        made
+    }
+
+    /// What follows a tagged value.
+    fn end(&self) -> Node {
+        let Some(tags) = self.elements() else {
+            return rule("end");
+        };
+        match &self.element.name {
+            Some(name) => literal(&tags.end_of(name)),
+            None => Node::Sequence(vec![literal(&tags.key), rule("any end")]),
         }
     }
 
@@ -522,7 +667,8 @@ impl<'a, 'b> Converter<'a, 'b> {
 
     /// The values of the type `name`.
     fn typed(&mut self, schema: &'a Json, name: &str, depth: usize) -> Result<Node> {
-        if self.notation == Notation::Tagged && name != "string" {
+        let nests = self.elements().is_some() && ["object", "array"].contains(&name);
+        if self.notation == Notation::Tagged && name != "string" && !nests {
             let python = self.build.tags.as_ref().is_some_and(|tags| tags.python);
             let inner = if python {
                 Notation::Python
@@ -541,6 +687,7 @@ impl<'a, 'b> Converter<'a, 'b> {
         }
         match name {
             "object" => self.object(schema, depth),
+            "array" if self.notation == Notation::Tagged => self.items(schema, depth),
             "array" => self.array(schema, depth),
             "string" => self.string(schema),
             "integer" => integer(schema),
@@ -554,6 +701,10 @@ impl<'a, 'b> Converter<'a, 'b> {
         if self.notation != Notation::Tagged {
             return rule("value");
         }
+        if self.elements().is_some() {
+            let elements = Node::Sequence(vec![rule("any elements"), rule("gap"), self.end()]);
+            return Node::Choice(vec![self.text(), elements]);
+        }
         if self.kinds != Kinds::Others {
             // Whatever it is, it is text.
             return self.text();
@@ -565,6 +716,25 @@ impl<'a, 'b> Converter<'a, 'b> {
 
     /// Any text.
     fn text(&self) -> Node {
+        let tags = self
+            .elements()
+            .filter(|_| self.notation == Notation::Tagged);
+        if let Some(tags) = tags {
+            return match &self.element {
+                Element {
+                    name: Some(name),
+                    text: true,
+                } => rule(&text_in(name)),
+                Element {
+                    name: Some(name), ..
+                } => {
+                    let end = tags.end_of(name);
+                    let rest = end.strip_prefix(tags.key.as_str()).unwrap_or(&end);
+                    Node::Sequence(vec![rule(TO_TAG), literal(rest)])
+                }
+                Element { name: None, .. } => Node::Sequence(vec![rule(TO_TAG), rule("any end")]),
+            };
+        }
         match self.notation {
             Notation::Tagged if self.kinds == Kinds::Others => never(),
             Notation::Tagged if self.early => rule("early text"),
@@ -577,7 +747,7 @@ impl<'a, 'b> Converter<'a, 'b> {
     fn closed(&self, node: Node) -> Node {
         match self.kinds {
             Kinds::Texts => never(),
-            _ => Node::Sequence(vec![rule("gap"), node, rule("gap"), rule("end")]),
+            _ => Node::Sequence(vec![rule("gap"), node, rule("gap"), self.end()]),
         }
     }
 
@@ -606,7 +776,7 @@ impl<'a, 'b> Converter<'a, 'b> {
                     false => empty(),
                 };
                 let inner = inner(Spelling::Plain(end.unwrap_or('<')))?;
-                Ok(Node::Sequence(vec![line(), inner, line(), rule("end")]))
+                Ok(Node::Sequence(vec![line(), inner, line(), self.end()]))
             }
         }
     }
@@ -641,7 +811,10 @@ impl<'a, 'b> Converter<'a, 'b> {
                 listed("{", members, "}")
             }
             // Python reads JSON's as well.
-            other => literal(&other.to_text()),
+            other => match self.elements() {
+                Some(tags) => literal(&in_elements(other, tags)),
+                None => literal(&other.to_text()),
+            },
         };
         match self.notation {
             Notation::Tagged => self.closed(node),
@@ -655,7 +828,7 @@ impl<'a, 'b> Converter<'a, 'b> {
         let missing = || unsupported(&format!("$ref {target} points to nothing in it"));
         let schema = resolve(self.document, target).ok_or_else(missing)?;
         // In another place it may be written in another way.
-        let place = (self.notation, self.kinds, self.early);
+        let place = (self.notation, self.kinds, self.early, &self.element);
         let name = format!("schema {} {place:?} {target}", self.number);
         if self.known.insert(name.clone()) {
             let node = self.node(schema, depth + 1)?;
@@ -670,7 +843,10 @@ impl<'a, 'b> Converter<'a, 'b> {
         let mut members = Gathered::default();
         self.gather(schema, &mut members, depth)?;
         if members.properties.is_empty() && members.additional.is_none() {
-            let value = !matches!(self.notation, Notation::Keywords | Notation::Tags);
+            let value = matches!(
+                self.notation,
+                Notation::Json | Notation::Python | Notation::Gemma
+            );
             match members.closed {
                 // `false` with no properties is the empty object.
                 true if value => return Ok(literal("{}")),
@@ -682,21 +858,24 @@ impl<'a, 'b> Converter<'a, 'b> {
         let mut named = Vec::with_capacity(members.properties.len());
         for &(name, value) in &members.properties {
             let required = members.required.contains(name.as_str());
-            let name = |object: &Self| object.name(name);
-            named.push(self.member(name, value, required, depth)?);
+            let node = |object: &Self| object.name(name);
+            let member = |object: &mut Self| object.member(node, value, required, depth);
+            named.push(self.inside(Some(name), value, member)?);
         }
         let others = match members.additional {
             Some(other) => {
                 let known = members.properties.iter().map(|(name, _)| name.as_str());
                 let known: Vec<&str> = known.collect();
                 let name = |object: &Self| object.other_name(&known);
-                Some(self.member(name, other, false, depth)?)
+                let member = |object: &mut Self| object.member(name, other, false, depth);
+                Some(self.inside(None, other, member)?)
             }
             None => None,
         };
         let comma = || Node::Sequence(vec![literal(","), rule("ws")]);
         let (open, between, after, close) = match self.notation {
-            Notation::Tags | Notation::Tagged => (empty(), rule("gap"), rule("gap"), empty()),
+            Notation::Tags => (empty(), rule("gap"), rule("gap"), empty()),
+            Notation::Tagged => (rule("gap"), rule("gap"), rule("gap"), self.end()),
             Notation::Keywords => (
                 Node::Sequence(vec![literal("("), rule("ws")]),
                 comma(),
@@ -736,8 +915,9 @@ impl<'a, 'b> Converter<'a, 'b> {
         let mut early = None;
         let node = match self.notation {
             Notation::Tags | Notation::Tagged => {
-                // A text has to know whether the call may end after it.
-                if takes(self.document, schema, "string") {
+                // A text has to know whether the call may end after it, but
+                // for one whose end has the name.
+                if self.elements().is_none() && takes(self.document, schema, "string") {
                     let start = name(self);
                     self.early = true;
                     let node = self.tagged(start, schema, depth);
@@ -927,6 +1107,43 @@ impl<'a, 'b> Converter<'a, 'b> {
         ]))
     }
 
+    /// Arrays as elements, one for each item.
+    fn items(&mut self, schema: &'a Json, depth: usize) -> Result<Node> {
+        static ANY: Json = Json::Bool(true);
+        let limit = |key: &str| schema.get(key).and_then(Json::as_usize);
+        let min = limit("minItems").unwrap_or(0);
+        let max = limit("maxItems");
+        if max.is_some_and(|max| max < min) {
+            return Err(unsupported("maxItems is below minItems"));
+        }
+        let Some(tags) = self.elements() else {
+            return Ok(never());
+        };
+        let start = format!("{}{ITEM}{}", tags.key, tags.keyed[0]);
+        let mut item = |schema: &'a Json| -> Result<Node> {
+            let value = |list: &mut Self| list.node(schema, depth + 1);
+            let value = self.inside(Some(ITEM), schema, value)?;
+            Ok(Node::Sequence(vec![rule("gap"), literal(&start), value]))
+        };
+        let items = schema.get("prefixItems").or(schema.get("items"));
+        let items = match items {
+            // A list of schemas is one for each place.
+            Some(Json::Array(listed)) => {
+                let items: Result<Vec<Node>> = listed.iter().map(item).collect();
+                Node::Sequence(items?)
+            }
+            items => {
+                let item = item(items.unwrap_or(&ANY))?;
+                let item = self.add(item);
+                // Limits too high to spell out are not enforced.
+                let highest = MAX_REPEAT as usize;
+                let most = max.filter(|&max| max <= highest).map(|max| max as u32);
+                repeat(rule(&item), min.min(highest) as u32, most)
+            }
+        };
+        Ok(Node::Sequence(vec![items, rule("gap"), self.end()]))
+    }
+
     /// Strings.
     fn string(&self, schema: &Json) -> Result<Node> {
         let word = |key: &str| schema.get(key).and_then(Json::as_str);
@@ -962,6 +1179,11 @@ impl<'a, 'b> Converter<'a, 'b> {
         self.build.rules.push((name.clone(), node));
         name
     }
+}
+
+/// The name of the rule of a text in the element `name`, up to its end.
+fn text_in(name: &str) -> String {
+    format!("text in {name:?}")
 }
 
 /// The members an object may have.

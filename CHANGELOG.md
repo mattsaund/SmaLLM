@@ -48,6 +48,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   for Pixtral's encoder, and for LFM3's the filter that the file names and D1's
   limit on the pixels of an image. A very thin image no longer takes more tokens
   than its model allows.
+- **Tools with MiniMax M3.** Its calls are elements in elements, with a mark before
+  each tag. That is learned from its template now, and calls are held to the
+  schemas of the tools and read back like all others. It was told about tools in
+  words. Tried on the templates of M3 and M3.1 Flash, not on the models, whose
+  smallest files take 129 GB.
 - A recording at an odd rate, such as 44,099 samples a second, no longer takes
   gigabytes of memory where Fish S2 Pro or Drama 3 clones its voice.
 - A call without arguments stays in a conversation with Apertus 1.5, whose

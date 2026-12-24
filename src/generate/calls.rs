@@ -461,6 +461,7 @@ mod tests {
             python: false,
             cdata: false,
             lines: true,
+            elements: false,
         };
         let syntax = Syntax::Tagged {
             open: marks("<tool_call>\n<function="),

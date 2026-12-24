@@ -600,14 +600,15 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       on Qwen3, Qwen3.5, Llama 3.2, LFM2, LFM2.5, LFM3, Granite 4.0, Gemma 4, gpt-oss and Inkling 2 Mini, and on Gemma
       3 and SmolLM2, whose templates have no tools.
 - [x] Calls held to the tools' schemas in every notation: JSON, markers around each argument (LFM3, Qwen3-Coder, GLM),
-      Python's (LFM2), Gemma 4's, and those that a header announces (gpt-oss, Inkling, Muse). What the 77 chat
-      templates in llama.cpp's repository write of calls fits, and is read back as it was.
+      elements in elements (MiniMax M3), Python's (LFM2), Gemma 4's, and those that a header announces (gpt-oss,
+      Inkling, Muse). What the 88 chat templates in llama.cpp's repository write of calls fits, and is read back as it
+      was.
 - [x] The messages of Muse Glimmer and Muse Spark, which say to whom they go: themselves, the user or a tool. Tried on
       Muse Glimmer 1.5 30B.
 - [x] The schema of a JSON answer shown to the models whose templates have a place for it.
-- [ ] Calls in MiniMax M3's notation. Its template shows tools, but how it writes calls is not learned, since a tag has
-      the name of an argument in its end as well, and lists and objects are tags within tags. It is told about tools in
-      words. The smallest files of it take 129 GB.
+- [x] Calls in MiniMax M3's notation, learned from its template: the name of an argument is in the end of its tag as
+      well, and lists and objects are tags within tags. Tried on the templates of M3 and M3.1 Flash alone, since the
+      smallest files of the models take 129 GB.
 - [ ] Tool calls tried on real Mistral and DeepSeek models. Their syntax is learned from their templates, and the tests
       cover reading it.
 - [x] Arguments of a tool call streamed as they are written, in OpenAI's, Anthropic's and the realtime API. Ollama's API

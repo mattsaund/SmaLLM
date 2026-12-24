@@ -474,6 +474,7 @@ SmaLLM/
 │           ├── own.rs       the template of the model file
 │           ├── builtin.rs   the formats built in
 │           ├── tools.rs     how tool calls are written, and reading them
+│           ├── tools/elements.rs  reading calls made of elements in elements (MiniMax M3)
 │           ├── tools/live.rs  reading them while they are written
 │           └── tools/held.rs  the grammars that calls are held to
 ├── capi/                    the C API

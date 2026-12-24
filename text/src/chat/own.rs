@@ -556,6 +556,16 @@ mod tests {
             .collect()
     }
 
+    /// A template that writes arguments as elements, with `mark` before every
+    /// tag.
+    fn elements(mark: &str) -> String {
+        let marked = |text: &str| text.replace('<', &format!("{mark}<"));
+        let call = "<invoke name=\"{{ f.name }}\">{% for k, v in f.arguments.items() %}\
+                    <{{ k }}>{{ v }}</{{ k }}>{% endfor %}</invoke>";
+        let wrap = [marked("<tool_call>\n"), marked("\n</tool_call>")];
+        template(&marked(call), "\n", [&wrap[0], &wrap[1]])
+    }
+
     #[test]
     fn syntaxes_are_learned_and_read_back() {
         let json = "{\"name\": \"{{ f.name }}\", \"arguments\": {{ f.arguments | tojson }}}";
@@ -647,6 +657,13 @@ mod tests {
                 ),
                 "<calls><invoke name=\"",
             ),
+            // MiniMax M3, where a tag has the name of the argument. Its mark
+            // before each tag looks like the ends of others. One without it.
+            (
+                elements("]<]minimax[>["),
+                "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"",
+            ),
+            (elements(""), "<tool_call><invoke name=\""),
             // LFM2.
             (
                 template(
@@ -1073,6 +1090,10 @@ mod tests {
                 r#"{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"}},"env":{"type":"object","additionalProperties":{"type":"string"}},"seconds":{"type":"number"},"folder":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["command"]}"#,
             ),
             tool("now", r#"{"type":"object","properties":{}}"#),
+            tool(
+                "edit",
+                r#"{"type":"object","properties":{"edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"},"lines":{"type":"array","items":{"type":"integer"}}},"required":["old","new"]}}},"required":["edits"]}"#,
+            ),
         ];
         let call = |index: usize, name: &str, arguments: &str| ToolCall {
             id: format!("call0000{index}"),
@@ -1081,11 +1102,13 @@ mod tests {
         };
         let write = r#"{"path":"a b.txt","content":"fn main() {\n    say(\"it's\", <b>);\n}","append":true,"mode":-3}"#;
         let command = r#"{"command":["ls","-la"],"env":{"A":"b"},"seconds":2.5,"folder":null}"#;
+        let edits = r#"{"edits":[{"old":"1","new":"","lines":[1,2]},{"old":"a\nb","new":"c < d","lines":[]}]}"#;
         let talks = [
             vec![call(0, "write_file", write)],
             vec![call(0, "run", command), call(1, "write_file", write)],
             vec![call(0, "now", "{}")],
             vec![call(0, "now", "{}"), call(1, "run", r#"{"command":[]}"#)],
+            vec![call(0, "edit", edits)],
         ];
         let mut files: Vec<_> = std::fs::read_dir(folder)
             .unwrap()
@@ -1144,16 +1167,33 @@ mod tests {
         assert_eq!(bad, 0);
     }
 
-    /// Whether two lists of calls say the same.
-    fn same(a: &[ToolCall], b: &[ToolCall]) -> bool {
-        // Some templates sort the arguments.
+    /// Whether the calls that were `read` say what the `written` ones do.
+    fn same(read: &[ToolCall], written: &[ToolCall]) -> bool {
+        // Some templates sort the members of objects.
+        fn sort(value: &mut Json) {
+            match value {
+                Json::Array(items) => items.iter_mut().for_each(sort),
+                Json::Object(members) => {
+                    members.sort_by(|(a, _), (b, _)| a.cmp(b));
+                    members.iter_mut().for_each(|(_, value)| sort(value));
+                }
+                _ => {}
+            }
+        }
         let sorted = |call: &ToolCall| {
             let mut arguments = Json::parse(&call.arguments).unwrap();
-            if let Json::Object(members) = &mut arguments {
-                members.sort_by(|(a, _), (b, _)| a.cmp(b));
-            }
-            (call.name.clone(), arguments)
+            sort(&mut arguments);
+            arguments
         };
-        a.iter().map(sorted).eq(b.iter().map(sorted))
+        let says = |(read, written): (&ToolCall, &ToolCall)| {
+            let (given, mut wanted) = (sorted(read), sorted(written));
+            if let Json::Object(members) = &mut wanted {
+                // MiniMax M3's template leaves out arguments that are null.
+                let there = |name: &str| given.get(name).is_some();
+                members.retain(|(name, value)| *value != Json::Null || there(name));
+            }
+            read.name == written.name && given == wanted
+        };
+        read.len() == written.len() && read.iter().zip(written).all(says)
     }
 }

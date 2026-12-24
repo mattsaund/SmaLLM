@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use super::{
-    ATEM, CDATA, Literals, Style, Syntax, Tagged, begins, called, clear_of, new_call, parameters,
-    plain, quoted, skip, skip_anywhere, split, value_of,
+    ATEM, CDATA, Literals, Style, Syntax, Tagged, begins, called, clear_of, elements, name_before,
+    new_call, parameters, plain, quoted, skip, skip_anywhere, split, value_of,
 };
 use crate::chat::ToolCall;
 use crate::grammar::Tags;
@@ -295,6 +295,17 @@ impl Live {
         let Some(rest) = next.or_else(|| skip_anywhere(text, open)) else {
             return Found::Nothing;
         };
+        if tags.elements {
+            let Some((name, after)) = name_before(rest, named) else {
+                return Found::Nothing;
+            };
+            let takes = parameters(&self.tools, name);
+            let Some((given, rest)) = elements::read(after, tags, takes, true) else {
+                return Found::Strange;
+            };
+            let end = rest.map(|rest| text.len() - rest.len());
+            return Found::Call(name.to_string(), given, end);
+        }
         let Some(call) = Tagged::read(rest, named, tags) else {
             return Found::Nothing;
         };
@@ -566,6 +577,7 @@ pub(super) mod tests {
                 python: true,
                 cdata: true,
                 lines: true,
+                elements: false,
             },
             again: "<function name=\"".to_string(),
         };
@@ -674,6 +686,7 @@ pub(super) mod tests {
                 python: false,
                 cdata: false,
                 lines: true,
+                elements: false,
             },
             again: "<tool_call>\n<function=".to_string(),
         };
@@ -708,6 +721,7 @@ pub(super) mod tests {
                 python: false,
                 cdata: false,
                 lines: true,
+                elements: false,
             },
             again: "</tool_call><tool_call>".to_string(),
         };
