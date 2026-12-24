@@ -342,6 +342,8 @@ pub struct Sampler {
     drew: bool,
     /// What the model's tokens write, for the infill step.
     tokens: Option<Arc<TokenBytes>>,
+    /// The tokens that the model's file says are never to be written, sorted.
+    suppressed: Vec<u32>,
 }
 
 impl Sampler {
@@ -364,6 +366,7 @@ impl Sampler {
             breakers: Breakers::default(),
             drew: false,
             tokens: None,
+            suppressed: Vec::new(),
         }
     }
 
@@ -373,6 +376,7 @@ impl Sampler {
         if sampler.config.uses_dry() {
             sampler.breakers = Breakers::new(tokenizer, &sampler.config.dry_breakers);
         }
+        sampler.suppressed = tokenizer.suppressed().to_vec();
         sampler
     }
 
@@ -396,7 +400,8 @@ impl Sampler {
     ///
     /// The greedy pick needs the best token. Llama.cpp's order keeps the
     /// `top_k` most likely before the steps that weigh the rest, so its
-    /// defaults need 40.
+    /// defaults need 40. Tokens that are never to be written may be among
+    /// the best, so there have to be as many more.
     pub fn top_needed(&self) -> Option<usize> {
         let config = &self.config;
         let takes = |step: Step| config.order.contains(&step);
@@ -411,12 +416,13 @@ impl Sampler {
         let infill = self.tokens.is_some() && takes(Step::Infill);
         let greedy =
             config.temperature <= 0.0 && config.dynatemp_range <= 0.0 && takes(Step::Temperature);
+        let ruled_out = self.suppressed.len();
         if greedy && !infill {
-            return Some(1);
+            return Some(1 + ruled_out);
         }
         for step in &config.order {
             let weighs_all = match step {
-                Step::TopK if config.top_k > 0 => return Some(config.top_k),
+                Step::TopK if config.top_k > 0 => return Some(config.top_k + ruled_out),
                 Step::TopNSigma => config.top_n_sigma > 0.0,
                 Step::Typical => config.typical_p < 1.0,
                 Step::TopP => config.top_p < 1.0,
@@ -450,6 +456,7 @@ impl Sampler {
             drawn,
             drew,
             tokens,
+            suppressed,
         } = self;
         let takes = |step: Step| config.order.contains(&step);
         let any_penalty = config.repeat_penalty != 1.0
@@ -470,7 +477,10 @@ impl Sampler {
 
         // The common greedy case needs no candidate list at all.
         if greedy && !penalize && !dry && config.logit_bias.is_empty() {
-            return argmax(logits);
+            let token = argmax(logits);
+            if suppressed.binary_search(&token).is_err() {
+                return token;
+            }
         }
 
         candidates.clear();
@@ -487,6 +497,7 @@ impl Sampler {
                 candidate.logit += bias;
             }
         }
+        rule_out(suppressed, candidates);
         // Mirostat takes the place of the other steps.
         if config.mirostat != 0 || greedy {
             if penalize {
@@ -877,6 +888,24 @@ pub fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
+/// Rules out the tokens that the model's file says are never to be written:
+/// they stand for an image, say, or were never trained. This comes after the
+/// biases, so none brings them back. Where a grammar has left nothing else,
+/// they stay, since the grammar has the last word.
+fn rule_out(suppressed: &[u32], candidates: &mut [Candidate]) {
+    let others = |candidate: &Candidate| {
+        candidate.logit > f32::NEG_INFINITY && suppressed.binary_search(&candidate.token).is_err()
+    };
+    if suppressed.is_empty() || !candidates.iter().any(others) {
+        return;
+    }
+    for &token in suppressed {
+        if let Some(candidate) = candidates.get_mut(token as usize) {
+            candidate.logit = f32::NEG_INFINITY;
+        }
+    }
+}
+
 /// The candidate with the largest logit. The lowest token id wins a tie.
 fn best(candidates: &[Candidate]) -> Candidate {
     let mut best = candidates[0];
@@ -993,6 +1022,59 @@ mod tests {
         });
         assert_eq!(sampler.sample(&logits, &[]), 1);
         assert_eq!(sampler.choice(1, 5).top, [(1, 0.0)]);
+    }
+
+    #[test]
+    fn tokens_that_are_never_written_are_never_picked() {
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let without = |config: &SamplerConfig, tokens: &[u32]| {
+            let mut sampler = Sampler::new(config.clone());
+            sampler.suppressed = tokens.to_vec();
+            sampler
+        };
+        let logits = [1.0f32, 5.0, 4.0, 3.0, 2.0];
+        assert_eq!(without(&greedy, &[]).sample(&logits, &[]), 1);
+        assert_eq!(without(&greedy, &[0, 4]).sample(&logits, &[]), 1);
+        assert_eq!(without(&greedy, &[1, 2]).sample(&logits, &[]), 3);
+        // No bias brings one back, and a draw never finds one.
+        let biased = SamplerConfig {
+            logit_bias: vec![(1, 100.0), (4, 1.0)],
+            ..greedy.clone()
+        };
+        assert_eq!(without(&biased, &[1]).sample(&logits, &[]), 2);
+        for mirostat in [0, 2] {
+            let mut sampler = without(
+                &SamplerConfig {
+                    temperature: 5.0,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    mirostat,
+                    ..Default::default()
+                },
+                &[1, 3],
+            );
+            let mut seen = [false; 5];
+            for _ in 0..500 {
+                seen[sampler.sample(&logits, &[]) as usize] = true;
+            }
+            assert_eq!(
+                seen,
+                [true, false, true, false, true],
+                "mirostat {mirostat}"
+            );
+        }
+        // Where a grammar has left nothing else, such a token is written.
+        let mut only = [f32::NEG_INFINITY; 5];
+        only[3] = -2.0;
+        assert_eq!(without(&greedy, &[1, 3]).sample(&only, &[]), 3);
+
+        // A GPU has to send as many more of the best tokens.
+        assert_eq!(without(&greedy, &[1, 3]).top_needed(), Some(3));
+        let drawn = SamplerConfig::default();
+        assert_eq!(without(&drawn, &[1, 3]).top_needed(), Some(42));
     }
 
     #[test]

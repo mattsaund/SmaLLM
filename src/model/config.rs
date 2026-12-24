@@ -330,6 +330,16 @@ pub enum Mixer {
     Rwkv7,
 }
 
+/// What runs beside the attention of a block and reads the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Beside {
+    /// A Mamba block. The outputs are added (Falcon-H1).
+    Mamba(Ssm),
+    /// A short convolution. The output is a blend of both, with a share for
+    /// each channel (Quark).
+    ShortConv,
+}
+
 /// The shape of a Mamba block, a selective state space model.
 ///
 /// The block widens the hidden state to `inner` channels. A short causal
@@ -740,9 +750,8 @@ pub const MAX_TAPS: usize = 16;
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerSpec {
     pub mixer: Mixer,
-    /// A Mamba block beside the mixer, which adds to its output
-    /// (Falcon-H1).
-    pub beside: Option<Ssm>,
+    /// What runs beside the mixer, when it is attention.
+    pub beside: Option<Beside>,
     /// Attention heads. Zero in convolution blocks.
     pub n_head: usize,
     /// Key and value heads. Fewer than `n_head` when query heads share them
@@ -849,6 +858,19 @@ impl LayerSpec {
             n_ff: 0,
             n_ff_expert: 0,
         }
+    }
+
+    /// The shape of the layer's Mamba block, which is its mixer or beside it.
+    pub fn ssm(&self) -> Option<Ssm> {
+        match (self.mixer, self.beside) {
+            (Mixer::Mamba(ssm), _) | (_, Some(Beside::Mamba(ssm))) => Some(ssm),
+            _ => None,
+        }
+    }
+
+    /// Whether the layer has a short convolution, as its mixer or beside it.
+    pub fn convolves(&self) -> bool {
+        self.mixer == Mixer::ShortConv || self.beside == Some(Beside::ShortConv)
     }
 
     /// Width of the query projection: all heads side by side.
@@ -1088,6 +1110,8 @@ pub struct Config {
     /// Every block has experts beside its feed-forward network, which read
     /// the block's input (Arctic).
     pub experts_beside: bool,
+    /// The values of the first block join those of every other one (Quark).
+    pub first_values: bool,
     /// The settings of RWKV blocks, for RWKV models.
     pub rwkv: Option<Rwkv>,
     /// Inkling 2's settings, for Inkling models.
@@ -1225,6 +1249,7 @@ impl Config {
             halves: false,
             routing: None,
             experts_beside: false,
+            first_values: false,
             rwkv: None,
             inkling: None,
             hyper: None,
@@ -1536,7 +1561,8 @@ impl Config {
                 self.n_vocab
             )));
         }
-        if self.conv_kernel == 1 || self.conv_kernel > 64 {
+        let convolves = self.layers.iter().any(LayerSpec::convolves);
+        if self.conv_kernel == 1 || self.conv_kernel > 64 || (convolves && self.conv_kernel == 0) {
             return Err(Error::format(format!(
                 "a short convolution of {} positions",
                 self.conv_kernel
@@ -1550,10 +1576,17 @@ impl Config {
         self.post_norm_eps.unwrap_or(self.norm_eps)
     }
 
-    /// The width of a row of media: the embedding, and the rows that the
+    /// The width of a row of an image: the embedding, and the rows that the
     /// deepstack blocks add after it.
     pub fn media_width(&self) -> usize {
         self.n_embd * (1 + self.deepstack)
+    }
+
+    /// Whether the model reads rows of media of this width. Those that are
+    /// the embedding alone, as Qwen3-Omni's and Clef Omni's of sounds are,
+    /// bring nothing to the deepstack blocks.
+    pub fn takes_media_of(&self, width: usize) -> bool {
+        width == self.media_width() || width == self.n_embd
     }
 
     /// The widest of each per-layer size, for sizing buffers.

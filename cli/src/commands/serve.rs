@@ -97,7 +97,8 @@ pub fn help() -> String {
          model is served at /v1/rerank, and a decision model at\n\
          /v1/systemone. A model served with its encoders, an mmproj file\n\
          found next to it or named with --mmproj, sees the images of chats\n\
-         and hears sounds at /v1/audio/transcriptions and in chats. A model\n\
+         and hears sounds at /v1/audio/transcriptions and in chats, and a\n\
+         decision model with its own decides about both. A model\n\
          whose mmproj file has a synthesizer speaks at /v1/audio/speech and\n\
          /tts, as smallm speak does, and so does OuteTTS with its vocoder.\n\
          Conversations in real time go over a WebSocket at /v1/realtime, and live\n\
@@ -195,15 +196,8 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
         return Ok(server);
     }
 
-    // A decision model answers questions without generating anything.
     if model.is_decision() {
-        let decider = Decider::new(model.clone(), session_config(args)?)
-            .map_err(|error| error.to_string())?;
-        eprintln!(
-            "a decision model, served at /v1/systemone, context {}",
-            decider.session().n_ctx()
-        );
-        return Ok(Server::for_decider(decider));
+        return open_decider(args, model, &path);
     }
     // An embedding model serves embeddings or scores. Others generate.
     if let Some(pooling) = pooling(args, model)? {
@@ -238,10 +232,7 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     let encoders = match args.get("mmproj") {
         _ if model.is_speech() => None,
         Some(path) => Some(models::resolve(path)?),
-        None => {
-            let found = |kind| encoders::find(&path, model, kind);
-            found(Kind::Image).or_else(|| found(Kind::Sound))
-        }
+        None => find_encoders(&path, model),
     };
     let mut config = match args.given("mmproj") && encoders.is_some() {
         true => hearing_config(args)?,
@@ -279,6 +270,45 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
     server.suffix_first = args.given("spm-infill");
     Ok(server)
+}
+
+/// A server of a decision model, which answers questions without generating
+/// anything. Clef's may be about images too, and Clef Omni's about sounds,
+/// through the encoders of `--mmproj` or those found next to the model.
+fn open_decider(args: &Args, model: &Arc<smallm::Model>, path: &Path) -> Result<Server, String> {
+    let config = match args.given("mmproj") {
+        true => hearing_config(args)?,
+        false => session_config(args)?,
+    };
+    let mut decider = Decider::new(model.clone(), config).map_err(|error| error.to_string())?;
+    eprintln!(
+        "a decision model, served at /v1/systemone, context {}",
+        decider.session().n_ctx()
+    );
+    let encoders = match args.get("mmproj") {
+        Some(path) => Some(models::resolve(path)?),
+        None if !decider.takes_media() => None,
+        None => find_encoders(path, model),
+    };
+    let mut opened = None;
+    if let Some(path) = encoders {
+        let refused = encoders::refused(decider.session());
+        opened = open_encoders(&path, args, model, refused, None)?;
+    }
+    if let Some(projector) = &opened {
+        let set = decider.set_encoders(Arc::clone(projector));
+        set.map_err(|error| error.to_string())?;
+    }
+    let mut server = Server::for_decider(decider);
+    server.encoders = opened;
+    Ok(server)
+}
+
+/// The encoders of images, or else of sounds, that are next to the model at
+/// `path` and fit it.
+fn find_encoders(path: &Path, model: &smallm::Model) -> Option<PathBuf> {
+    let found = |kind| encoders::find(path, model, kind);
+    found(Kind::Image).or_else(|| found(Kind::Sound))
 }
 
 /// A server of a model that speaks while it listens, Hibiki or Moshi.
@@ -340,6 +370,14 @@ fn open_encoders(
         }
         Err(error) => return Err(error),
     };
+    if model.is_decision() {
+        let kinds = [Kind::Image, Kind::Sound].into_iter();
+        let kinds = kinds.filter(|&kind| projector.reads(kind));
+        let kinds: Vec<String> = kinds.map(|kind| format!("{}s", kind.name())).collect();
+        let shown = path.display();
+        eprintln!("decides about {} too, through {shown}", kinds.join(" and "));
+        return Ok(Some(projector));
+    }
     if projector.reads(Kind::Image) {
         eprintln!("sees the images of chats, through {}", path.display());
     }

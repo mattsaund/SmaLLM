@@ -166,6 +166,10 @@ y      = sum over taps i of kernel[i] * (b * s)[position - taps + 1 + i]
 mix    = (c * y) * Wout
 ```
 
+Quark runs both on the same input in three of four blocks, and blends what
+they put out with a share for each channel. Its blocks also take parts of the
+first block's values for the same token (`model/forward/values.rs`).
+
 Mamba blocks (Mamba, Falcon Mamba, Mamba 2, and most blocks of Granite 4.0
 H, Jamba and Nemotron-H) carry a state of fixed size from one position to
 the next. Pure Mamba models have no feed-forward network. Falcon-H1 runs a

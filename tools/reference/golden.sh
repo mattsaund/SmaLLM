@@ -71,4 +71,7 @@ tencent_Hunyuan-0.5B-Instruct-Q4_K_M.gguf  plain.txt   32
 OLMo-2-0425-1B-Instruct-Q4_K_M.gguf        zephyr.txt  32
 pythia-160m.Q4_K_M.gguf                    plain.txt   48
 gemma-3n-E2B-it-Q4_K_M.gguf                gemma.txt   32
+Ternary-Bonsai-2-2B-PTQ1_0.gguf            chatml.txt  32
+carbon-500m-q4_k_m.gguf                    dna.txt     32
+Quark-150M-1M-RL-Q4_K_M.gguf               plain.txt   48
 TABLE

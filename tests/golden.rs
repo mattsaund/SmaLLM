@@ -21,7 +21,8 @@
 //! models hear with those in `golden/hear`, what models write while they
 //! listen with those in `golden/live`, and the prompts that speech models'
 //! "tts" templates write with those in `golden/tts`. The odds after the
-//! sampling steps are in `golden/sampling.json`.
+//! sampling steps are in `golden/sampling.json`, and what a decision model
+//! answers is in `golden/decide.json`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -465,9 +466,29 @@ fn gemma_3n_e2b_q4_k_m() {
     check("gemma-3n-E2B-it-Q4_K_M");
 }
 
+/// Ternary weights that are folded, of which 128 take 28 bytes.
+#[test]
+fn ternary_bonsai_2_2b_ptq1_0() {
+    check("Ternary-Bonsai-2-2B-PTQ1_0");
+}
+
+/// A model that writes DNA, whose tokens are six bases each.
+#[test]
+fn carbon_500m_q4_k_m() {
+    check("carbon-500m-q4_k_m");
+}
+
+#[test]
+fn quark_150m_q4_k_m() {
+    check("Quark-150M-1M-RL-Q4_K_M");
+}
+
 #[test]
 fn every_golden_file_has_a_test() {
     let tested = [
+        "Ternary-Bonsai-2-2B-PTQ1_0",
+        "carbon-500m-q4_k_m",
+        "Quark-150M-1M-RL-Q4_K_M",
         "gemma-3n-E2B-it-Q4_K_M",
         "Qwen3.5-0.8B-Q4_K_M",
         "ERNIE-4.5-0.3B-PT-Q4_K_M",
@@ -522,6 +543,113 @@ fn every_golden_file_has_a_test() {
                     && !golden.tokens_plain.is_empty()
             );
         }
+    }
+}
+
+/// What a decision model answers about texts, images and sounds, against
+/// llama.cpp's server. The model is a tiny one with random weights.
+/// `golden/decide.json` comes from `tools/reference/decide.py`.
+#[test]
+fn tiny_clef_omni_decides() {
+    use smallm::decide::Decider;
+    use smallm::media::Projector;
+    let name = "tiny-clef-omni";
+    let (Some(model), Some(encoders)) = (
+        find_model(name, "decide/tiny-clef-omni-for-testing-Q4_0.gguf"),
+        find_model(name, "decide/mmproj-tiny-clef-omni-for-testing-Q8_0.gguf"),
+    ) else {
+        return;
+    };
+    let config = SessionConfig {
+        n_ctx: 2048,
+        threads: 4,
+        ..Default::default()
+    };
+    let mut decider = Decider::new(Arc::new(Model::load(&model).unwrap()), config).unwrap();
+    let encoders = Projector::open(&encoders).unwrap();
+    decider.set_encoders(Arc::new(encoders)).unwrap();
+    let text = std::fs::read_to_string(golden_dir().join("decide.json")).unwrap();
+    let golden = Json::parse(&text).unwrap();
+    let questions = golden.get("questions").unwrap();
+    for case in golden.get("cases").and_then(Json::as_array).unwrap() {
+        let Json::Object(mut request) = with_files(case, "") else {
+            panic!("a case is an object")
+        };
+        let asked = match case.get("asked").and_then(Json::as_array) {
+            None => questions.clone(),
+            Some(names) => {
+                let names = names.iter().filter_map(Json::as_str);
+                let asked = names.map(|name| {
+                    let question = questions.get(name).unwrap();
+                    (name.to_string(), question.clone())
+                });
+                Json::Object(asked.collect())
+            }
+        };
+        request.push(("questions".to_string(), asked));
+        let decisions = decider.answer(&Json::Object(request)).unwrap();
+        let what = case.get("state").unwrap().to_text();
+        let tokens = case.get("tokens").and_then(Json::as_usize);
+        assert_eq!(Some(decisions.input_tokens), tokens, "{what}");
+        assert_same_answers(&decisions.answers, case.get("answers").unwrap(), &what);
+    }
+}
+
+/// `value` with the files of the golden folder that it names in place of
+/// their paths: as data URLs, and a sound in a message, under `data`, as the
+/// data alone.
+fn with_files(value: &Json, key: &str) -> Json {
+    let path = match value {
+        Json::Object(members) => {
+            let members = members.iter();
+            let filled = members.map(|(name, part)| (name.clone(), with_files(part, name)));
+            return Json::Object(filled.collect());
+        }
+        Json::Array(parts) => {
+            return Json::Array(parts.iter().map(|part| with_files(part, key)).collect());
+        }
+        Json::String(path) => path,
+        _ => return value.clone(),
+    };
+    let kind = match path.rsplit_once('.') {
+        Some((_, "jpeg")) => "image/jpeg",
+        Some((_, "png")) => "image/png",
+        Some((_, "wav")) => "audio/wav",
+        _ => return value.clone(),
+    };
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut data = String::new();
+    for group in std::fs::read(golden_dir().join(path)).unwrap().chunks(3) {
+        let byte = |at: usize| group.get(at).map_or(0, |&byte| u32::from(byte));
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for digit in 0..4 {
+            data.push(match digit <= group.len() {
+                true => DIGITS[(bits >> (18 - 6 * digit)) as usize % 64] as char,
+                false => '=',
+            });
+        }
+    }
+    Json::string(match key {
+        "data" => data,
+        _ => format!("data:{kind};base64,{data}"),
+    })
+}
+
+/// Checks that two answers have the same members, and numbers that are about
+/// the same.
+fn assert_same_answers(got: &Json, expected: &Json, what: &str) {
+    match (got, expected) {
+        (Json::Number(a), Json::Number(b)) => {
+            assert!((a - b).abs() < 0.002, "{what}: {a}, not {b}");
+        }
+        (Json::Object(a), Json::Object(b)) => {
+            assert_eq!(a.len(), b.len(), "{what}: {got:?}");
+            for (name, part) in b {
+                let ours = got.get(name).unwrap_or(&Json::Null);
+                assert_same_answers(ours, part, &format!("{what} {name}"));
+            }
+        }
+        _ => assert_eq!(got, expected, "{what}"),
     }
 }
 

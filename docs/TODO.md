@@ -244,12 +244,18 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 
 - [x] The first part of what llama.cpp has gained between b12870 and b13642: the architectures `aion` and
       `bienenelfe1`, the weight format PTQ1_0, and weights stored times a Hadamard matrix (Bonsai 2).
-- [ ] The rest of it: the architectures `clef2`, `clef-omni`, `cohere_asr_v2`, `ergo`, `nemochonk` and `quark`, the
-      encoders `cohere_asr_v2`, `fish_rt_a` and `reverb_spkenc`, and the voices of Reverb and Phonon.
-- [ ] The other 16 kinds of decision models that llama.cpp's server answers questions with. Each has a prompt, a way
-      to read the options and a calibration of its own. SmaLLM has Clef and vLLM's Decision 2.
-- [ ] Tokens that a file says are never to be written (`tokenizer.ggml.suppress_tokens`), as Gemma 4's and MiniMax's
+- [x] The architecture `ergo`, whose experts have a norm each.
+- [x] The decision models Clef 2 and Clef Omni, images and sounds in Clef's questions, and images for Qwen 4 Exp.
+- [x] The architecture `quark`, whose blocks run a short convolution beside attention and take parts of the first
+      block's values.
+- [ ] The rest of it: the architectures `cohere_asr_v2` and `nemochonk`, the encoders `cohere_asr_v2`, `fish_rt_a` and
+      `reverb_spkenc`, and the voices of Reverb and Phonon.
+- [ ] The other 15 kinds of decision models that llama.cpp's server answers questions with. Each has a prompt, a way
+      to read the options and a calibration of its own. SmaLLM has Clef, Clef Omni and vLLM's Decision 2.
+- [x] Tokens that a file says are never to be written (`tokenizer.ggml.suppress_tokens`), as Gemma 4's and MiniMax's
       do.
+- [x] How words begin where a file says it (`tokenizer.ggml.metaspace.prepend_scheme`), and the tokenizer of the Carbon
+      models, which cuts DNA into pieces of six letters.
 - [ ] Decision making models (DMMs): decision models that are not language models. SmaLLM is to run them and to quantize
       them. Experiments, taken slowly. The input of each layer should be a multiple of 256 values wide, or of 32 for
       Q8_0 and the like, since a row of quantized weights is a whole number of blocks.

@@ -174,10 +174,25 @@ fn deepstack_rows_join_after_their_blocks() {
     }
     assert_eq!(results[0].0, results[1].0);
     assert_ne!(results[0].1, results[1].1);
-    // Rows as wide as the model alone are refused there.
-    let narrow = Media::new(vec![0.5; 2 * config.n_embd], config.n_embd, Layout::Line, 9);
-    let mut session = session(&model, 1, 4, None);
-    assert!(session.eval_media(&Arc::new(narrow.unwrap())).is_err());
+
+    // Rows as wide as the model alone, which Qwen3-Omni has of sounds, are
+    // the same as those that add nothing. A saved context keeps them.
+    let d = config.n_embd;
+    let narrow = Media::new(embeddings(&model, &MIDDLE), d, GRID, 5).unwrap();
+    let mut alone = session(&model, 1, 4, None);
+    alone.eval(&HEAD).unwrap();
+    alone.eval_media(&Arc::new(narrow)).unwrap();
+    let mut state = Vec::new();
+    alone.save(&mut state, b"").unwrap();
+    let mut restored = session(&model, 1, 4, None);
+    restored.restore(&mut &state[..]).unwrap();
+    for session in [&mut alone, &mut restored] {
+        session.eval(&TAIL).unwrap();
+        assert_eq!(session.logits(), results[0].1);
+    }
+    // Rows of any other width are refused.
+    let odd = Media::new(vec![0.5; 2 * (d + 1)], d + 1, Layout::Line, 9).unwrap();
+    assert!(alone.eval_media(&Arc::new(odd)).is_err());
 }
 
 #[test]

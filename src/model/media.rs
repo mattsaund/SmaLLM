@@ -509,6 +509,20 @@ impl Prompt {
         self.tokens.is_empty()
     }
 
+    /// The prompt in parts that are read one after another: each piece of
+    /// media, and the tokens between them, at most `most` at a time.
+    pub(super) fn runs(&self, most: usize) -> Vec<Run<'_>> {
+        let tokens = |range: std::ops::Range<usize>| self.tokens[range].chunks(most);
+        let (mut runs, mut at) = (Vec::new(), 0);
+        for placed in &self.media {
+            runs.extend(tokens(at..placed.start).map(Run::Tokens));
+            runs.push(Run::Media(&placed.media));
+            at = placed.end();
+        }
+        runs.extend(tokens(at..self.len()).map(Run::Tokens));
+        runs
+    }
+
     /// The media whose rows include place `index`.
     pub fn media_at(&self, index: usize) -> Option<&Placed> {
         self.media
@@ -581,6 +595,22 @@ impl Prompt {
             at = placed.end();
         }
         !self.tokens[at..].iter().any(|&token| is_media(token))
+    }
+}
+
+/// A part of a prompt. See [`Prompt::runs`].
+pub(super) enum Run<'p> {
+    Tokens(&'p [u32]),
+    Media(&'p Arc<Media>),
+}
+
+impl Run<'_> {
+    /// The places it takes in a context.
+    pub fn places(&self) -> usize {
+        match self {
+            Run::Tokens(tokens) => tokens.len(),
+            Run::Media(media) => media.len(),
+        }
     }
 }
 

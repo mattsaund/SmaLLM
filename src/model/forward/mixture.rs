@@ -7,7 +7,7 @@
 //!   state (Nemotron 3 Super, Maion Coder, Muse Spark). The rows are
 //!   projected into it once, and the sum of the experts' outputs is
 //!   projected back.
-//! - A norm of what each expert puts out (Muse Spark).
+//! - A norm of what each expert puts out (Muse Spark, Ergo).
 //! - A second mixture beside the first one (GroveMoE).
 //!
 //! And what runs the experts that are in other places: those of values (K2
@@ -17,11 +17,11 @@ use std::ops::Range;
 
 use super::join::multiply_each;
 use super::{
-    ActScratch, Engine, ExpertScratch, NO_EXPERT, Pass, Phase, Target, add_experts,
+    ActScratch, Engine, ExpertScratch, NO_EXPERT, Pass, Phase, Target, add_experts, read_row,
     rms_norm_in_place, rms_norm_unit,
 };
 use crate::model::config::{LayerSpec, Routing};
-use crate::model::weights::{ExpertMatrix, Experts, Latent, Linear};
+use crate::model::weights::{ExpertMatrix, Experts, Latent, Linear, Matrix};
 
 impl Pass<'_, '_> {
     /// The scores of a router that reads the rows `x` of the hidden state as
@@ -114,6 +114,28 @@ impl Pass<'_, '_> {
         for row in out.chunks_exact_mut(gain.len()) {
             multiply_each(row, gain);
             rms_norm_unit(self.engine.kernels, row, self.config.post_eps());
+        }
+    }
+
+    /// Normalizes what each expert put out, the rows of `out`, and multiplies
+    /// it by that expert's row of `gains` (Ergo). The rows are in the order of
+    /// `groups`, each of which one of `experts` ran on. `gain` is scratch.
+    pub(super) fn normalize_each(
+        &self,
+        gains: &Matrix,
+        groups: &[Range<usize>],
+        experts: &[usize],
+        out: &mut [f32],
+        gain: &mut Vec<f32>,
+    ) {
+        let (kernels, width) = (self.engine.kernels, gains.cols);
+        gain.resize(width, 0.0);
+        for (group, &expert) in groups.iter().zip(experts) {
+            read_row(self.engine.map, gains, expert, gain);
+            let rows = &mut out[group.start * width..group.end * width];
+            for row in rows.chunks_exact_mut(width) {
+                rms_norm_in_place(kernels, row, gain, self.config.norm_eps);
+            }
         }
     }
 

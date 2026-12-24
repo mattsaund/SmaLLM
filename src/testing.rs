@@ -1,12 +1,34 @@
 //! Shared helpers for unit tests: random data and small synthetic models.
 
 mod mixture;
+mod quark;
 
 use crate::gguf::testing::Builder;
 use crate::tensor::TensorType;
 use crate::tensor::f16::f32_to_f16;
 
 pub(crate) use mixture::MIXTURES;
+
+/// Bytes in base64, with padding.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for group in bytes.chunks(3) {
+        let mut word = [0u8; 3];
+        word[..group.len()].copy_from_slice(group);
+        let bits = u32::from_be_bytes([0, word[0], word[1], word[2]]);
+        for index in 0..4 {
+            let six = (bits >> (18 - 6 * index)) & 63;
+            let padding = index > group.len();
+            out.push(if padding {
+                '='
+            } else {
+                alphabet[six as usize] as char
+            });
+        }
+    }
+    out
+}
 
 /// A small deterministic generator, so a failure reproduces exactly.
 pub(crate) struct Rng(pub u64);
@@ -796,6 +818,7 @@ impl TinyModel {
             // Enough tokens for the images it does not answer with.
             "chameleon" => model.n_vocab = 8200,
             _ if MIXTURES.contains(&arch) => model.set_mixture(),
+            "quark" => model.set_quark(),
             _ => {}
         }
         model
@@ -916,6 +939,9 @@ impl TinyModel {
         }
         if MIXTURES.contains(&self.arch) {
             return self.build_mixture();
+        }
+        if self.arch == "quark" {
+            return self.build_quark();
         }
         let mut rng = Rng(self.seed);
         let arch = self.arch;

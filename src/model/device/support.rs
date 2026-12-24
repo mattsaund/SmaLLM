@@ -11,12 +11,12 @@
 use super::mixers::{MOST_CHANNEL_STATE, MOST_STATE, MOST_TAPS, MOST_WIDTH};
 use crate::gpu::Feature;
 use crate::model::config::{
-    Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Mla, Routing, Scored, Ssm,
+    Beside, Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Mla, Routing, Scored, Ssm,
 };
 use crate::model::head_norm::HeadNorm;
 use crate::model::weights::{
-    AttentionWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, Experts, Extras, FeedForward,
-    Layer, LightningWeights, MambaWeights, MixerWeights, MlaWeights, Weights,
+    AttentionWeights, BesideWeights, ConvWeights, DeltaGates, DeltaWeights, Dense, Experts, Extras,
+    FeedForward, Layer, LightningWeights, MambaWeights, MixerWeights, MlaWeights, Weights,
 };
 
 /// The most experts a layer may have on a GPU, and the most that a row may
@@ -129,6 +129,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         value_routing,
         altup,
         experts_beside,
+        first_values,
         rwkv,
         inkling,
         hyper,
@@ -193,6 +194,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
             "several residual streams of this width",
         ),
         (*experts_beside, "experts beside the network"),
+        (*first_values, "values from the first block"),
         (
             per_layer_inputs.is_some() && config.per_layer_embd % 32 != 0,
             "inputs per layer of this width",
@@ -291,6 +293,10 @@ pub fn layer_lacks(
             beside.is_some() && attn_post_norm.is_some(),
             "norms after blocks beside attention",
         ),
+        (
+            *beside == Some(Beside::ShortConv),
+            "convolutions beside attention",
+        ),
         (*pool_floats > 0, "blocks that keep more than their mixer"),
         (
             attends && mla.is_none() && *head_dim > MOST_HEAD_DIM,
@@ -337,7 +343,7 @@ pub fn layer_lacks(
     if lacks.is_some() {
         return lacks;
     }
-    if let (Some(w), Some(ssm)) = (beside_weights, beside) {
+    if let (Some(BesideWeights::Mamba(w)), Some(Beside::Mamba(ssm))) = (beside_weights, beside) {
         if let Some(lacks) = mamba_lacks(ssm, w) {
             return Some(lacks);
         }
@@ -412,6 +418,7 @@ fn experts_lack(
         shared,
         latent,
         post_norm,
+        shared_norm,
         chunks,
     } = w;
     let shared_lacks = shared.as_ref().and_then(|(dense, _)| dense_lacks(dense));
@@ -420,7 +427,10 @@ fn experts_lack(
         (depth.is_some(), "routers that pass a state on"),
         (by_token.is_some(), "experts by token"),
         (latent.is_some(), "experts in a latent space"),
-        (post_norm.is_some(), "norms of what experts put out"),
+        (
+            post_norm.is_some() || shared_norm.is_some(),
+            "norms of what experts put out",
+        ),
         (
             chunks.is_some() || second.is_some(),
             "a second mixture of experts",

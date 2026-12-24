@@ -75,7 +75,7 @@ impl Pass<'_, '_> {
         // take nothing from the table.
         s.rows.resize(rows.len() * wide, 0.0);
         let (mut picked, mut known) = (Vec::new(), vec![true; rows.len()]);
-        // Rows of media pass through untouched, as the models' codes shut
+        // Rows of media pass through untouched where the models' codes shut
         // their gates (DeepSeek V4.1, Hy 4 Flash).
         let mut media = vec![false; rows.len()];
         let mut before: Vec<u32> = Vec::new();
@@ -91,7 +91,7 @@ impl Pass<'_, '_> {
                 before.extend(&part.tokens[at.saturating_sub(engram.tokens)..at]);
                 let known = &mut known[row - rows.start];
                 *known = engram.hash(own, part.tokens[at], &before, &mut picked);
-                media[row - rows.start] = is_media(part.tokens[at]);
+                media[row - rows.start] = is_media(part.tokens[at]) && !engram.reads_media();
                 let out = &mut s.rows[(row - rows.start) * wide..][..wide];
                 for (&number, out) in picked.iter().zip(out.chunks_exact_mut(width)) {
                     table.table.read(map, number, out);

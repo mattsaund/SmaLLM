@@ -373,8 +373,8 @@ impl Model {
             .iter()
             .filter_map(|layer| layer.experts())
             .all(|experts| experts.by_token.is_none() || experts.media_bias.is_some());
-        // Engram gives a row of media nothing. DeepSeek V4.1's code hashes
-        // nothing across it, Hy 4 Flash's hashes it as its placeholder.
+        // DeepSeek V4.1's code hashes no n-grams across a row of media. Hy 4
+        // Flash's and Qwen 4 Exp's hash it as its placeholder.
         let engram = config
             .engram
             .as_ref()

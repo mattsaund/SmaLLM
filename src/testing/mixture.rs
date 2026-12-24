@@ -6,11 +6,12 @@ use super::{Rng, TinyModel, fitting, random_weights, type_id};
 use crate::gguf::testing::Builder;
 
 /// The architectures written here.
-pub(crate) const MIXTURES: [&str; 17] = [
+pub(crate) const MIXTURES: [&str; 18] = [
     "arctic",
     "beam",
     "cohere2moe",
     "dbrx",
+    "ergo",
     "exaone-moe",
     "flint",
     "grok",
@@ -27,10 +28,10 @@ pub(crate) const MIXTURES: [&str; 17] = [
 ];
 
 /// A file being written, and where its random numbers come from.
-struct File<'a> {
-    spec: &'a TinyModel,
-    builder: &'a mut Builder,
-    rng: Rng,
+pub(super) struct File<'a> {
+    pub spec: &'a TinyModel,
+    pub builder: &'a mut Builder,
+    pub rng: Rng,
 }
 
 impl File<'_> {
@@ -43,11 +44,11 @@ impl File<'_> {
         format!("{}.{suffix}", self.spec.arch)
     }
 
-    fn number(&mut self, suffix: &str, value: usize) {
+    pub fn number(&mut self, suffix: &str, value: usize) {
         self.builder.u32(&self.key(suffix), value as u32);
     }
 
-    fn float(&mut self, suffix: &str, value: f32) {
+    pub fn float(&mut self, suffix: &str, value: f32) {
         self.builder.f32(&self.key(suffix), value);
     }
 
@@ -57,19 +58,19 @@ impl File<'_> {
 
     /// One flag per layer, the first of `values` for the first one, over and
     /// over.
-    fn flags(&mut self, suffix: &str, values: [bool; 4]) {
+    pub fn flags(&mut self, suffix: &str, values: [bool; 4]) {
         let flags: Vec<bool> = (0..self.spec.n_layer).map(|i| values[i % 4]).collect();
         self.builder.bools(&self.key(suffix), &flags);
     }
 
     /// The same for numbers, with `each` giving the number of a layer.
-    fn each(&mut self, suffix: &str, each: impl Fn(usize) -> usize) {
+    pub fn each(&mut self, suffix: &str, each: impl Fn(usize) -> usize) {
         let values: Vec<i32> = (0..self.spec.n_layer).map(|i| each(i) as i32).collect();
         self.builder.i32s(&self.key(suffix), &values);
     }
 
     /// A weight matrix.
-    fn matrix(&mut self, name: &str, rows: usize, cols: usize) {
+    pub fn matrix(&mut self, name: &str, rows: usize, cols: usize) {
         self.stack(name, &[rows], cols);
     }
 
@@ -89,13 +90,46 @@ impl File<'_> {
             .tensor(&format!("{name}.weight"), &dims, type_id(ty), data);
     }
 
-    fn vector(&mut self, name: &str, len: usize, low: f32, high: f32) {
+    pub fn vector(&mut self, name: &str, len: usize, low: f32, high: f32) {
         let values = self.rng.floats(len, low, high);
         self.builder.tensor_f32(name, &[len as u64], &values);
     }
 
+    /// A row of gains for each of `count` experts.
+    fn gains(&mut self, name: &str, count: usize, len: usize) {
+        let values = self.rng.floats(count * len, 0.5, 1.5);
+        self.builder
+            .tensor_f32(name, &[len as u64, count as u64], &values);
+    }
+
+    /// A matrix that files keep in floats.
+    pub fn table(&mut self, name: &str, rows: usize, cols: usize) {
+        let values = self.rng.floats(rows * cols, -0.5, 0.5);
+        self.builder
+            .tensor_f32(name, &[cols as u64, rows as u64], &values);
+    }
+
+    /// A minimal vocabulary: three special tokens, then one per id.
+    pub fn vocabulary(&mut self) {
+        let count = self.spec.n_vocab;
+        let texts: Vec<String> = (0..count)
+            .map(|id| {
+                ["<unk>", "<s>", "</s>"]
+                    .get(id)
+                    .map_or_else(|| format!("w{id}"), |t| t.to_string())
+            })
+            .collect();
+        let refs: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
+        let types: Vec<i32> = (0..count).map(|id| if id < 3 { 3 } else { 1 }).collect();
+        self.builder
+            .string("tokenizer.ggml.model", "llama")
+            .strings("tokenizer.ggml.tokens", &refs)
+            .f32s("tokenizer.ggml.scores", &vec![0.0; count])
+            .i32s("tokenizer.ggml.token_type", &types);
+    }
+
     /// The gains of a norm.
-    fn norm(&mut self, name: &str, len: usize) {
+    pub fn norm(&mut self, name: &str, len: usize) {
         self.vector(&format!("{name}.weight"), len, 0.5, 1.5);
     }
 }
@@ -154,23 +188,7 @@ impl TinyModel {
         }
         self.mixture_settings(&mut f);
 
-        // A minimal vocabulary: three special tokens, then one per id.
-        let texts: Vec<String> = (0..self.n_vocab)
-            .map(|id| {
-                ["<unk>", "<s>", "</s>"]
-                    .get(id)
-                    .map_or_else(|| format!("w{id}"), |t| t.to_string())
-            })
-            .collect();
-        let refs: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
-        let types: Vec<i32> = (0..self.n_vocab)
-            .map(|id| if id < 3 { 3 } else { 1 })
-            .collect();
-        f.builder
-            .string("tokenizer.ggml.model", "llama")
-            .strings("tokenizer.ggml.tokens", &refs)
-            .f32s("tokenizer.ggml.scores", &vec![0.0; self.n_vocab])
-            .i32s("tokenizer.ggml.token_type", &types);
+        f.vocabulary();
 
         f.matrix("token_embd", self.n_vocab, d);
         f.matrix("output", self.n_vocab, d);
@@ -240,6 +258,11 @@ impl TinyModel {
                 f.float("logit_scale", 0.25);
             }
             "dbrx" => f.float("attention.clamp_kqv", 0.4),
+            "ergo" => {
+                f.number("leading_dense_block_count", 1);
+                f.flag("expert_weights_norm", true);
+                f.float("expert_weights_scale", 1.5);
+            }
             "exaone-moe" => {
                 f.number("expert_gating_func", 2);
                 f.flag("expert_weights_norm", true);
@@ -362,7 +385,7 @@ impl TinyModel {
         let name = |part: &str| format!("blk.{layer}.{part}");
         let norms: &[&str] = match self.arch {
             "arctic" => &["ffn_norm", "ffn_norm_exps"],
-            "beam" | "kolibri1" | "bienenelfe1" | "maion-coder" => {
+            "beam" | "kolibri1" | "bienenelfe1" | "maion-coder" | "ergo" => {
                 &["ffn_norm", "post_attention_norm", "post_ffw_norm"]
             }
             "cohere2moe" => &[],
@@ -377,6 +400,7 @@ impl TinyModel {
         let lead = [
             "beam",
             "cohere2moe",
+            "ergo",
             "exaone-moe",
             "flint",
             "laguna",
@@ -387,9 +411,18 @@ impl TinyModel {
             "maion-coder" => layer % 2 == 0,
             _ => layer == 0 && f.is(&lead),
         };
+        // Networks with gates, which Ergo has none of.
+        let gated = !f.is(&["ergo"]);
+        if !gated {
+            for half in ["attn", "ffn"] {
+                f.vector(&name(&format!("{half}_resid_scale.weight")), d, 0.6, 1.0);
+            }
+        }
         if dense || f.is(&["arctic", "grok"]) {
             let width = if f.is(&["arctic"]) { d } else { n_ff };
-            f.matrix(&name("ffn_gate"), width, d);
+            if gated {
+                f.matrix(&name("ffn_gate"), width, d);
+            }
             f.matrix(&name("ffn_up"), width, d);
             f.matrix(&name("ffn_down"), d, width);
         }
@@ -405,10 +438,13 @@ impl TinyModel {
             _ => d,
         };
         f.matrix(&name("ffn_gate_inp"), count, d);
-        f.stack(&name("ffn_gate_exps"), &[n_ff, count], width);
+        if gated {
+            f.stack(&name("ffn_gate_exps"), &[n_ff, count], width);
+        }
         f.stack(&name("ffn_up_exps"), &[n_ff, count], width);
         f.stack(&name("ffn_down_exps"), &[width, count], n_ff);
         let biased = [
+            "ergo",
             "exaone-moe",
             "flint",
             "kolibri1",
@@ -423,6 +459,7 @@ impl TinyModel {
         }
         let shared = [
             "cohere2moe",
+            "ergo",
             "exaone-moe",
             "flint",
             "kolibri1",
@@ -431,9 +468,15 @@ impl TinyModel {
             "step35",
         ];
         if f.is(&shared) {
-            f.matrix(&name("ffn_gate_shexp"), n_ff, d);
+            if gated {
+                f.matrix(&name("ffn_gate_shexp"), n_ff, d);
+            }
             f.matrix(&name("ffn_up_shexp"), n_ff, d);
             f.matrix(&name("ffn_down_shexp"), d, n_ff);
+        }
+        if f.is(&["ergo"]) {
+            f.gains(&name("ffn_post_exp_norm.weight"), count, d);
+            f.norm(&name("ffn_post_shexp_norm"), d);
         }
         if f.is(&["grovemoe"]) {
             f.stack(&name("ffn_gate_chexps"), &[2 * n_ff, count / 2], d);

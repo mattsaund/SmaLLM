@@ -146,11 +146,7 @@ impl Context {
                 cca_kept(&config.layers[0]),
             ),
             None => {
-                let blocks: Vec<bool> = config
-                    .layers
-                    .iter()
-                    .map(|layer| layer.mixer == Mixer::ShortConv)
-                    .collect();
+                let blocks: Vec<bool> = config.layers.iter().map(LayerSpec::convolves).collect();
                 ConvState::split(&blocks, config.conv_kernel, config.n_embd, here)
             }
         };

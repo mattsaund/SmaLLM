@@ -91,8 +91,8 @@ use super::rope::{RopeTables, rope_factors, rotate};
 use super::rwkv::{self, RwkvScratch};
 use super::session::SessionConfig;
 use super::weights::{
-    AttentionWeights, ConvWeights, Dense, Experts, FeedForward, Linear, Matrix, MixerWeights, Norm,
-    PerLayerInputs, PerLayerWeights, Values, Weights,
+    AttentionWeights, BesideWeights, ConvWeights, Dense, ExpertNorm, Experts, FeedForward, Linear,
+    Matrix, MixerWeights, Norm, PerLayerInputs, PerLayerWeights, Values, Weights,
 };
 use altup::AltupScratch;
 use attend::{Query, RelBias, attend};
@@ -545,7 +545,7 @@ impl Scratch {
     fn new(model: &Model, batch: usize, slots: usize, n_ctx: usize, rope: RopeTables) -> Scratch {
         let c = model.config();
         let d = c.n_embd;
-        let conv_scratch = if c.layers.iter().any(|layer| layer.mixer == Mixer::ShortConv) {
+        let conv_scratch = if c.layers.iter().any(LayerSpec::convolves) {
             ConvScratch {
                 b: vec![0.0; batch * d],
                 c: vec![0.0; batch * d],
@@ -559,10 +559,8 @@ impl Scratch {
         let mamba = c
             .layers
             .iter()
-            .find_map(|layer| match (layer.mixer, layer.beside) {
-                (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => Some(MambaScratch::new(&ssm, batch)),
-                _ => None,
-            })
+            .find_map(LayerSpec::ssm)
+            .map(|ssm| MambaScratch::new(&ssm, batch))
             .unwrap_or_default();
         let delta = c
             .layers
@@ -1123,7 +1121,10 @@ impl Worker {
                     row.iter_mut().for_each(|value| *value *= scale);
                 }
                 if let Some((weight, bias)) = &weights.embd_norm {
-                    rwkv::layer_norm(row, weight, bias, eps);
+                    match config.layer_norm || config.rwkv.is_some() {
+                        true => rwkv::layer_norm(row, weight, bias, eps),
+                        false => rms_norm_in_place(kernels, row, weight, eps),
+                    }
                 }
                 if config.unit_embeddings {
                     rms_norm_unit(kernels, row, eps);
@@ -1344,7 +1345,7 @@ impl Worker {
                 }
                 // Side by side with the mixer, the feed-forward network
                 // reads the same, or the block's input behind a norm of its
-                // own. A Mamba block beside the mixer reads the same.
+                // own. A second mixer reads the same.
                 if config.parallel {
                     let rows = run.active.start * d..run.active.end * d;
                     let out = &mut parallel[..n_active * d];
@@ -1391,10 +1392,23 @@ impl Worker {
                 if let Some((smear, added)) = around.zip(added) {
                     smear.apply(&added, true, &mut h[..n_active * d]);
                 }
-                if let Some(weights) = &layer.beside {
-                    pass.mamba(&run, weights, parallel, mamba);
-                    for (value, other) in h[..n_active * d].iter_mut().zip(parallel.iter()) {
-                        *value += other;
+                match &layer.beside {
+                    None => {}
+                    Some(BesideWeights::Mamba(weights)) => {
+                        pass.mamba(&run, weights, parallel, mamba);
+                        for (value, other) in h[..n_active * d].iter_mut().zip(parallel.iter()) {
+                            *value += other;
+                        }
+                    }
+                    Some(BesideWeights::ShortConv(both)) => {
+                        let (weights, share) = &**both;
+                        pass.short_conv(&run, weights, parallel, conv_scratch);
+                        let rows = h[..n_active * d].chunks_exact_mut(d);
+                        for (row, others) in rows.zip(parallel.chunks_exact(d)) {
+                            for ((value, other), share) in row.iter_mut().zip(others).zip(share) {
+                                *value = other + (*value - other) * share;
+                            }
+                        }
                     }
                 }
             }
@@ -2309,6 +2323,11 @@ impl Pass<'_, '_> {
                     None => gates.fill(1.0),
                 }
                 self.dense(shared, spec, h, dense.0, dense.1);
+                if let Some(gain) = &w.shared_norm {
+                    for row in h.chunks_exact_mut(d) {
+                        rms_norm_in_place(kernels, row, gain, config.norm_eps);
+                    }
+                }
                 for (row, &g) in h.chunks_exact_mut(d).zip(gates.iter()) {
                     row.iter_mut().for_each(|value| *value *= g);
                 }
@@ -2481,8 +2500,12 @@ impl Pass<'_, '_> {
                 &mut s.bias,
             );
         }
-        if let Some(gain) = &w.post_norm {
-            self.normalize_experts(gain, out);
+        match &w.post_norm {
+            None => {}
+            Some(ExpertNorm::Shared(gain)) => self.normalize_experts(gain, out),
+            Some(ExpertNorm::Each(gains)) => {
+                self.normalize_each(gains, &s.groups, &s.group_experts, out, &mut s.bias);
+            }
         }
         self.lap(Phase::FeedForwardDown);
     }

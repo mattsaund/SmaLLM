@@ -7,7 +7,7 @@
 
 use super::meta::{Meta, latent};
 use super::{
-    Activation, Chunks, Config, Decay, Decision, DeltaNet, Diffusion, Draft, Gating, Hyper,
+    Activation, Beside, Chunks, Config, Decay, Decision, DeltaNet, Diffusion, Draft, Gating, Hyper,
     Indexer, LayerSpec, Lightning, MAX_TAPS, Merge, Mixer, Mixing, Mla, Passes, QkNorms, Rope,
     Rwkv, Scored, Ssm, T5, Temperature,
 };
@@ -19,7 +19,7 @@ pub const MAX_RUNS: usize = 512;
 
 /// Architectures this engine runs, as named in `general.architecture`.
 #[rustfmt::skip]
-pub const ARCHITECTURES: [&str; 175] = [
+pub const ARCHITECTURES: [&str; 179] = [
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3moe", "gemma3", "gemma4",
     "lfm2", "lfm2moe", "lfm3", "granite", "granitemoe", "olmoe", "smollm3",
     "gemma2", "phi3", "gpt-oss", "phi2", "deepseek", "deepseek2", "mamba",
@@ -45,10 +45,11 @@ pub const ARCHITECTURES: [&str; 175] = [
     "deepseek32", "glm-dsa", "mistral-large4", "dots3note", "minimax-m3",
     "arctic", "beam", "cohere2moe", "dbrx", "exaone-moe", "flint", "grok",
     "grovemoe", "kolibri1", "bienenelfe1", "laguna", "maion-coder", "maple",
-    "mimo2", "muse-spark", "smallthinker", "step35", "aion",
+    "mimo2", "muse-spark", "smallthinker", "step35", "aion", "ergo",
+    "quark",
     "t5", "gemma-embedding2", "dream", "llada", "llada-moe", "rnd1", "clef",
-    "vllm-decision2", "qwen3tts", "moshi", "pockettts", "zonos3", "eagle3",
-    "dflash", "gemma4-assistant",
+    "clef-omni", "clef2", "vllm-decision2", "qwen3tts", "moshi", "pockettts",
+    "zonos3", "eagle3", "dflash", "gemma4-assistant",
 ];
 
 /// Gives the tensors of files that name them their own way the names that
@@ -394,6 +395,24 @@ fn deepstack(meta: &Meta, n_layer: usize) -> Result<usize> {
     }
 }
 
+/// The settings of Clef's head, which decides all questions of a request
+/// together. It is on the layers of Qwen3.5, or Qwen3-Omni's (Clef Omni), or
+/// Qwen 4 Exp's (Clef 2).
+fn joint_decision(meta: &Meta) -> Result<Decision> {
+    let blocks = |key: &str| {
+        let blocks = meta.usize(key).filter(|&blocks| blocks <= 512);
+        blocks.ok_or_else(|| Error::format(format!("missing or invalid {key}")))
+    };
+    Ok(Decision {
+        heads: Some(meta.required("decision.head_count")?)
+            .filter(|heads| (1..=1 << 12).contains(heads))
+            .ok_or_else(|| Error::format("a decision head without attention heads"))?,
+        routing: blocks("decision.routing_block_count")?,
+        joint: blocks("decision.block_count")?,
+        ..decision(meta)?
+    })
+}
+
 /// The settings of a head that scores the options of one question.
 fn decision(meta: &Meta) -> Result<Decision> {
     let eps = meta.f32("attention.layer_norm_epsilon");
@@ -485,6 +504,9 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
     let (window, rope_scale) = (*window, *rope_scale);
     let (n_embd, n_layer) = (config.n_embd, config.n_layer);
     let arch = config.arch.clone();
+    if matches!(arch.as_str(), "clef" | "clef-omni" | "clef2") {
+        config.decision = Some(joint_decision(meta)?);
+    }
 
     match arch.as_str() {
         // Llama weights are stored so that neighbors rotate together.
@@ -501,23 +523,9 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         "vllm-decision2" => config.decision = Some(decision(meta)?),
         // Qwen3-Next and Qwen3.5: three of four layers are gated delta nets.
         // The attention of the others has a gate on every output. Clover is
-        // built like Qwen3.5. Clef is one with a head that decides several
-        // questions together.
+        // built like Qwen3.5. Clef is one with a head that decides the
+        // questions of a request together.
         "qwen3next" | "qwen35" | "qwen35moe" | "clover_moe" | "clef" => {
-            if arch == "clef" {
-                let blocks = |key: &str| {
-                    let blocks = meta.usize(key).filter(|&blocks| blocks <= 512);
-                    blocks.ok_or_else(|| Error::format(format!("missing or invalid {key}")))
-                };
-                config.decision = Some(Decision {
-                    heads: Some(meta.required("decision.head_count")?)
-                        .filter(|heads| (1..=1 << 12).contains(heads))
-                        .ok_or_else(|| Error::format("a decision head without attention heads"))?,
-                    routing: blocks("decision.routing_block_count")?,
-                    joint: blocks("decision.block_count")?,
-                    ..decision(meta)?
-                });
-            }
             config.ffn_norm = "post_attention_norm";
             weigh_experts(config, Gating::Softmax, true);
             // llama.cpp hard-codes Clover's epsilon.
@@ -530,7 +538,7 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             // Qwen3.5 places the rows of images by M-RoPE, whose sections
             // take turns pair by pair, as Qwen3-VL's do. Text turns as it
             // would without them.
-            if matches!(arch.as_str(), "qwen35" | "qwen35moe") {
+            if matches!(arch.as_str(), "qwen35" | "qwen35moe" | "clef") {
                 config.rope_sections = meta.rope_sections()?;
                 config.rope_interleaved = true;
             }
@@ -538,8 +546,11 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         // Qwen 4 Exp: these layers with sigmoids for gates, between
         // hyper-connections that normalize what halves read. The attention
         // chooses blocks of positions, and one of the delta nets has a table
-        // of n-grams in front of it.
-        "qwen4exp" => {
+        // of n-grams in front of it, which hashes an image as its
+        // placeholder.
+        "qwen4exp" | "clef2" => {
+            config.rope_sections = meta.rope_sections()?;
+            config.rope_interleaved = true;
             weigh_unscaled(config, Gating::Softmax, true);
             config.pre_norms = false;
             config.hyper = Some(Hyper {
@@ -577,6 +588,11 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 .is_some_and(|engram| engram.taps == 0)
             {
                 return Err(Error::format("Engram without a convolution"));
+            }
+            if let Some(engram) = &mut config.engram {
+                let placeholder = meta.usize("ple.image_token_id").filter(|&token| token > 0);
+                let placeholder = placeholder.and_then(|token| u32::try_from(token).ok());
+                engram.media_token = Some(placeholder.unwrap_or(engram.pad));
             }
         }
         // The text side of ZONOS3: the same layers, with attention that has a
@@ -713,7 +729,7 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 .iter_mut()
                 .for_each(|layer| layer.window = window);
         }
-        "qwen3vlmoe" => {
+        "qwen3vlmoe" | "clef-omni" => {
             weigh_experts(config, Gating::Softmax, true);
             config.rope_sections = meta.rope_sections()?;
             config.rope_interleaved = true;
@@ -1180,7 +1196,7 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
         "falcon-h1" => {
             let ssm = meta.ssm(true)?;
             for layer in &mut config.layers {
-                layer.beside = Some(ssm);
+                layer.beside = Some(Beside::Mamba(ssm));
             }
         }
         // Jamba: Mamba blocks, and attention without positions in the
@@ -1738,6 +1754,25 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 layer.rope_scale = 1.0;
             }
         }
+        // Ergo: a norm for what each expert puts out, with gains of its own,
+        // and factors for each channel of the hidden state where a half of a
+        // block joins it. Three of four layers have windows, and only those
+        // rotate.
+        "ergo" => {
+            config.required = &[
+                "attn_q_norm",
+                "attn_k_norm",
+                "post_attention_norm",
+                "attn_resid_scale",
+                "post_ffw_norm",
+                "ffn_resid_scale",
+            ];
+            config.rope = Rope::Pairs;
+            use_ungated(config, Activation::ReluSquared);
+            sigmoid_by_default(config, meta);
+            normalize_if_told(config, meta);
+            settings.rotate_windows_only(config, 4, config.layers[0].rope_base)?;
+        }
         // SmallThinker: a router that reads the block's input before
         // attention, and experts with ReLU. In the models with windows every
         // fourth layer sees everything and does not rotate. llama.cpp gives
@@ -2067,6 +2102,48 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                         layer.window = window;
                     }
                 }
+            }
+        }
+        // Quark: blocks whose attention has a window run a short convolution
+        // beside it, and rotate plainly. The others see everything, at
+        // stretched positions. Each half of a block takes a smaller share of
+        // the hidden state than the one before, and the values of the first
+        // block join those of all others.
+        "quark" => {
+            config.required = &[
+                "attn_q_norm",
+                "attn_k_norm",
+                "post_attention_norm",
+                "post_ffw_norm",
+            ];
+            config.embedding_norm = true;
+            config.first_values = true;
+            config.activation = Activation::ReluSquared;
+            config.conv_kernel = meta.required("shortconv.l_cache")?;
+            settings.need_windows(config, 4)?;
+            if meta.f32("rope.freq_base_swa").is_none() {
+                return Err(Error::format("quark: missing rope.freq_base_swa"));
+            }
+            for (layer, local) in settings.windows(config, 4) {
+                if local {
+                    settings.make_local(layer);
+                    rotate_plainly(layer);
+                    layer.beside = Some(Beside::ShortConv);
+                }
+            }
+            // Every block takes parts of the first one's values.
+            let width = config.layers.first().map_or(0, |layer| layer.head_dim);
+            if config.layers.iter().any(|layer| layer.head_dim != width) {
+                return Err(Error::format("quark: heads of different widths"));
+            }
+            // The embedding counts as the first of the `parts` of a sum.
+            let share = |parts: usize| {
+                let parts = parts as f32;
+                [((parts - 1.0) / parts).sqrt(), 1.0 / parts.sqrt()]
+            };
+            for (index, layer) in config.layers.iter_mut().enumerate() {
+                layer.attn_scales = share(2 * index + 2);
+                layer.ffn_scales = share(2 * index + 3);
             }
         }
         // Every RWKV block mixes time with a recurrent state and normalizes

@@ -119,6 +119,7 @@ SmaLLM/
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
 │   │   ├── compose.rs       characters composed (NFC), and which models do that
+│   │   ├── dna.rs           the Carbon models' pieces of DNA, beside BPE
 │   │   ├── infill.rs        the tokens and prompts that have a model fill a gap in code
 │   │   ├── merge.rs         the pair merging loop both kinds share
 │   │   ├── pretok.rs        word splitting: fast scanners and the families
@@ -388,7 +389,8 @@ SmaLLM/
 │   │   ├── tinyvoca.rs      tiny-voca's: the same, a sentence at a time
 │   │   └── moshi.rs         Moshi's loop, which listens as it speaks: Hibiki on a stream
 │   ├── testing.rs           synthetic models for unit tests
-│   └── testing/mixture.rs   those with experts that other models do not have
+│   ├── testing/mixture.rs   those with experts that other models do not have
+│   └── testing/quark.rs     Quark, with convolutions beside attention
 ├── cli/                     the program around the engine, as a crate compiled for size
 │   └── src/
 │       ├── lib.rs           command dispatch and help
@@ -512,6 +514,10 @@ SmaLLM/
 │       ├── live.c           llama.cpp's transcripts of a stream, for tests/golden/live
 │       ├── gen.c            the sound of llama.cpp's synthesizers, for tests/compare.rs
 │       ├── prompt.cpp       the prompts of speech models' templates, for tests/golden/tts
+│       ├── sampling.py      odds after llama.cpp's sampling steps, for
+│       │                    tests/golden/sampling.json
+│       ├── decide.py        answers of a decision model in llama.cpp's server,
+│       │                    for tests/golden/decide.json
 │       ├── standard.patch   llama.cpp's encoders as the models were trained
 │       ├── quant.c          the vectors in tests/golden/quant
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image

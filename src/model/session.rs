@@ -1042,7 +1042,7 @@ impl Session {
     /// Whether this session can read `media`.
     fn check_media(&self, media: &Media) -> Result<()> {
         let config = self.model.config();
-        if media.width() != config.media_width() {
+        if !config.takes_media_of(media.width()) {
             return Err(Error::invalid(format!(
                 "media of rows of {} floats for a model that reads {}",
                 media.width(),

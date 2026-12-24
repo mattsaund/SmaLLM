@@ -19,8 +19,8 @@ use crate::tensor::quant::dequantize_row;
 
 use super::blocks::{CompressWeights, IndexerWeights};
 use super::config::{
-    Config, Decay, DeltaKind, DeltaNet, Indexer, LayerSpec, Mixer, Passes, Routing, Rwkv, Scored,
-    Ssm, Switch,
+    Beside, Config, Decay, DeltaKind, DeltaNet, Indexer, LayerSpec, Mixer, Passes, Routing, Rwkv,
+    Scored, Ssm, Switch,
 };
 use super::decide::DecisionHead;
 use super::draft::{self, DraftWeights};
@@ -243,6 +243,30 @@ pub enum Values {
     Embedded(Linear),
     /// Experts chosen for each token make them (K2 Horizon).
     Experts(ValueExperts),
+    /// The values of the first block, which later ones take parts of (Quark).
+    First,
+    /// Those of a later one.
+    AfterFirst(FirstValues),
+}
+
+/// How the values of the first block join those of a later one. What a block
+/// reads makes a gate for each of its value heads, and how much each head of
+/// the first block adds to it.
+pub struct FirstValues {
+    /// The map that makes both: first the gates, then a row of parts for each
+    /// head.
+    pub parts: Linear,
+    /// What is added to the parts, whatever the block reads.
+    pub always: Vec<f32>,
+    /// Value heads of the first block.
+    pub heads: usize,
+}
+
+/// What runs beside the attention of a block, see [`Beside`].
+pub enum BesideWeights {
+    Mamba(Box<MambaWeights>),
+    /// The convolution, and the share of attention's output in each channel.
+    ShortConv(Box<(ConvWeights, Vec<f32>)>),
 }
 
 /// Value projections, of which a router picks a few for each token.
@@ -777,11 +801,23 @@ pub struct Experts {
     pub shared: Option<(Dense, Option<Linear>)>,
     /// The space the experts work in, when it is not the hidden state's.
     pub latent: Option<Latent>,
-    /// The gains that multiply what each expert puts out, which is then
-    /// RMS-normalized, before the router's weights apply (Muse Spark).
-    pub post_norm: Option<Vec<f32>>,
+    /// The norm of what each expert puts out, before the router's weights
+    /// apply.
+    pub post_norm: Option<ExpertNorm>,
+    /// The gains of the RMS norm of what the shared expert puts out (Ergo).
+    pub shared_norm: Option<Vec<f32>>,
     /// The second mixture of GroveMoE, whose router is the first one's.
     pub chunks: Option<Box<Experts>>,
+}
+
+/// An RMS norm of what experts put out.
+pub enum ExpertNorm {
+    /// Gains that all experts have in common. They multiply what is
+    /// normalized then (Muse Spark).
+    Shared(Vec<f32>),
+    /// A row of gains for each expert, which multiply what is normalized
+    /// already (Ergo). They stay in the file until a row is used.
+    Each(Matrix),
 }
 
 impl Experts {
@@ -806,6 +842,7 @@ impl Experts {
             shared: None,
             latent: None,
             post_norm: None,
+            shared_norm: None,
             chunks: None,
         }
     }
@@ -914,7 +951,7 @@ pub struct Layer {
     pub mixer: MixerWeights,
     /// A Mamba block that reads what the mixer reads and adds to what it
     /// puts out (Falcon-H1).
-    pub beside: Option<Box<MambaWeights>>,
+    pub beside: Option<BesideWeights>,
     /// Normalization of the mixer's output, when the model has it.
     pub attn_post_norm: Option<Vec<f32>>,
     /// The norm of what the feed-forward network reads. `None` when it reads
@@ -1400,7 +1437,7 @@ impl Weights {
         } else {
             None
         };
-        // RWKV normalizes the embeddings, and so does ModernBERT.
+        // RWKV normalizes the embeddings, and so do ModernBERT and Quark.
         let channel_mixing = config.rwkv.is_some_and(|rwkv| !rwkv.qwen);
         let embd_norm = if channel_mixing || config.embedding_norm {
             let bias = optional_vector(file, "token_embd_norm.bias", d)?;
@@ -1418,6 +1455,7 @@ impl Weights {
         // Feed-forward widths, which come from the tensors.
         let mut widths: Vec<(usize, usize)> = Vec::with_capacity(config.n_layer);
         let normed = config.pre_norms || config.normed_streams();
+        let first_heads = config.layers.first().map_or(0, |layer| layer.n_head_kv);
         for (layer, spec) in config.layers.iter_mut().enumerate() {
             let index = blocks[layer];
             // A block that runs again has the weights of its first run.
@@ -1513,6 +1551,13 @@ impl Weights {
                         }
                     };
                     let values = match &kv {
+                        Some(_) if config.first_values => Some(first_value_heads(
+                            file,
+                            index,
+                            d,
+                            spec.n_head_kv,
+                            first_heads,
+                        )?),
                         Some((_, v)) => {
                             let projected = v.is_some();
                             values(file, index, d, spec, config.value_routing, projected)?
@@ -1567,25 +1612,7 @@ impl Weights {
                 }
                 Mixer::Linear => MixerWeights::Linear(layer_whole("attn_output", d, d)?),
                 Mixer::ShortConv => {
-                    let taps = config.conv_kernel;
-                    let kernel = taps_first(file, &name("shortconv.conv.weight"), taps, d)?;
-                    let in_proj = layer_whole("shortconv.in_proj", 3 * d, d)?;
-                    let part = |index: usize| Linear {
-                        matrix: in_proj.matrix,
-                        first_row: index * d,
-                        rows: d,
-                        bias: in_proj
-                            .bias
-                            .as_ref()
-                            .map(|bias| bias[index * d..(index + 1) * d].to_vec()),
-                    };
-                    MixerWeights::ShortConv(ConvWeights {
-                        b: part(0),
-                        c: part(1),
-                        x: part(2),
-                        kernel,
-                        out_proj: layer_whole("shortconv.out_proj", d, d)?,
-                    })
+                    MixerWeights::ShortConv(short_conv(file, index, d, config.conv_kernel)?)
                 }
                 Mixer::Mamba(ssm) => MixerWeights::Mamba(Box::new(mamba(file, index, d, &ssm)?)),
                 Mixer::DeltaNet(shape) => {
@@ -1608,7 +1635,15 @@ impl Weights {
                 Mixer::None => MixerWeights::None,
             };
             let beside = match spec.beside {
-                Some(ssm) => Some(Box::new(mamba(file, index, d, &ssm)?)),
+                Some(Beside::Mamba(ssm)) => {
+                    let weights = mamba(file, index, d, &ssm)?;
+                    Some(BesideWeights::Mamba(Box::new(weights)))
+                }
+                Some(Beside::ShortConv) => {
+                    let weights = short_conv(file, index, d, config.conv_kernel)?;
+                    let share = vector(file, &name("local_mix.weight"), d)?;
+                    Some(BesideWeights::ShortConv(Box::new((weights, share))))
+                }
                 None => None,
             };
 
@@ -2017,6 +2052,50 @@ fn values(
         return Ok(Some(Values::Embedded(gate)));
     }
     Ok(None)
+}
+
+/// Binds what the values of the first block add to the `heads` value heads
+/// of block `index` (Quark). `first_heads` is how many the first block has.
+fn first_value_heads(
+    file: &Gguf,
+    index: usize,
+    d: usize,
+    heads: usize,
+    first_heads: usize,
+) -> Result<Values> {
+    if index == 0 {
+        return Ok(Values::First);
+    }
+    let name = |part: &str| format!("blk.{index}.attn_value_res_{part}");
+    Ok(Values::AfterFirst(FirstValues {
+        parts: whole(file, &name("z"), heads * (1 + first_heads), d)?,
+        always: vector(file, &name("lambda.weight"), heads * first_heads)?,
+        heads: first_heads,
+    }))
+}
+
+/// Binds the short convolution of block `index`, which reads `taps`
+/// positions.
+fn short_conv(file: &Gguf, index: usize, d: usize, taps: usize) -> Result<ConvWeights> {
+    let name = |part: &str| format!("blk.{index}.shortconv.{part}");
+    let kernel = taps_first(file, &name("conv.weight"), taps, d)?;
+    let in_proj = whole(file, &name("in_proj"), 3 * d, d)?;
+    let part = |index: usize| Linear {
+        matrix: in_proj.matrix,
+        first_row: index * d,
+        rows: d,
+        bias: in_proj
+            .bias
+            .as_ref()
+            .map(|bias| bias[index * d..(index + 1) * d].to_vec()),
+    };
+    Ok(ConvWeights {
+        b: part(0),
+        c: part(1),
+        x: part(2),
+        kernel,
+        out_proj: whole(file, &name("out_proj"), d, d)?,
+    })
 }
 
 /// Binds the time mixing of RWKV block `index`.
@@ -2488,8 +2567,21 @@ pub(super) fn experts(
         scales,
         shared,
         latent,
-        post_norm: optional_vector(file, &name("ffn_post_exp_norm.weight"), width)?,
+        post_norm: expert_norm(file, &name("ffn_post_exp_norm.weight"), count, width)?,
+        shared_norm: optional_vector(file, &name("ffn_post_shexp_norm.weight"), d)?,
         ..Experts::plain(router, gate, up, down)
+    })
+}
+
+/// Binds the norm of what `count` experts put out, when they have one: gains
+/// for all of them, or a row for each.
+fn expert_norm(file: &Gguf, name: &str, count: usize, width: usize) -> Result<Option<ExpertNorm>> {
+    Ok(match file.tensor(name) {
+        None => None,
+        Some(tensor) if tensor.n_elements() == width => {
+            Some(ExpertNorm::Shared(vector(file, name, width)?))
+        }
+        Some(_) => Some(ExpertNorm::Each(matrix(file, name, count, width)?)),
     })
 }
 

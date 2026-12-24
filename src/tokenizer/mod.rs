@@ -24,6 +24,7 @@
 //! The vocabulary is never copied out of the model file. See `vocab.rs`.
 
 mod compose;
+mod dna;
 mod infill;
 mod merge;
 mod plamo;
@@ -126,6 +127,21 @@ enum Fragment {
 /// The zero width character that keeps two others from joining.
 const JOINER: char = '\u{200C}';
 
+/// Where a text gets a space that it does not have, by the scheme that a file
+/// names (`tokenizer.ggml.metaspace.prepend_scheme`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lead {
+    /// As the kind of the vocabulary has it: a SentencePiece model with
+    /// `add_space_prefix` puts one before text that starts a prompt or
+    /// follows a special token, and a BPE model none.
+    Usual,
+    /// Only before text that starts a prompt, unless it begins with one.
+    First,
+    /// Before every word of a BPE model: each line begins with a space, and
+    /// each space begins a word (mmBERT).
+    Always,
+}
+
 /// A model's tokenizer.
 pub struct Tokenizer {
     kind: Kind,
@@ -149,8 +165,11 @@ pub struct Tokenizer {
     add_bos: bool,
     add_eos: bool,
     add_space_prefix: bool,
+    lead: Lead,
     /// Tokens that end generation.
     end_tokens: Vec<u32>,
+    /// Tokens that are never to be written, sorted.
+    suppressed: Vec<u32>,
     infill: InfillTokens,
     /// The unknown token, and the separator that ends a WordPiece input.
     unk: Option<u32>,
@@ -175,6 +194,8 @@ pub struct Tokenizer {
     rwkv: Option<rwkv::Escaped>,
     /// The settings of a PLaMo tokenizer.
     plamo: Option<plamo::Plamo>,
+    /// The tokens for DNA in the vocabularies of the Carbon models.
+    dna: Option<dna::Dna>,
 }
 
 impl crate::chat::Vocabulary for Tokenizer {
@@ -218,7 +239,9 @@ impl Tokenizer {
             add_bos: false,
             add_eos: false,
             add_space_prefix: false,
+            lead: Lead::Usual,
             end_tokens: Vec::new(),
+            suppressed: Vec::new(),
             infill: InfillTokens::default(),
             unk: None,
             sep: None,
@@ -234,6 +257,7 @@ impl Tokenizer {
             unigram: None,
             rwkv: None,
             plamo: None,
+            dna: None,
         })
     }
 
@@ -242,7 +266,7 @@ impl Tokenizer {
         let model = file.get_str("tokenizer.ggml.model").unwrap_or("llama");
         let kind = match model {
             "llama" => Kind::SentencePiece,
-            "gpt2" | "gemma4" | "whitespace" => Kind::Bpe,
+            "gpt2" | "gemma4" | "whitespace" | "hybriddna" => Kind::Bpe,
             "bert" => Kind::WordPiece,
             "t5" => Kind::Unigram,
             "rwkv" => Kind::Rwkv,
@@ -380,6 +404,18 @@ impl Tokenizer {
         let add_space_prefix = file
             .get_bool("tokenizer.ggml.add_space_prefix")
             .unwrap_or(kind == Kind::SentencePiece);
+        let lead = match file.get_str("tokenizer.ggml.metaspace.prepend_scheme") {
+            Some("first") => Lead::First,
+            Some("always") => Lead::Always,
+            Some("never") => Lead::Usual,
+            Some(other) => {
+                return Err(Error::unsupported(format!(
+                    "spaces before words by the scheme {other:?}"
+                )));
+            }
+            None if pre_name == "mmbert" => Lead::Always,
+            None => Lead::Usual,
+        };
         // RoBERTa's vocabularies part a pair of texts.
         let separates = matches!(&pre_name[..], "jina-v1-en" | "jina-v2-code" | "roberta-bpe");
         let soprano = pre_name == "soprano";
@@ -401,7 +437,9 @@ impl Tokenizer {
             add_bos,
             add_eos,
             add_space_prefix,
+            lead,
             end_tokens: Vec::new(),
+            suppressed: Vec::new(),
             infill: InfillTokens::default(),
             unk,
             sep,
@@ -416,7 +454,12 @@ impl Tokenizer {
             unigram: None,
             rwkv: None,
             plamo: None,
+            dna: None,
         };
+        if model == "hybriddna" {
+            let finds = file.get_bool("tokenizer.ggml.dna_auto_tags");
+            tokenizer.dna = dna::Dna::new(&tokenizer, finds.unwrap_or(false));
+        }
         if matches!(kind, Kind::WordPiece | Kind::Unigram) {
             tokenizer.max_token_len = (0..n_tokens)
                 .map(|id| tokenizer.tokens.get(id).len())
@@ -505,6 +548,13 @@ impl Tokenizer {
         end_tokens.dedup();
         tokenizer.end_tokens = end_tokens;
         tokenizer.eot = eot;
+        if let Some(array) = file.get_array("tokenizer.ggml.suppress_tokens") {
+            let ids = (0..array.len()).filter_map(|index| array.unsigned(index));
+            let known = ids.filter(|&id| id < n_tokens as u64);
+            tokenizer.suppressed = known.map(|id| id as u32).collect();
+            tokenizer.suppressed.sort_unstable();
+            tokenizer.suppressed.dedup();
+        }
 
         let mut special: Vec<u32> = (0..n_tokens as u32)
             .filter(|&id| tokenizer.attrs[id as usize] & attr::SPECIAL != 0)
@@ -572,6 +622,15 @@ impl Tokenizer {
     /// The tokens that end generation.
     pub fn end_tokens(&self) -> &[u32] {
         &self.end_tokens
+    }
+
+    /// The tokens that the file says are never to be written, sorted: they
+    /// stand for an image or a sound (Gemma 4), or were never trained
+    /// (MiniMax). A sampler [for this tokenizer] never picks one.
+    ///
+    /// [for this tokenizer]: crate::sampler::Sampler::for_tokenizer
+    pub fn suppressed(&self) -> &[u32] {
+        &self.suppressed
     }
 
     /// The tokens that mark a gap for the model to fill.
@@ -654,9 +713,10 @@ impl Tokenizer {
             out.extend(self.bos);
         }
         // A space is put before text that starts the prompt or follows a
-        // special token, when the model wants one.
+        // special token, when the model wants one, or only before what starts
+        // the prompt.
         let mut after_special = true;
-        for fragment in self.partition(bytes, &trusted) {
+        for (index, fragment) in self.partition(bytes, &trusted).into_iter().enumerate() {
             match fragment {
                 Fragment::Token(id) => {
                     out.push(id);
@@ -664,9 +724,20 @@ impl Tokenizer {
                 }
                 Fragment::Text(range) => {
                     let text = self.normalized(&bytes[range]);
+                    let spaced = text.starts_with(b" ") || text.starts_with(SPACE_MARK.as_bytes());
+                    let starts = self.lead == Lead::First && index == 0 && !spaced;
                     match self.kind {
                         Kind::SentencePiece => {
-                            self.encode_sentencepiece(&text, after_special, &mut out);
+                            let lead = match self.lead {
+                                Lead::First => starts,
+                                _ => after_special,
+                            };
+                            let lead = lead && self.add_space_prefix;
+                            self.encode_sentencepiece(&text, lead, &mut out);
+                        }
+                        Kind::Bpe if starts => {
+                            let text = String::from_utf8_lossy(&text);
+                            self.encode_bpe(&format!("{SPACE_MARK}{text}"), &mut out);
                         }
                         Kind::Bpe if self.drops_whitespace => {
                             let text = String::from_utf8_lossy(&text);
@@ -685,7 +756,13 @@ impl Tokenizer {
                             let text = String::from_utf8_lossy(&text);
                             self.encode_bpe(&soprano_text(&text), &mut out)
                         }
-                        Kind::Bpe => self.encode_bpe(&String::from_utf8_lossy(&text), &mut out),
+                        Kind::Bpe => {
+                            let text = String::from_utf8_lossy(&text);
+                            match &self.dna {
+                                Some(dna) => self.encode_with_dna(dna, &text, &mut out),
+                                None => self.encode_bpe(&text, &mut out),
+                            }
+                        }
                         Kind::WordPiece => self.encode_wordpiece(
                             &String::from_utf8_lossy(&text),
                             self.normalizer,
@@ -796,6 +873,8 @@ impl Tokenizer {
                 append_unmarked(text, out);
             } else if self.pre.raw_bytes {
                 out.extend_from_slice(text);
+            } else if let Some(bases) = self.dna.as_ref().and_then(|_| dna::bases(text)) {
+                out.extend_from_slice(bases);
             } else {
                 append_byte_level(text, out);
             }
@@ -875,12 +954,13 @@ impl Tokenizer {
         fragments
     }
 
-    /// Tokenizes plain text the SentencePiece way.
-    fn encode_sentencepiece(&self, text: &[u8], after_special: bool, out: &mut Vec<u32>) {
+    /// Tokenizes plain text the SentencePiece way, as if a space came before
+    /// it where `lead` is set.
+    fn encode_sentencepiece(&self, text: &[u8], lead: bool, out: &mut Vec<u32>) {
         // Spaces become the visible space mark, which is how the vocabulary
         // spells them.
         let mut marked = Vec::with_capacity(text.len() + text.len() / 2 + 4);
-        if self.add_space_prefix && after_special {
+        if lead {
             marked.extend_from_slice(SPACE_MARK.as_bytes());
         }
         for &byte in text {
@@ -942,11 +1022,8 @@ impl Tokenizer {
 
         let mut word = Vec::new();
         let mut pieces = Vec::new();
-        let mut start = 0;
-        for end in self.pre.split(text) {
+        let mut add = |raw: &[u8], out: &mut Vec<u32>| {
             word.clear();
-            let raw = &text.as_bytes()[start..end];
-            start = end;
             if self.pre.raw_bytes {
                 word.extend_from_slice(raw);
             } else {
@@ -969,7 +1046,7 @@ impl Tokenizer {
             if whole {
                 if let Some(id) = self.find(&word) {
                     out.push(id);
-                    continue;
+                    return;
                 }
             }
             merge::merge(&word, merge::char_lengths(&word), rank_of, &mut pieces);
@@ -989,6 +1066,24 @@ impl Tokenizer {
                     ),
                     None => out.extend(piece.iter().filter_map(|&byte| self.find(&[byte]))),
                 }
+            }
+        };
+        let mut start = 0;
+        for end in self.pre.split(text) {
+            let raw = &text[start..end];
+            start = end;
+            if self.lead != Lead::Always || raw.bytes().all(|byte| byte == b'\n') {
+                add(raw.as_bytes(), out);
+                continue;
+            }
+            // Every word begins with a space, also the first of a line that
+            // has none.
+            for word in raw
+                .strip_prefix(SPACE_MARK)
+                .unwrap_or(raw)
+                .split(SPACE_MARK)
+            {
+                add(format!("{SPACE_MARK}{word}").as_bytes(), out);
             }
         }
     }

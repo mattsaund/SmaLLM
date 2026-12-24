@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::super::plain::{
     Plain, Small, VOCAB, add, attend, damaged, dot, gelu_exact, relative_error, softmax,
 };
-use super::super::{Embedder, Input, Model, Pooling, Session, SessionConfig};
+use super::super::{Embedder, Input, Layout, Media, Model, Pooling, Session, SessionConfig};
 use super::*;
 use crate::tensor::TensorType;
 
@@ -125,6 +125,11 @@ fn tokens(n: usize, salt: usize) -> Vec<u32> {
     (0..n)
         .map(|i| ((i * 7 + i / 5 + salt) % VOCAB) as u32)
         .collect()
+}
+
+/// A prompt of text alone.
+fn text(tokens: &[u32]) -> Prompt {
+    Prompt::from_tokens(tokens.to_vec())
 }
 
 /// What comes out of the blocks for every token.
@@ -313,9 +318,9 @@ fn each_option_is_scored_like_a_plain_head_does_it() {
         let expected = plain_each(&file, &states(&model, &tokens), &asked);
         for (threads, batch) in [(1, 64), (3, 7), (2, 1)] {
             let asked = std::slice::from_ref(&asked);
-            let got = session(&model, threads, batch).decide(&tokens, asked);
+            let got = session(&model, threads, batch).decide(&text(&tokens), asked);
             assert!(relative_error(&got.unwrap(), &expected) < 1e-3);
-            let got = held.decide(&tokens, asked).unwrap();
+            let got = held.decide(&text(&tokens), asked).unwrap();
             assert!(relative_error(&got, &expected) < 1e-3);
             assert_eq!(held.tokens(), &tokens[..]);
         }
@@ -350,11 +355,11 @@ fn questions_are_decided_together_like_a_plain_head_does_it() {
                 let hidden = states(&model, &tokens);
                 let expected = plain_joint(&file, &hidden, &tokens, asked, blocks);
                 for (threads, batch) in [(1, 64), (3, 7)] {
-                    let got = session(&model, threads, batch).decide(&tokens, asked);
+                    let got = session(&model, threads, batch).decide(&text(&tokens), asked);
                     let error = relative_error(&got.unwrap(), &expected);
                     assert!(error < 1e-3, "{blocks:?} {n}: error {error}");
                 }
-                let got = held.decide(&tokens, asked).unwrap();
+                let got = held.decide(&text(&tokens), asked).unwrap();
                 assert!(relative_error(&got, &expected) < 1e-3);
                 // Nothing is kept of it.
                 assert_eq!(held.cache_bytes(), 0);
@@ -370,14 +375,79 @@ fn quantized_heads_run_in_batches_of_any_size() {
         text: 20..30,
         options: vec![5..8, 10..12, 13..19],
     }];
-    let tokens = tokens(40, 1);
+    let prompt = text(&tokens(40, 1));
     for blocks in [None, Some((1, 1))] {
         let model = load(blocks, TensorType::Q8_0);
-        let one = session(&model, 1, 1).decide(&tokens, &asked).unwrap();
+        let one = session(&model, 1, 1).decide(&prompt, &asked).unwrap();
         let one: Vec<f64> = one.iter().map(|&v| v as f64).collect();
-        let all = session(&model, 2, 64).decide(&tokens, &asked).unwrap();
+        let all = session(&model, 2, 64).decide(&prompt, &asked).unwrap();
         assert!(relative_error(&all, &one) < 0.1);
     }
+}
+
+/// The head reads the rows of images and sounds as it reads tokens: rows
+/// that are the embeddings of tokens are worth as much as those tokens.
+#[test]
+fn media_is_read_like_the_tokens_it_could_be() {
+    let asked = [
+        Asked {
+            kind: QuestionKind::Choice,
+            text: 320..330,
+            options: vec![332..335, 336..340],
+        },
+        Asked {
+            kind: QuestionKind::Noul,
+            text: 341..342,
+            options: vec![343..345, 346..350],
+        },
+    ];
+    let model = load(Some((1, 1)), TensorType::F32);
+    let file = Plain(model.gguf());
+    let tokens = tokens(352, 3);
+    let expected = session(&model, 2, 32).decide(&text(&tokens), &asked);
+    let expected: Vec<f64> = expected.unwrap().iter().map(|&v| v as f64).collect();
+    // Two in a row, after more tokens than are read at once, and one before.
+    let places = [2..5, 270..300, 300..311];
+    let prompt = |salt: f32| {
+        let mut prompt = Prompt::default();
+        let mut at = 0;
+        for (id, place) in places.iter().enumerate() {
+            prompt.push_tokens(&tokens[at..place.start]);
+            let own = tokens[place.clone()].iter();
+            let rows = own.flat_map(|&token| file.row("token_embd.weight", token as usize));
+            let rows = rows.map(|value| value as f32 + salt).collect();
+            let media = Media::new(rows, D, Layout::Line, id as u64).unwrap();
+            prompt.push_media(Arc::new(media));
+            at = place.end;
+        }
+        prompt.push_tokens(&tokens[at..]);
+        prompt
+    };
+    for (threads, batch) in [(1, 64), (3, 7)] {
+        let mut session = session(&model, threads, batch);
+        let got = session.decide(&prompt(0.0), &asked).unwrap();
+        assert!(relative_error(&got, &expected) < 1e-4);
+        let other = session.decide(&prompt(0.5), &asked).unwrap();
+        assert!(relative_error(&other, &expected) > 1e-2);
+    }
+    // What is asked is text.
+    let ask = |text: Range<usize>, option: Range<usize>| {
+        let asked = Asked {
+            kind: QuestionKind::Noul,
+            text,
+            options: vec![option],
+        };
+        session(&model, 1, 32).decide(&prompt(0.0), &[asked])
+    };
+    assert!(ask(311..320, 0..2).is_ok());
+    assert!(ask(310..320, 0..2).is_err());
+    assert!(ask(311..320, 0..3).is_err());
+    assert!(ask(311..320, 280..281).is_err());
+    // Decision 2 keeps what prompts share, and has no encoders.
+    let model = load(None, TensorType::F32);
+    let mut session = session(&model, 1, 32);
+    assert!(session.decide(&prompt(0.0), &asked[..1]).is_err());
+    assert!(session.decide(&text(&tokens), &asked[..1]).is_ok());
 }
 
 #[test]
@@ -405,22 +475,23 @@ fn what_cannot_be_decided_is_refused() {
             (20, &[ask(2..4, &[(usize::MAX - 1, usize::MAX)])][..]),
             (1025, &good[..]),
         ] {
-            assert!(session.decide(&tokens(n, 0), asked).is_err(), "{n}");
+            assert!(session.decide(&text(&tokens(n, 0)), asked).is_err(), "{n}");
         }
         let mut outside = tokens(20, 0);
         outside[6] = VOCAB as u32;
+        let outside = text(&outside);
         assert!(session.decide(&outside, &[ask(2..4, &[(6, 7)])]).is_err());
-        assert!(session.decide(&tokens(20, 0), &good).is_ok());
+        assert!(session.decide(&text(&tokens(20, 0)), &good).is_ok());
         // Decision 2 has one question in a prompt.
         let two = [good[0].clone(), ask(10..12, &[(13, 14)])];
         assert_eq!(
-            session.decide(&tokens(20, 0), &two).is_ok(),
+            session.decide(&text(&tokens(20, 0)), &two).is_ok(),
             blocks.is_some()
         );
     }
     let llama = crate::testing::TinyModel::new("llama", TensorType::F32).build();
     let llama = Arc::new(Model::from_bytes(llama).unwrap());
-    assert!(session(&llama, 1, 32).decide(&[1, 2], &[]).is_err());
+    assert!(session(&llama, 1, 32).decide(&text(&[1, 2]), &[]).is_err());
 }
 
 #[test]

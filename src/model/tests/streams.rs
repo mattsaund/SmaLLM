@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::{logits, relative_error, saved, session};
 use crate::gguf::testing::Builder;
-use crate::model::{CacheType, Model, Session, SessionConfig};
+use crate::model::{CacheType, Layout, Media, Model, Prompt, Session, SessionConfig};
 use crate::tensor::f16::e4m3_to_f32;
 use crate::testing::Rng;
 
@@ -2181,6 +2181,40 @@ fn models_with_streams_match_the_oracle() {
             let got = logits(&model, &tokens[..count], 2, 4);
             let error = relative_error(&got, &oracle(&tiny, &tokens[..count]));
             assert!(error < 1e-4, "{} after {count} tokens: {error}", tiny.arch);
+        }
+    }
+}
+
+/// Qwen 4 Exp hashes a row of an image as its placeholder, and gives it that
+/// token's rows of the table. So rows that are the placeholder's embedding are
+/// worth as much as the placeholder.
+#[test]
+fn media_has_the_n_grams_of_its_placeholder() {
+    const PLACEHOLDER: u32 = 7;
+    let mut tiny = qwen4(true);
+    // Without a placeholder of its own, a file's end of a text is one.
+    for named in [true, false] {
+        let own = if named { PLACEHOLDER } else { 4 };
+        let key = "qwen4exp.ple.image_token_id".to_string();
+        match named {
+            true => tiny.meta.insert(key, Meta::Number(PLACEHOLDER)),
+            false => tiny.meta.remove(&key),
+        };
+        let model = tiny.load();
+        assert!(model.takes_embeddings());
+        let mut tokens = random_tokens(&mut Rng(3), 40);
+        tokens[11..20].fill(own);
+        let row = model.token_row(own).unwrap();
+        let media = Media::new(row.repeat(9), D, Layout::Line, 1).unwrap();
+        let mut prompt = Prompt::from_tokens(tokens[..11].to_vec());
+        prompt.push_media(Arc::new(media));
+        prompt.push_tokens(&tokens[20..]);
+        let expected = exactly(&logits(&model, &tokens, 1, 64));
+        for (threads, batch) in [(1, 64), (3, 7)] {
+            let mut session = session(&model, threads, batch, None);
+            session.eval_prompt(&prompt, 0).unwrap();
+            let error = relative_error(session.logits(), &expected);
+            assert!(error < 1e-4, "{own}: {error}");
         }
     }
 }

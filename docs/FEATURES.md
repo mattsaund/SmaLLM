@@ -5,7 +5,7 @@ short version, and `man smallm` has every command, option and chat command.
 
 ## What it runs
 
-**Models.** 184 of the 191 architectures that llama.cpp b13642 names, GPT-J
+**Models.** 188 of the 191 architectures that llama.cpp b13642 names, GPT-J
 included, which llama.cpp names but cannot run. One more is `clip`, the encoders
 and synthesizers in `mmproj` files. 100 of its 104 kinds run: 79 encoders of
 images and sounds, and 21 that speech models need.
@@ -17,18 +17,19 @@ images and sounds, and 21 that speech models need.
   and 2, Falcon, GPT-NeoX (Pythia), GPT-J, GPT-2, BLOOM, MPT, T5, BitNet and more.
 - Mixtures of experts: gpt-oss, Mixtral, Llama 4, the MoE models of Qwen,
   GLM-4.5, ERNIE, Hunyuan, Granite, LFM2, OLMo, Phi and Arcee, Ling, GroveMoE,
-  Bienenelfe, dots.llm1, MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX,
+  Bienenelfe, Ergo, dots.llm1, MiniMax M2 and M3, MiniCPM 5, Kimi K3, Grok, DBRX,
   MiMo V2, Hunyuan V4, DeepSeek from MoE to V4 with latent and sparse attention
   and hyper-connections, and Inkling 2 and Inkling 2 Mini, whose blocks attend
   over the outputs of earlier blocks and whose middle layers run three times.
 - Hybrids and models that are not transformers: Qwen3.5 and Qwen3-Next
-  (gated delta nets and attention), LFM2 and LFM3 (short convolutions and
+  (gated delta nets and attention), LFM2, LFM3 and Quark (short convolutions and
   attention), Granite 4.0 H, Falcon-H1, Nemotron-H and Jamba (Mamba and
   attention), Kimi Linear, MiniMax-01, PLaMo 2, Mamba, Mamba 2, RWKV-6 and
   RWKV-7.
 - Ternary models: BitNet, and Prism ML's Bonsai 2 and 2.5, whose weights are
   stored times a Hadamard matrix.
-- Diffusion models (Dream, LLaDA), decision models (Clef), draft models
+- Diffusion models (Dream, LLaDA), decision models (Clef, Clef 2, Clef Omni
+  and vLLM's Decision 2), draft models
   (EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr, Gemma 4's assistant, and the
   blocks for multi-token prediction that Qwen3.5 to 3.8 have in their own files
   or in one apart), and the text sides of image and speech models.
@@ -67,7 +68,8 @@ on a small random model ([tools/reference](../tools/reference/README.md)).
 
 **Tokenizers.** SentencePiece, byte-level BPE with the word splitting rules
 of all 71 families llama.cpp knows, Gemma 4's, RWKV's World tokenizer, and
-the encoder tokenizers WordPiece (BERT) and Unigram (T5, XLM-RoBERTa).
+the encoder tokenizers WordPiece (BERT) and Unigram (T5, XLM-RoBERTa). The
+Carbon models' too, which has a token for every six bases of DNA.
 llama.cpp's own tokenizer test texts pass on every vocabulary it ships that
 uses one of these, and on RWKV's.
 
@@ -380,6 +382,23 @@ their rows as floats against quantized weights, where llama.cpp rounds them
 to 8 bits and loses some rows of most encoders that way. A server
 that only finds a model's encoders, without `--mmproj`, keeps the model on
 its GPU and leaves them unused there.
+
+**Decisions.** A decision model answers questions about a text with numbers and
+writes nothing. `smallm serve` asks one at `/v1/systemone`, as llama.cpp's
+server does. A `noul` question is one of yes or no, a `choice` has options, and
+a `score` has levels from the lowest to the highest:
+
+```sh
+curl localhost:8080/v1/systemone -d '{"state": "The parcel has not come.",
+  "questions": {
+    "angry": {"type": "noul", "instructions": "Is the writer angry?"},
+    "team": {"type": "choice", "instructions": "Who should answer?",
+             "criteria": {"billing": null, "shipping": "parcels and letters"}}}}'
+```
+
+Clef reads images as well, and Clef Omni sounds too, through the encoders in
+their `mmproj` file. They come as data URLs in `images` and `audio`, or in the
+messages that the state is made of, eight at most.
 
 **Measuring a model.** `smallm perplexity <model> -f text.txt` says how well a
 model predicts a text. What quantizing cost it shows in the KL divergence, for

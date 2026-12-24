@@ -56,6 +56,54 @@ fn qwen_rotates_halves() {
     assert_eq!(config(&base("qwen3")).unwrap().rope, Rope::Halves);
 }
 
+/// Clef's head sits on the layers of other models, which it does not change.
+#[test]
+fn clef_has_the_layers_of_other_models() {
+    let of = |arch: &str| {
+        let mut builder = base(arch);
+        for (key, value) in [
+            ("expert_count", 8),
+            ("expert_used_count", 2),
+            ("expert_feed_forward_length", 32),
+            ("feed_forward_length", 128),
+            ("full_attention_interval", 4),
+            ("n_deepstack_layers", 3),
+            ("ssm.conv_kernel", 4),
+            ("ssm.inner_size", 32),
+            ("ssm.state_size", 16),
+            ("ssm.time_step_rank", 2),
+            ("ssm.group_count", 2),
+            ("hyper_connection.count", 4),
+            ("hyper_connection.low_rank", 12),
+            ("ple.image_token_id", 9),
+            ("decision.head_count", 6),
+            ("decision.routing_block_count", 2),
+            ("decision.block_count", 3),
+        ] {
+            builder.u32(&format!("{arch}.{key}"), value);
+        }
+        builder.i32s(&format!("{arch}.rope.dimension_sections"), &[2, 1, 1, 0]);
+        builder.f32(&format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-6);
+        builder.f32(&format!("{arch}.attention.layer_norm_epsilon"), 1e-5);
+        config(&builder).unwrap()
+    };
+    for (arch, trunk) in [
+        ("clef", "qwen35"),
+        ("clef-omni", "qwen3vlmoe"),
+        ("clef2", "qwen4exp"),
+    ] {
+        let (mut own, trunk) = (of(arch), of(trunk));
+        assert!(trunk.decision.is_none());
+        let head = own.decision.take().unwrap();
+        assert_eq!((head.heads, head.routing, head.joint), (6, 2, 3), "{arch}");
+        assert_eq!(head.eps, 1e-5);
+        // Images are on a grid in all of them.
+        assert!(own.places_media(), "{arch}");
+        own.arch.clone_from(&trunk.arch);
+        assert_eq!(format!("{own:?}"), format!("{trunk:?}"));
+    }
+}
+
 /// GPT-J rotates the first dimensions of each head in pairs. Its files name
 /// no key/value heads and no feed-forward width.
 #[test]
@@ -1349,6 +1397,7 @@ fn only_windowed_layers_rotate_where_the_others_have_no_positions() {
     // some the base of the others.
     for (arch, own_base) in [
         ("exaone-moe", false),
+        ("ergo", false),
         ("kolibri1", false),
         ("bienenelfe1", false),
         ("maion-coder", false),
@@ -1366,7 +1415,8 @@ fn only_windowed_layers_rotate_where_the_others_have_no_positions() {
             builder.f32("maple.swiglu_clamp_exp", 7.0);
         }
         // The pattern of most has to be in the file.
-        assert_eq!(config(&builder).is_ok(), arch == "exaone-moe", "{arch}");
+        let has_own = matches!(arch, "exaone-moe" | "ergo");
+        assert_eq!(config(&builder).is_ok(), has_own, "{arch}");
         builder.bools(&format!("{arch}.attention.sliding_window_pattern"), &flags);
         let c = config(&builder).unwrap();
         let windowed = if own_base { 2000.0 } else { 50000.0 };
@@ -1378,6 +1428,56 @@ fn only_windowed_layers_rotate_where_the_others_have_no_positions() {
             }
         }
     }
+}
+
+#[test]
+fn quark_convolves_beside_its_windows() {
+    let mut builder = base("quark");
+    builder
+        .u32("quark.attention.sliding_window", 256)
+        .f32("quark.rope.freq_base", 4_000_000.0)
+        .f32("quark.rope.scaling.attn_factor", 1.2079);
+    // Neither the kernel's length nor the base of the windowed layers may be
+    // missing.
+    assert!(config(&builder).is_err());
+    builder.u32("quark.shortconv.l_cache", 4);
+    assert!(config(&builder).is_err());
+    builder.f32("quark.rope.freq_base_swa", 10_000.0);
+    let c = config(&builder).unwrap();
+    assert_eq!(
+        (c.rope, c.activation, c.conv_kernel),
+        (Rope::Halves, Activation::ReluSquared, 4)
+    );
+    assert!(c.embedding_norm && !c.layer_norm && c.first_values);
+    for (index, layer) in c.layers.iter().enumerate() {
+        // Every fourth layer sees everything, at stretched positions.
+        let local = index % 4 != 3;
+        assert_eq!(layer.convolves(), local);
+        assert_eq!(layer.mixer, Mixer::Attention);
+        assert_eq!((layer.rope_factors, layer.stretched), (!local, !local));
+        let (window, rope_base) = if local { (256, 1e4) } else { (0, 4e6) };
+        assert_eq!((layer.window, layer.rope_base), (window, rope_base));
+        // The halves of the blocks add up like an average of what came so
+        // far, the embedding first.
+        let before = 2.0 * index as f32 + 1.0;
+        for (scales, parts) in [
+            (layer.attn_scales, before + 1.0),
+            (layer.ffn_scales, before + 2.0),
+        ] {
+            assert!((scales[0].powi(2) + scales[1].powi(2) - 1.0).abs() < 1e-6);
+            assert!((scales[1] - parts.powf(-0.5)).abs() < 1e-6);
+        }
+    }
+    // The values of the first block fit no heads of another width.
+    builder.u32("quark.attention.key_length_swa", 16);
+    builder.u32("quark.attention.value_length_swa", 16);
+    assert!(config(&builder).is_err());
+    let mut builder = base("quark");
+    builder
+        .u32("quark.attention.sliding_window", 256)
+        .f32("quark.rope.freq_base_swa", 10_000.0)
+        .u32("quark.shortconv.l_cache", 0);
+    assert!(config(&builder).is_err());
 }
 
 #[test]

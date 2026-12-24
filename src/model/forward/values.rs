@@ -7,12 +7,15 @@
 //!   along the token's own value (exclusive self-attention).
 //! - K2 Horizon: a router picks a few experts for each token, and the values
 //!   are their projections, through a SiLU, summed with the router's weights.
+//! - Quark: parts of the first block's values for the same token join those
+//!   of every other block, `v[g] * gate[g] + sum(v0[h] * part[g][h])` for its
+//!   head `g`. What the block reads makes the gates and the parts.
 
 use super::mixture::{group_by_expert, multiply_by_experts};
 use super::{LayerRun, Pass, Phase, Target, choose, read_row};
 use crate::kernels::exp_approx;
 use crate::model::config::{Config, LayerSpec};
-use crate::model::weights::{Linear, MixerWeights, ValueExperts, Values, Weights};
+use crate::model::weights::{FirstValues, Linear, MixerWeights, ValueExperts, Values, Weights};
 
 /// Buffers of the values of one batch. Empty for models whose values are
 /// plain projections.
@@ -25,6 +28,11 @@ pub(super) struct ValueScratch {
     input: Vec<f32>,
     /// A gate per token and key/value head (Limite).
     gates: Vec<f32>,
+    /// The values of the first block, one row per token of the batch (Quark).
+    first: Vec<f32>,
+    /// The gates of a later block for each token, and the parts of those
+    /// values that it takes.
+    parts: Vec<f32>,
     experts: ExpertScratch,
 }
 
@@ -69,6 +77,11 @@ impl ValueScratch {
                     s.scores.resize(batch * experts.routing.count, 0.0);
                     s.inputs.resize(pairs * d, 0.0);
                     s.outputs.resize(pairs * spec.kv_dim(), 0.0);
+                }
+                Some(Values::First) => scratch.first.resize(batch * spec.kv_dim(), 0.0),
+                Some(Values::AfterFirst(first)) => {
+                    let len = scratch.parts.len().max(batch * first.parts.rows);
+                    scratch.parts.resize(len, 0.0);
                 }
                 None => {}
             }
@@ -133,8 +146,47 @@ impl Pass<'_, '_> {
                 }
             }
             Values::Experts(experts) => self.routed_values(experts, run.spec, h, v, s),
+            Values::First => {
+                let kv_dim = run.spec.kv_dim();
+                s.first[rows.start * kv_dim..rows.end * kv_dim].copy_from_slice(v);
+            }
+            Values::AfterFirst(first) => self.first_values(run, first, h, v, s),
         }
         self.lap(Phase::Project);
+    }
+
+    /// Scales the values of each head, and adds what they take from those of
+    /// the first block.
+    fn first_values(
+        &mut self,
+        run: &LayerRun,
+        w: &FirstValues,
+        h: &[f32],
+        v: &mut [f32],
+        s: &mut ValueScratch,
+    ) {
+        let (d, kernels) = (self.config.n_embd, self.engine.kernels);
+        let (heads, width) = (run.spec.n_head_kv, run.spec.head_dim);
+        let parts = &mut s.parts[..run.inputs.len() * w.parts.rows];
+        self.multiply(h, d, &mut [Target::new(&w.parts, &mut *parts)]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let first_dim = w.heads * width;
+        let first = &s.first[run.inputs.start * first_dim..];
+        let rows = v.chunks_exact_mut(heads * width);
+        let rows = rows.zip(first.chunks_exact(first_dim));
+        for ((v, first), parts) in rows.zip(parts.chunks_exact(w.parts.rows)) {
+            let (gates, parts) = parts.split_at(heads);
+            let taken = parts.chunks_exact(w.heads);
+            let taken = taken.zip(w.always.chunks_exact(w.heads));
+            for ((value, gate), taken) in v.chunks_exact_mut(width).zip(gates).zip(taken) {
+                let gate = 2.0 / (1.0 + (-gate * scale).exp());
+                value.iter_mut().for_each(|value| *value *= gate);
+                let taken = taken.0.iter().zip(taken.1);
+                for (first, (part, always)) in first.chunks_exact(width).zip(taken) {
+                    kernels.axpy((part * scale).tanh() + always, first, value);
+                }
+            }
+        }
     }
 
     /// Values from experts. The tokens are sorted by expert, and every expert

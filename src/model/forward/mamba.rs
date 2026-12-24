@@ -43,7 +43,7 @@ use std::ops::Range;
 
 use super::{LayerRun, Pass, Phase, SharedOutput, rms_norm_in_place, rms_norm_unit};
 use crate::kernels::{Kernels, exp_approx};
-use crate::model::config::{Mixer, Ssm};
+use crate::model::config::Ssm;
 use crate::model::matmul::Target;
 use crate::model::recurrent::{move_on, take};
 use crate::model::weights::MambaWeights;
@@ -130,10 +130,7 @@ impl Pass<'_, '_> {
         h: &mut [f32],
         s: &mut MambaScratch,
     ) {
-        let ssm = match (run.spec.mixer, run.spec.beside) {
-            (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => ssm,
-            _ => unreachable!("Mamba weights belong to a Mamba block"),
-        };
+        let ssm = run.spec.ssm().expect("a Mamba block");
         let (kernels, pool) = (self.engine.kernels, self.engine.pool);
         let (d, eps) = (self.config.n_embd, self.config.norm_eps);
         let (count, n_active) = (self.count, run.active.len());

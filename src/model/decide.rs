@@ -21,6 +21,7 @@ use crate::kernels::{self, Kernels};
 
 use super::config::{Config, Decision};
 use super::forward::read_row;
+use super::media::{Prompt, Run};
 use super::rwkv::layer_norm;
 use super::weights::{Linear, Norm, vector, whole};
 use super::{Input, Session};
@@ -473,9 +474,9 @@ fn unit(row: &mut [f32]) {
 const CHUNK: usize = 256;
 
 impl Session {
-    /// The scores of every option of the questions in `tokens`, in order.
-    /// Only for decision models.
-    pub(crate) fn decide(&mut self, tokens: &[u32], asked: &[Asked]) -> Result<Vec<f32>> {
+    /// The scores of every option of the questions in `prompt`, in order.
+    /// Only for decision models. The questions and their options are text.
+    pub(crate) fn decide(&mut self, prompt: &Prompt, asked: &[Asked]) -> Result<Vec<f32>> {
         let model = std::sync::Arc::clone(self.model());
         let decision = model.config().decision;
         let (Some(head), Some(decision)) = (&model.weights().extras.decision, decision) else {
@@ -485,10 +486,20 @@ impl Session {
             let options = asked.iter().flat_map(|question| &question.options);
             asked.iter().map(|question| &question.text).chain(options)
         };
-        if spans().any(|span| span.is_empty() || span.end > tokens.len()) {
+        if spans().any(|span| span.is_empty() || span.end > prompt.len()) {
             return Err(Error::invalid(
                 "the instructions and the options of a question must not be empty",
             ));
+        }
+        let mut media = prompt.media().iter();
+        if media.any(|own| spans().any(|span| span.start < own.end() && own.start < span.end)) {
+            return Err(Error::invalid("a question or an option with media in it"));
+        }
+        if prompt.len() > self.n_ctx() {
+            return Err(Error::ContextFull {
+                n_ctx: self.n_ctx(),
+                needed: prompt.len(),
+            });
         }
         if asked.is_empty() || asked.iter().any(|question| question.options.is_empty()) {
             return Err(Error::invalid("a question needs options"));
@@ -498,9 +509,12 @@ impl Session {
                 let [question] = asked else {
                     return Err(Error::invalid("this model answers one question at a time"));
                 };
-                self.decide_each(head, decision.eps, tokens, question)
+                if !prompt.media().is_empty() {
+                    return Err(Error::unsupported("media in this model's decisions"));
+                }
+                self.decide_each(head, decision.eps, prompt.tokens(), question)
             }
-            DecisionHead::Joint(head) => self.decide_joint(head, decision.eps, tokens, asked),
+            DecisionHead::Joint(head) => self.decide_joint(head, decision.eps, prompt, asked),
         }
     }
 
@@ -538,7 +552,7 @@ impl Session {
         &mut self,
         head: &JointHead,
         eps: f32,
-        tokens: &[u32],
+        prompt: &Prompt,
         asked: &[Asked],
     ) -> Result<Vec<f32>> {
         let model = std::sync::Arc::clone(self.model());
@@ -546,7 +560,7 @@ impl Session {
         let kernels = kernels::best();
         let options: Vec<&Range<usize>> = asked.iter().flat_map(|asked| &asked.options).collect();
         let mut states = States {
-            memory: Vec::with_capacity(tokens.len() * head.width),
+            memory: Vec::with_capacity(prompt.len() * head.width),
             global: Vec::new(),
             questions: vec![0.0; asked.len() * d],
             contexts: vec![0.0; options.len() * d],
@@ -564,20 +578,23 @@ impl Session {
         for (span, sum) in options.iter().zip(states.lexical.chunks_exact_mut(d)) {
             for at in (*span).clone() {
                 // Out of range tokens are found when they are read below.
-                let token = (tokens[at] as usize).min(output.rows - 1);
+                let token = (prompt.tokens()[at] as usize).min(output.rows - 1);
                 read_row(map, output, token, &mut word);
                 mean(span, sum, at, &word);
             }
         }
         self.clear();
-        for (number, chunk) in tokens.chunks(CHUNK).enumerate() {
-            let mut rows = Vec::with_capacity(chunk.len() * d);
-            self.eval_hidden(Input::Tokens(chunk), |_, hidden| {
-                rows.extend_from_slice(hidden)
-            })?;
+        let mut read = 0;
+        for run in prompt.runs(CHUNK) {
+            let mut rows = Vec::with_capacity(run.places() * d);
+            let each = |_: usize, hidden: &[f32]| rows.extend_from_slice(hidden);
+            match run {
+                Run::Tokens(tokens) => self.eval_hidden(Input::Tokens(tokens), each)?,
+                Run::Media(media) => self.eval_media_hidden(media, each)?,
+            }
             normalize(&mut rows, &head.hidden_norm, eps);
             for (index, row) in rows.chunks_exact(d).enumerate() {
-                let at = number * CHUNK + index;
+                let at = read + index;
                 let sums = states.questions.chunks_exact_mut(d);
                 for (question, sum) in asked.iter().zip(sums) {
                     mean(&question.text, sum, at, row);
@@ -586,6 +603,7 @@ impl Session {
                     mean(span, sum, at, row);
                 }
             }
+            read += rows.len() / d;
             states.memory.extend(self.apply(&head.memory, &rows));
             states.global = rows.split_off(rows.len() - d);
         }

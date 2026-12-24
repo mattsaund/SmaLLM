@@ -923,7 +923,7 @@ fn thinking_choice(enable: Option<bool>, effort: Option<&str>) -> Result<Option<
 /// The sound of an `input_audio` part: `{"data": base64, "format": "wav"}`,
 /// or with `"format": "pcm16"` 16-bit samples of one channel at 24 kHz, as
 /// OpenAI's realtime API sends them.
-fn sound(part: &Json) -> Result<Sound, String> {
+pub(crate) fn sound(part: &Json) -> Result<Sound, String> {
     let audio = part.get("input_audio");
     let field = |name: &str| {
         audio
@@ -948,7 +948,7 @@ fn sound(part: &Json) -> Result<Sound, String> {
 /// base64,..."}` or the URL alone, or bare base64 as llama.cpp's server
 /// takes it. Images on the web or on the disk are not fetched, so a
 /// request cannot make the server read what it should not.
-fn image(part: &Json) -> Result<Vec<u8>, String> {
+pub(crate) fn image(part: &Json) -> Result<Vec<u8>, String> {
     let url = match part.get("image_url") {
         Some(Json::String(url)) => url.as_str(),
         Some(image) => image.get("url").and_then(Json::as_str).unwrap_or_default(),
@@ -1304,6 +1304,7 @@ fn tool_choice(body: &Json, tools: &mut Vec<Json>) -> Result<ToolChoice, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::base64;
 
     fn job(body: &str, kind: Kind) -> Result<Job, String> {
         Job::from_json(
@@ -1827,27 +1828,6 @@ mod tests {
         for zero in [r#", "n_predict": 0"#, r#", "max_tokens": 0"#] {
             assert!(read(zero).options.prompt_only);
         }
-    }
-
-    /// Bytes in base64, with padding.
-    fn base64(bytes: &[u8]) -> String {
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for group in bytes.chunks(3) {
-            let mut word = [0u8; 3];
-            word[..group.len()].copy_from_slice(group);
-            let bits = u32::from_be_bytes([0, word[0], word[1], word[2]]);
-            for index in 0..4 {
-                let six = (bits >> (18 - 6 * index)) & 63;
-                let padding = index > group.len();
-                out.push(if padding {
-                    '='
-                } else {
-                    alphabet[six as usize] as char
-                });
-            }
-        }
-        out
     }
 
     #[test]

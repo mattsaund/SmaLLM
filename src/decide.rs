@@ -7,17 +7,23 @@
 //! API, which llama.cpp's server speaks at `/v1/systemone`.
 //!
 //! The model's own template writes the prompt, in pieces with marks at the
-//! spans that its head reads (see `model/decide.rs`).
+//! spans that its head reads (see `model/decide.rs`). Clef also reads images
+//! and sounds, through the encoders in its `mmproj` file. They go in front of
+//! the state.
 
 #[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
 
+use crate::audio::wav::{self, Sound};
 use crate::error::{Error, Result};
+use crate::image;
 use crate::jinja::{Template, Text, Value};
 use crate::json::Json;
-use crate::model::{Asked, Model, QuestionKind, Session, SessionConfig};
+use crate::media::{self, Attachment, Projector};
+use crate::model::{Asked, Model, Prompt, QuestionKind, Session, SessionConfig};
+use crate::request;
 
 /// What separates the pieces of a prompt, and what marks one as the text of a
 /// question or of an option. The input has none of these.
@@ -29,6 +35,9 @@ const MARK_OPTION: &str = "<<clef:option>>";
 /// Options a question may have.
 const MOST_OPTIONS: usize = 255;
 
+/// Images and sounds a request may have, as many as in llama.cpp.
+const MOST_FILES: usize = 8;
+
 /// A question of a request.
 struct Question {
     id: String,
@@ -36,6 +45,13 @@ struct Question {
     instructions: Json,
     /// The options and their descriptions, in the order the model sees them.
     options: Vec<(String, Json)>,
+}
+
+/// An image or a sound of a request.
+enum File {
+    /// The bytes of an image file.
+    Image(Vec<u8>),
+    Sound(Sound),
 }
 
 /// The answers to a request.
@@ -59,6 +75,8 @@ pub struct Decider {
     temperatures: Vec<(String, f32)>,
     /// What is added to the scores of the levels, when there are so many.
     score_bias: Vec<(usize, Vec<f32>)>,
+    /// What the model sees and hears through, if it does.
+    encoders: Option<Arc<Projector>>,
 }
 
 impl Decider {
@@ -115,7 +133,27 @@ impl Decider {
             template,
             temperatures,
             score_bias,
+            encoders: None,
         })
+    }
+
+    /// Whether the model reads images and sounds, given its encoders.
+    pub fn takes_media(&self) -> bool {
+        self.joint && self.model().takes_embeddings()
+    }
+
+    /// Lets requests have images and sounds, which `encoders` read.
+    pub fn set_encoders(&mut self, encoders: Arc<Projector>) -> Result<()> {
+        if !self.takes_media() {
+            return Err(Error::unsupported("images and sounds for this model"));
+        }
+        self.encoders = Some(encoders);
+        Ok(())
+    }
+
+    /// The encoders of images and sounds, if it has any.
+    pub fn encoders(&self) -> Option<&Arc<Projector>> {
+        self.encoders.as_ref()
     }
 
     /// The model this runs.
@@ -131,8 +169,9 @@ impl Decider {
     /// Answers the questions of a request.
     pub fn answer(&mut self, request: &Json) -> Result<Decisions> {
         let questions = self.questions(request)?;
-        no_images(request)?;
-        let state = prepared(request.get("state").unwrap_or(&Json::Null));
+        let (state, files) = without_files(request)?;
+        let state = prepared(&state);
+        let attachments = self.attachments(&files)?;
         // One prompt for all questions, or one for each.
         let prompts = match self.joint {
             true => questions.chunks(questions.len().max(1)),
@@ -140,9 +179,9 @@ impl Decider {
         };
         let (mut answers, mut input_tokens) = (Vec::new(), 0);
         for asked in prompts {
-            let (tokens, spans) = self.prompt(&state, asked)?;
-            input_tokens += tokens.len();
-            let scores = self.session.decide(&tokens, &spans)?;
+            let (prompt, spans) = self.prompt(&state, asked, &attachments)?;
+            input_tokens += prompt.len();
+            let scores = self.session.decide(&prompt, &spans)?;
             let mut scores = &scores[..];
             for question in asked {
                 let (own, others) = scores.split_at(question.options.len());
@@ -158,7 +197,37 @@ impl Decider {
 
     /// The scores of every option of the questions in a prompt, in order.
     pub fn scores(&mut self, tokens: &[u32], asked: &[Asked]) -> Result<Vec<f32>> {
-        self.session.decide(tokens, asked)
+        let prompt = Prompt::from_tokens(tokens.to_vec());
+        self.session.decide(&prompt, asked)
+    }
+
+    /// What the encoders make of the images and sounds of a request.
+    fn attachments(&self, files: &[File]) -> Result<Vec<Attachment>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoders = self.encoders.as_ref().ok_or_else(|| {
+            Error::unsupported(
+                "images and sounds in decisions without the model's encoders, an mmproj file",
+            )
+        })?;
+        // Sounds that do not fit are refused before the work, since anyone
+        // may send a long one.
+        let mut needed = 0usize;
+        for file in files {
+            if let File::Sound(sound) = file {
+                needed = needed.saturating_add(encoders.heard_rows(sound)?);
+            }
+        }
+        let n_ctx = self.session.n_ctx();
+        if needed >= n_ctx {
+            return Err(Error::ContextFull { n_ctx, needed });
+        }
+        let attach = |file: &File| match file {
+            File::Image(bytes) => encoders.attach_image(&image::decode(bytes)?),
+            File::Sound(sound) => Ok(Attachment::new(encoders.hear(sound)?)),
+        };
+        files.iter().map(attach).collect()
     }
 
     /// Reads the questions of a request.
@@ -279,8 +348,13 @@ impl Decider {
         Ok(out)
     }
 
-    /// The tokens of a prompt with these questions, and where they are.
-    fn prompt(&self, state: &Json, questions: &[Question]) -> Result<(Vec<u32>, Vec<Asked>)> {
+    /// The prompt with these questions, and where they are in it.
+    fn prompt(
+        &self,
+        state: &Json,
+        questions: &[Question],
+        attachments: &[Attachment],
+    ) -> Result<(Prompt, Vec<Asked>)> {
         let list = questions.iter().map(|question| {
             let options = question.options.iter().map(|(key, about)| {
                 Json::object([
@@ -295,10 +369,12 @@ impl Decider {
                 ("type", Json::string(name(question.kind))),
             ]))
         });
+        // The template puts the marker of every file where its rows go.
+        let markers = attachments.iter().map(|own| Value::own(own.marker()));
         let written = self.template.render(vec![
             ("state", Value::from_json(state)),
             ("questions", Value::list(list.collect())),
-            ("images", Value::list(Vec::new())),
+            ("images", Value::list(markers.collect())),
             ("sep", Value::own(SEPARATOR)),
             ("mark_question", Value::own(MARK_QUESTION)),
             ("mark_option", Value::own(MARK_OPTION)),
@@ -306,7 +382,7 @@ impl Decider {
 
         // The models were trained on pieces that were tokenized one by one.
         let layout = || Error::format("the decision template does not write every question");
-        let mut tokens = Vec::new();
+        let mut prompt = Prompt::default();
         let ask = |question: &Question, text| Asked {
             kind: question.kind,
             text,
@@ -328,9 +404,9 @@ impl Decider {
                 .find(|mark| piece.starts_with(mark));
             let skipped = mark.map_or(0, str::len);
             let piece = written.slice(start + skipped..start + len);
-            let first = tokens.len();
-            tokens.extend(self.encode(&piece));
-            let span = first..tokens.len();
+            let first = prompt.len();
+            prompt.append(&self.encode(&piece, attachments));
+            let span = first..prompt.len();
             match mark {
                 Some(MARK_QUESTION) if self.joint => {
                     let question = questions.get(asked.len()).ok_or_else(layout)?;
@@ -350,18 +426,25 @@ impl Decider {
         if !counts.eq(questions.iter().map(|question| question.options.len())) {
             return Err(layout());
         }
-        Ok((tokens, asked))
+        let media: usize = attachments.iter().map(|own| own.media().count()).sum();
+        if prompt.media().len() != media {
+            return Err(Error::format(
+                "the decision template does not write every image",
+            ));
+        }
+        Ok((prompt, asked))
     }
 
-    /// The tokens of a piece of a prompt. What the request says is text, and
-    /// never control tokens.
-    fn encode(&self, piece: &Text) -> Vec<u32> {
+    /// A piece of a prompt, with what the model reads in the place of the
+    /// markers of `attachments`. What the request says is text, and never
+    /// control tokens.
+    fn encode(&self, piece: &Text, attachments: &[Attachment]) -> Prompt {
         let parts: Vec<(&str, bool)> = piece
             .pieces()
             .into_iter()
             .map(|(text, outside)| (text, !outside))
             .collect();
-        self.model().tokenizer().encode_parts(&parts, false)
+        media::prompt_of(self.model().tokenizer(), &parts, attachments, false)
     }
 
     /// What the scores of a question with `n` options are divided by.
@@ -526,29 +609,83 @@ fn prepared(value: &Json) -> Json {
     value
 }
 
-/// Refuses a request with images or other media, which no model here reads:
-/// beside the state, or in the messages it is made of.
-fn no_images(request: &Json) -> Result<()> {
-    let images = || Err(Error::unsupported("images in decisions"));
-    for key in ["files", "images", "videos"] {
-        match request.get(key) {
-            None | Some(Json::Null) => {}
-            Some(Json::Array(items)) if items.is_empty() => {}
-            Some(Json::Array(_)) => return images(),
+/// The state of a request without its images and sounds, and those, images
+/// first, which is the order that Clef was trained with. They are data URLs
+/// in `files`, `images` or `audio`, or parts of the messages that the state
+/// is made of.
+fn without_files(request: &Json) -> Result<(Json, Vec<File>)> {
+    let mut files = Vec::new();
+    for key in ["files", "images", "audio", "videos"] {
+        let urls = match request.get(key) {
+            None | Some(Json::Null) => continue,
+            Some(Json::Array(urls)) => urls,
             Some(_) => return Err(Error::invalid(format!("\"{key}\" must be an array"))),
+        };
+        if key == "videos" && !urls.is_empty() {
+            return Err(Error::unsupported("videos in decisions"));
+        }
+        for url in urls {
+            files.push(listed(url)?);
         }
     }
-    let state = request.get("state");
-    let messages = state.and_then(|state| state.get("messages").or(Some(state)));
-    for message in messages.and_then(Json::as_array).unwrap_or(&[]) {
-        let content = message.get("content").and_then(Json::as_array);
-        for part in content.unwrap_or(&[]) {
+    let mut state = request.get("state").cloned().unwrap_or(Json::Null);
+    let messages = match &mut state {
+        Json::Object(members) => {
+            let messages = members.iter_mut().find(|(key, _)| key == "messages");
+            messages.map(|(_, messages)| messages)
+        }
+        other => Some(other),
+    };
+    let messages = match messages {
+        Some(Json::Array(messages)) => &mut messages[..],
+        _ => &mut [],
+    };
+    for message in messages {
+        let Json::Object(members) = message else {
+            continue;
+        };
+        let content = members.iter_mut().find(|(key, _)| key == "content");
+        let Some((_, Json::Array(parts))) = content else {
+            continue;
+        };
+        for part in std::mem::take(parts) {
             let kind = part.get("type").and_then(Json::as_str);
             let is = |name: &str| kind == Some(name) && part.get(name).is_some();
-            if is("image_url") || is("input_audio") {
-                return images();
+            if is("image_url") {
+                let image = request::image(&part).map_err(Error::invalid)?;
+                files.push(File::Image(image));
+            } else if is("input_audio") {
+                let sound = request::sound(&part).map_err(Error::invalid)?;
+                files.push(File::Sound(sound));
+            } else {
+                parts.push(part);
             }
         }
     }
-    Ok(())
+    if files.len() > MOST_FILES {
+        return Err(Error::invalid(format!(
+            "too many images and sounds ({}), the maximum is {MOST_FILES}",
+            files.len()
+        )));
+    }
+    files.sort_by_key(|file| matches!(file, File::Sound(_)));
+    Ok((state, files))
+}
+
+/// An image or a sound in a list of data URLs.
+fn listed(url: &Json) -> Result<File> {
+    let text = url.as_str().unwrap_or_default();
+    if !text.starts_with("data:") {
+        return Err(Error::invalid(
+            "images and sounds are data URLs (data:image/...;base64,... or data:audio/...)",
+        ));
+    }
+    if text.starts_with("data:audio/") {
+        let bytes = request::from_base64(text);
+        let bytes = bytes.ok_or_else(|| Error::invalid("the data of a sound is not base64"))?;
+        return wav::read(&bytes).map(File::Sound);
+    }
+    let part = Json::object([("image_url", url.clone())]);
+    let image = request::image(&part).map_err(Error::invalid)?;
+    Ok(File::Image(image))
 }

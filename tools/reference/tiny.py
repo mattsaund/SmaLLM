@@ -343,6 +343,37 @@ def lfm3():
     return model
 
 
+def quark(stretched=True):
+    """Attention with a window beside a short convolution, and values that take parts of the
+    first block's. `stretched` divides the frequencies of the blocks without a window."""
+    model = base("quark", layers=6, head=HEAD)
+    heads = [HEADS if (i + 1) % 4 else KV for i in range(6)]
+    model.set(attention__head_count_kv=heads, shortconv__l_cache=4,
+              attention__sliding_window=8, rope__freq_base=4e6, rope__freq_base_swa=1e4)
+    if stretched:
+        model.set(attention__sliding_window_pattern=[kv == HEADS for kv in heads],
+                  rope__scaling__attn_factor=1.2)
+        model.add("rope_freqs.weight", HEAD // 2, around=2.0)
+    ends(model, tied=stretched)
+    model.norm("token_embd_norm", D)
+    for i, kv in enumerate(heads):
+        name = "blk.%d." % i
+        for part in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
+            model.norm(name + part, D)
+        attention(model, i, kv=kv, norm="head")
+        if i > 0:
+            model.add(name + "attn_value_res_z.weight", kv * (1 + HEADS), D, scale=0.5)
+            model.add(name + "attn_value_res_lambda.weight", kv, HEADS, scale=0.3)
+        if kv == HEADS:
+            model.add(name + "attn_sinks.weight", HEADS, scale=1.0)
+            model.add(name + "local_mix.weight", D, around=0.5, scale=0.15)
+            model.add(name + "shortconv.conv.weight", D, 4, scale=0.5)
+            model.linear(name + "shortconv.in_proj", 3 * D, D)
+            model.linear(name + "shortconv.out_proj", D, D)
+        network(model, i)
+    return model
+
+
 PLAIN = {"kind": "plain"}
 BIASED = {"kind": "plain", "bias": True}
 POST = ("post_attention_norm", "post_ffw_norm")
@@ -370,6 +401,8 @@ ENTRIES = {
     "qwen3moe-folded": lambda: folded(decoder("qwen3moe", attn={"norm": "head"},
                                               moe={"count": 6})),
     "lfm3": lfm3,
+    "quark": quark,
+    "quark-32k": lambda: quark(stretched=False),
     "lfm3-folded": lambda: folded(lfm3()),
     "gemma": lambda: decoder("gemma", tied=True, base_args={"head": 24, "kv": 1}),
     "olmo": lambda: decoder("olmo", norms=(), layer_norm=True, gains=False,
@@ -712,6 +745,8 @@ ENTRIES = {
     "mimo2": lambda: mimo2(),
     "mimo2-split": lambda: mimo2(split=True),
     "muse-spark": lambda: muse_spark(),
+    "ergo": lambda: ergo(),
+    "ergo-fused": lambda: ergo(fused=True),
     "smallthinker": lambda: decoder("smallthinker", base_args={"layers": 6, "ff": 48},
                                     moe={"count": 6}, meta={
                                         "expert_gating_func": 2, "attention__sliding_window": 16,
@@ -735,6 +770,8 @@ ENTRIES = {
     "qwen4exp-apart": lambda: qwen4exp(tied=True, ratio=2, streams=2, listed=True, small=True),
     "qwen4exp-plain": lambda: qwen4exp(fused=True, ratio=0, streams=3, table=False),
     "qwen4exp-dense": lambda: qwen4exp(fused=True, moe=False),
+    "qwen4exp-vl": lambda: seeing(qwen4exp(fused=True)),
+    "qwen4exp-vl-unnamed": lambda: seeing(qwen4exp(fused=True, image=0)),
     "qwen3next": lambda: delta_net("qwen3next", moe=True, grouped=True),
     "clover_moe": lambda: delta_net("clover_moe", moe=True),
     "clover_moe-list": lambda: delta_net("clover_moe", moe=True, tied=True, listed=True),
@@ -865,6 +902,12 @@ ENTRIES = {
                                            tied=True)),
     "clef": lambda: clef(delta_net("clef")),
     "clef-tied": lambda: clef(delta_net("clef", tied=True), routing=1, joint=2),
+    "clef-omni": lambda: clef(decoder("clef-omni", attn={"norm": "head"}, moe={"count": 6},
+                                      meta={"rope__dimension_sections": [3, 3, 2, 0],
+                                            "n_deepstack_layers": 3})),
+    "clef2": lambda: clef(qwen4exp(arch="clef2", fused=True)),
+    "clef2-apart": lambda: clef(qwen4exp(arch="clef2", tied=True, ratio=2, streams=2, listed=True,
+                                         small=True), routing=1, joint=2),
     "vllm-decision2": lambda: decision2(decoder("vllm-decision2", attn={"norm": "head"},
                                                 tied=True)),
     "gemma-embedding2": lambda: embedding_gemma2(),
@@ -1081,6 +1124,37 @@ def muse_spark():
     return model
 
 
+def ergo(fused=False):
+    """Experts without gates and with a norm each, and a factor of the hidden state for each
+    channel. `fused` has one matrix for queries, keys and values, experts in every layer, and
+    neither a pattern of windows nor a kind of router in the file."""
+    model = base("ergo", head=24)
+    lead = 0 if fused else 1
+    model.set(leading_dense_block_count=lead, expert_count=6, expert_used_count=2,
+              expert_feed_forward_length=48, expert_shared_feed_forward_length=64,
+              expert_shared_count=1, expert_weights_norm=not fused, expert_weights_scale=2.5,
+              attention__sliding_window=16, rope__freq_base=20000.0)
+    if not fused:
+        model.set(expert_gating_func=2, attention__sliding_window_pattern=QUARTERS)
+    ends(model)
+    for i in range(LAYERS):
+        name = "blk.%d." % i
+        for part in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
+            model.norm(name + part, D)
+        for half in ("attn", "ffn"):
+            model.add(name + half + "_resid_scale.weight", D, around=0.9, scale=0.1)
+        attention(model, i, head=24, norm="head", fused=fused)
+        if i < lead:
+            network(model, i, kind="ungated")
+            continue
+        experts(model, i, 6, choice_bias=True, gated=False)
+        model.add(name + "ffn_post_exp_norm.weight", 6, D, around=1.0, scale=0.3)
+        model.linear(name + "ffn_up_shexp", 64, D)
+        model.linear(name + "ffn_down_shexp", D, 64)
+        model.norm(name + "ffn_post_shexp_norm", D)
+    return model
+
+
 def step35(plain=False):
     """Windowed layers with more heads, and others that rotate half as much of each head."""
     heads, kv = [4, 6, 6, 4, 4], [2, 3, 3, 2, 2]
@@ -1233,12 +1307,12 @@ def channel_hyper(model, name, streams, rank, fused=False, writes=True):
 
 
 def qwen4exp(fused=False, tied=False, ratio=3, streams=4, listed=False, nextn=0, table=True,
-             small=False, moe=True):
+             small=False, moe=True, image=7, arch="qwen4exp"):
     """Qwen 4 Exp: the layers of Qwen3.5 between streams, attention to the blocks of `ratio`
     positions that an indexer chooses, and a table of n-grams with a convolution. The table may
-    have `small` floats."""
+    have `small` floats. `image` is the token that images are hashed as, zero for none."""
     layers, rank, index, tokens, heads, width = 8, 12, 64, 3, 2, D // 4
-    model = delta_net("qwen4exp", moe=moe, fused=fused, tied=tied)
+    model = delta_net(arch, moe=moe, fused=fused, tied=tied)
     gone = ("attn_norm.weight", "post_attention_norm.weight", "output_norm.weight")
     model.tensors = [tensor for tensor in model.tensors if not tensor[0].endswith(gone)]
     model.set(hyper_connection__count=streams, hyper_connection__low_rank=rank,
@@ -1278,7 +1352,7 @@ def qwen4exp(fused=False, tied=False, ratio=3, streams=4, listed=False, nextn=0,
     # Some of the compared tokens end a text.
     model.set(ple__layers=[2], ple__ngram_size=tokens, ple__heads_per_ngram=heads,
               ple__conv_kernel=4, ple__eos_token_id=compared_ids()[10],
-              ple__image_token_id=7, embedding_length_per_layer_input=width,
+              ple__image_token_id=image, embedding_length_per_layer_input=width,
               ple__layer_multipliers=U64(multipliers), ple__head_offsets=U64(offsets),
               ple__head_vocab_sizes=U64(sizes))
     if small:
@@ -2660,7 +2734,8 @@ def decision2(model, width=48):
 
 def clef(model, width=32, ff=80, routing=2, joint=1):
     """A head that decides all questions of a prompt together."""
-    model.set(attention__layer_norm_epsilon=1e-5, decision__type="clef",
+    kind = "cloudflare-clef-omni" if model.arch == "clef-omni" else "clef"
+    model.set(attention__layer_norm_epsilon=1e-5, decision__type=kind,
               decision__routing_block_count=routing, decision__block_count=joint,
               decision__head_count=4)
     model.meta["tokenizer.chat_template.systemone"] = "{{ state }}"
@@ -3162,7 +3237,8 @@ EMBED = {
 # Models that score options, and what the tokens are: 1 to 3 the text of a question, 4 that of an
 # option, and 0 the rest.
 JOINT = ("0000022220440444040011100440440333044404044040", 0)
-DECIDE = {"clef": JOINT, "clef-tied": JOINT,
+DECIDE = {"clef": JOINT, "clef-tied": JOINT, "clef-omni": JOINT, "clef2": JOINT,
+          "clef2-apart": JOINT,
           "vllm-decision2": ("00000000444044000444440444400000002222222", 2)}
 
 # Models whose hidden states are compared, for which there are no logits.
@@ -3200,6 +3276,7 @@ LORA = {
     "gptneox": "attn_qkv. attn_output. ffn_up. ffn_down.",
     "gemma": "attn_q. attn_k. attn_v. attn_output. ffn_gate. ffn_up. ffn_down.",
     "falcon-h1": "attn_q. attn_v. ffn_up. ssm_in. ssm_out.",
+    "quark": "attn_q. attn_v. attn_value_res_z. shortconv.in_proj. shortconv.out_proj. ffn_down.",
     "deci": "attn_q. attn_output. ffn_down.",
     "beam": "attn_q. attn_gate. attn_output.",
     "jina-bert-v3": "token_embd. token_types. attn_qkv. attn_output. ffn_up. ffn_down.",
@@ -3338,7 +3415,8 @@ def drafts(ref, root, name, out, ids):
 # each of the prompts. The image's place differs between them, and DeepSeek
 # V4 pads the place before its start row to a multiple of four.
 MEDIA = {"deepseek4-vl": "deepseek4v", "deepseek41-vl": "deepseek41v",
-         "hy_v4_flash-vl": "hy_v4_flash"}
+         "hy_v4_flash-vl": "hy_v4_flash", "qwen4exp-vl": "qwen3vl_merger",
+         "qwen4exp-vl-unnamed": "qwen3vl_merger"}
 IMAGE_PROMPTS = ["w5 w6<__media__> w8 w9 w10", "w5 w6 w7 w11<__media__> w8 w9"]
 
 
@@ -3349,6 +3427,43 @@ def image_tokens(model, texts):
     for index, text in enumerate(texts):
         tokens[len(tokens) - len(texts) + index] = text
         types[len(types) - len(texts) + index] = 3
+
+
+def seeing(model):
+    """Gives a model the control tokens that Qwen has around images."""
+    image_tokens(model, ["<|vision_start|>", "<|vision_end|>"])
+    return model
+
+
+def qwen3vl_projector(kind):
+    """Qwen3-VL's encoder of images, which Qwen 4 Exp has too: a ViT with
+    learned positions and a rope, on patches of two frames, and a merger."""
+    width, heads, ff, layers, merged = 32, 2, 48, 2, 4 * 32
+    model = Model("clip", seed=13)
+    model.set(has_vision_encoder=True, projector_type=kind, use_gelu=True,
+              vision__projection_dim=D, vision__image_size=256, vision__patch_size=16,
+              vision__embedding_length=width, vision__feed_forward_length=ff,
+              vision__block_count=layers, vision__attention__head_count=heads,
+              vision__attention__layer_norm_epsilon=1e-6,
+              vision__image_mean=[0.5] * 3, vision__image_std=[0.5] * 3,
+              vision__spatial_merge_size=2, vision__image_min_pixels=4096,
+              vision__image_max_pixels=65536)
+    for name in ("v.patch_embd.weight", "v.patch_embd.weight.1"):
+        model.add(name, width, 3, 16, 16, scale=1.0 / (3 * 16 * 16) ** 0.5)
+    model.add("v.patch_embd.bias", width, scale=0.1)
+    model.add("v.position_embd.weight", (256 // 16) ** 2, width, scale=0.5)
+    for i in range(layers):
+        name = "v.blk.%d." % i
+        model.norm(name + "ln1", width, bias=True)
+        model.norm(name + "ln2", width, bias=True)
+        model.linear(name + "attn_qkv", 3 * width, width, bias=True)
+        model.linear(name + "attn_out", width, width, bias=True)
+        model.linear(name + "ffn_up", ff, width, bias=True)
+        model.linear(name + "ffn_down", width, ff, bias=True)
+    model.norm("v.post_ln", width, bias=True)
+    model.linear("mm.0", merged, merged, bias=True)
+    model.linear("mm.2", D, merged, bias=True)
+    return model
 
 
 def hy4_projector(kind):
@@ -3518,10 +3633,13 @@ def main():
         if name in MEDIA:
             projector = os.path.join(out, name + ".mmproj.gguf")
             kind = MEDIA[name]
-            maker = hy4_projector if kind == "hy_v4_flash" else deepseek_projector
-            maker(kind).write(projector)
+            makers = {"hy_v4_flash": hy4_projector, "qwen3vl_merger": qwen3vl_projector}
+            makers.get(kind, deepseek_projector)(kind).write(projector)
             image = os.path.join(out, "image.png")
-            png(image, 150, 110)
+            # An image that shrinks along both sides, and as much across as
+            # down. Where it loses more lines than columns, Pillow 13 and
+            # SmaLLM go down first, and llama.cpp still goes across first.
+            png(image, 170, 110)
             for index, text in enumerate(IMAGE_PROMPTS):
                 prompt = os.path.join(out, "%s.prompt-%d.txt" % (name, index))
                 with open(prompt, "w") as file:

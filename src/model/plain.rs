@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{Asked, Embedder, Model, Pooling, QuestionKind, Session, SessionConfig};
+use super::{Asked, Embedder, Model, Pooling, Prompt, QuestionKind, Session, SessionConfig};
 use crate::gguf::testing::Builder;
 use crate::gguf::{Gguf, TensorInfo, Value, ValueType};
 use crate::tensor::TensorType;
@@ -480,7 +480,7 @@ fn run(model: Arc<Model>) {
             text: 6..9,
             options: vec![1..2, 3..5],
         };
-        let _ = session.decide(&tokens, &[asked]);
+        let _ = session.decide(&Prompt::from_tokens(tokens.to_vec()), &[asked]);
         return;
     }
     if model.decoder_start().is_some() {

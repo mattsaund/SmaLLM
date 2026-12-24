@@ -28,7 +28,19 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and what a layer reads is folded the same way. SmaLLM 0.8.3 writes nonsense
   from the Q2_0 files and refuses the others. The 27B model is a file of 6.3 GB
   and writes 5.3 tokens a second on 8 cores of an i7-14700K.
-- **Aion 1.0 and Aleph Alpha's Bienenelfe run.**
+- **Aion 1.0, Aleph Alpha's Bienenelfe, Amazon's Ergo and Empero's Quark run.**
+- **Decision models see and hear.** Questions at `/v1/systemone` may be about
+  images and sounds, for models served with their `mmproj` file. Clef 2, which
+  is built like Qwen 4 Exp, and Clef Omni, like Qwen3-Omni, run. Qwen 4 Exp
+  itself takes images now, which it refused.
+- **The Carbon models run**, which read and write DNA. What stands between
+  `<dna>` and `</dna>` is cut into pieces of six bases, each a token.
+- Spaces go before words where a file says it, as files made since the end of
+  November 2026 can: before the prompt alone, or before every word. mmBERT has
+  one before every word, and its texts were read without them.
+- Tokens that a model's file says are never to be written, as files of Gemma 4
+  and MiniMax do, are never picked. Models whose images bring rows for several
+  layers, such as Qwen3-Omni, take sounds, which they refused.
 - **GroveMoE answers rightly.** Its second set of experts read what the first
   had put out, where it was trained to read what came into the block. That was
   wrong in every version so far.

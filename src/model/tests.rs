@@ -22,7 +22,7 @@ use crate::tensor::TensorType;
 use crate::testing::{MIXTURES, Rng, TinyModel};
 use kv::CHUNK_POSITIONS;
 
-const ARCHS: [&str; 84] = [
+const ARCHS: [&str; 86] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -34,6 +34,7 @@ const ARCHS: [&str; 84] = [
     "lfm2",
     "lfm2moe",
     "lfm3",
+    "quark",
     "granite",
     "granitemoe",
     "olmoe",
@@ -105,6 +106,7 @@ const ARCHS: [&str; 84] = [
     "maple",
     "mimo2",
     "muse-spark",
+    "ergo",
     "smallthinker",
     "step35",
 ];
@@ -212,7 +214,7 @@ mod oracle {
     use std::cell::RefCell;
     use std::ops::Range;
 
-    use super::super::weights::Norm;
+    use super::super::weights::{BesideWeights, ExpertNorm, Norm};
     use super::super::*;
     use crate::tensor::TensorType;
     use crate::tensor::quant::dequantize_row;
@@ -672,8 +674,16 @@ mod oracle {
                 let h: Vec<f64> = h.iter().map(|value| value * inner).collect();
                 let activation = spec.expert_activation.unwrap_or(c.activation);
                 let mut result = feed_forward_biased(model, &dense, &h, biases, activation);
-                if let Some(gain) = &w.post_norm {
-                    result = gain_first(&result, gain, c.post_eps());
+                match &w.post_norm {
+                    None => {}
+                    Some(ExpertNorm::Shared(gain)) => {
+                        result = gain_first(&result, gain, c.post_eps());
+                    }
+                    Some(ExpertNorm::Each(gains)) => {
+                        let gain = row_of(model, gains, expert);
+                        let gain: Vec<f32> = gain.iter().map(|gain| *gain as f32).collect();
+                        result = rms_norm(&result, Some(&gain), c.norm_eps);
+                    }
                 }
                 out.iter_mut()
                     .zip(result)
@@ -700,7 +710,10 @@ mod oracle {
             let g = gate
                 .as_ref()
                 .map_or(1.0, |gate| sigmoid(apply(model, gate, h)[0]));
-            let result = feed_forward(model, index, shared, h);
+            let mut result = feed_forward(model, index, shared, h);
+            if let Some(gain) = &w.shared_norm {
+                result = rms_norm(&result, Some(gain), c.norm_eps);
+            }
             let scale = routing.shared_scale as f64;
             for (o, r) in out.iter_mut().zip(result) {
                 *o = (*o + g * r) * scale;
@@ -1277,6 +1290,33 @@ mod oracle {
                         head.copy_from_slice(&rms_norm(head, None, c.norm_eps));
                     }
                 }
+                // Quark: each head takes parts of the first block's values.
+                if c.first_values && index > 0 {
+                    let first = &caches[0].as_ref().expect("the first block ran").1[position];
+                    let stored =
+                        |part: &str| tensor(model, &format!("blk.{index}.attn_value_res_{part}"));
+                    let width = c.n_embd as f64;
+                    let (map, always) = (stored("z.weight"), stored("lambda.weight"));
+                    let z: Vec<f64> = map
+                        .chunks(c.n_embd)
+                        .map(|row| {
+                            row.iter().zip(h).map(|(a, b)| a * b).sum::<f64>() / width.sqrt()
+                        })
+                        .collect();
+                    let (heads, others) = (spec.n_head_kv, first.len() / vd);
+                    for (g, value) in v.chunks_exact_mut(vd).enumerate() {
+                        let gate = 2.0 / (1.0 + (-z[g]).exp());
+                        value.iter_mut().for_each(|value| *value *= gate);
+                        for (other, first) in first.chunks_exact(vd).enumerate() {
+                            let at = g * others + other;
+                            let part = z[heads + at].tanh() + always[at];
+                            value
+                                .iter_mut()
+                                .zip(first)
+                                .for_each(|(v, x)| *v += part * x);
+                        }
+                    }
+                }
                 keys.push(k);
                 values.push(v);
             }
@@ -1622,10 +1662,7 @@ mod oracle {
     /// state in f64 with the formulas of the Mamba papers.
     fn mamba(model: &Model, index: usize, w: &MambaWeights, inputs: &[Vec<f64>]) -> Vec<Vec<f64>> {
         let c = model.config();
-        let ssm = match (c.layers[index].mixer, c.layers[index].beside) {
-            (Mixer::Mamba(ssm), _) | (_, Some(ssm)) => ssm,
-            _ => panic!("layer {index} has no Mamba block"),
-        };
+        let ssm = c.layers[index].ssm().expect("a Mamba block");
         let stored = |part: &str| tensor(model, &format!("blk.{index}.{part}"));
         let whole = |matrix: &Matrix| Linear {
             matrix: *matrix,
@@ -2113,7 +2150,10 @@ mod oracle {
             let gain = tensor(model, "token_embd_norm.weight");
             let biased = model.gguf().tensor("token_embd_norm.bias").is_some();
             for row in x.iter_mut() {
-                *row = standardize(row, eps as f64);
+                *row = match c.layer_norm {
+                    true => standardize(row, eps as f64),
+                    false => rms_norm(row, None, eps),
+                };
                 row.iter_mut().zip(&gain).for_each(|(v, gain)| *v *= gain);
                 if biased {
                     add(row, &tensor(model, "token_embd_norm.bias"));
@@ -2189,10 +2229,22 @@ mod oracle {
                 MixerWeights::Compress(_) => unreachable!("tested in tests/streams.rs"),
                 MixerWeights::None => vec![vec![0.0; c.n_embd]; inputs.len()],
             };
-            if let Some(mw) = &layer.beside {
-                let others = mamba(model, index, mw, &inputs);
-                for (update, other) in updates.iter_mut().zip(&others) {
-                    add(update, other);
+            match &layer.beside {
+                None => {}
+                Some(BesideWeights::Mamba(mw)) => {
+                    let others = mamba(model, index, mw, &inputs);
+                    for (update, other) in updates.iter_mut().zip(&others) {
+                        add(update, other);
+                    }
+                }
+                Some(BesideWeights::ShortConv(both)) => {
+                    let others = short_conv(model, index, &both.0, &inputs);
+                    let share = tensor(model, &format!("blk.{index}.local_mix.weight"));
+                    for (update, other) in updates.iter_mut().zip(&others) {
+                        for ((value, other), share) in update.iter_mut().zip(other).zip(&share) {
+                            *value = share * *value + (1.0 - share) * other;
+                        }
+                    }
                 }
             }
             let post_norm = |update: &[f64], weight: &Vec<f32>| match c.post_gain_first {
@@ -2649,6 +2701,7 @@ fn windowed_models_free_their_cache_without_changing_anything() {
         ("gpt-oss", 3),
         ("gpt-oss", 64),
         ("lfm3", 3),
+        ("quark", 3),
         ("muse-glimmer", 40),
         ("domynedge", 3),
         ("aion", 3),
@@ -2894,6 +2947,7 @@ fn new_layer_kinds_batch_and_thread_exactly() {
         "gemma4",
         "lfm2",
         "lfm3",
+        "quark",
         "qwen2moe",
         "lfm2moe",
         "olmoe",
@@ -2913,6 +2967,7 @@ fn new_layer_kinds_batch_and_thread_exactly() {
         "grovemoe",
         "mimo2",
         "muse-spark",
+        "ergo",
         "smallthinker",
     ] {
         for ty in [TensorType::F32, TensorType::Q8_0] {
@@ -2940,7 +2995,9 @@ fn new_layer_kinds_batch_and_thread_exactly() {
 
 #[test]
 fn new_layer_kinds_stay_close_to_the_oracle_when_quantized() {
-    for arch in ["gemma4", "lfm2", "lfm3", "qwen3moe", "lfm2moe", "deepseek"] {
+    for arch in [
+        "gemma4", "lfm2", "lfm3", "quark", "qwen3moe", "lfm2moe", "deepseek",
+    ] {
         for ty in [TensorType::Q8_0, TensorType::Q4_0, TensorType::Q4K] {
             let model = load(&TinyModel::new(arch, ty));
             let expected = oracle::logits(&model, &PROMPT);
@@ -3072,7 +3129,7 @@ fn convolution_state_survives_rolling_back() {
     // Long enough to pass two checkpoints of the convolution state.
     let tokens: Vec<u32> = (0..600u32).map(|i| 3 + (i * 7) % 37).collect();
     let next = [30, 31, 32];
-    for arch in ["lfm2", "lfm3"] {
+    for arch in ["lfm2", "lfm3", "quark"] {
         let model = load(&TinyModel::new(arch, TensorType::F32));
         let mut session = session(&model, 2, 5, None);
         session.eval(&tokens).unwrap();

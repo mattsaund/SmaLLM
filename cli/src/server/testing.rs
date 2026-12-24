@@ -142,6 +142,13 @@ impl Line {
         self.stream.get_ref().write_all(&frame).unwrap();
     }
 
+    /// Answers a ping that had `data`, as every client does.
+    fn pong(&self, data: &[u8]) {
+        let mut frame = vec![0x8a, 0x80 | data.len() as u8, 0, 0, 0, 0];
+        frame.extend_from_slice(data);
+        self.stream.get_ref().write_all(&frame).unwrap();
+    }
+
     /// Waits for the next event. `None` once the server ended the session.
     pub fn next(&mut self) -> Option<Json> {
         let mut head = [0; 2];
@@ -158,8 +165,17 @@ impl Line {
         };
         let mut text = vec![0; len];
         self.stream.read_exact(&mut text).unwrap();
-        // The only other frame here is the goodbye.
-        (head[0] == 0x81).then(|| Json::parse(std::str::from_utf8(&text).unwrap()).unwrap())
+        match head[0] {
+            0x81 => Some(Json::parse(std::str::from_utf8(&text).unwrap()).unwrap()),
+            // The server asks a client that has been silent for long whether
+            // it is still there. On a slow machine an answer takes that long.
+            0x89 => {
+                self.pong(&text);
+                self.next()
+            }
+            // The only other frame here is the goodbye.
+            _ => None,
+        }
     }
 
     /// The events up to the next one of `kind`. There may be no error among
