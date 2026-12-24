@@ -122,7 +122,7 @@ SMALLM_JINJA_CASES=cases.json \
     cargo test --release -p smallm-text compare_with_jinja2 -- --ignored --nocapture
 ```
 
-Of b12711's 1,066 cases, 878 come out the same and 166 are refused by both.
+Of b13642's 1,144 cases, 952 come out the same and 170 are refused by both.
 The others are templates that jinja2 refuses and SmaLLM runs, for a loop over
 `None` or `list.append`, and one that relies on HTML escaping.
 

@@ -45,6 +45,8 @@ struct Abilities {
     results: bool,
     /// The arguments of a call as an object, rather than as text.
     object_arguments: bool,
+    /// An object without a value too. Where it is not, it goes as text.
+    empty_arguments: bool,
     /// Content as a list of parts, rather than as text.
     parts: bool,
 }
@@ -93,6 +95,7 @@ impl OwnTemplate {
                 calls: true,
                 results: true,
                 object_arguments: true,
+                empty_arguments: true,
                 parts: false,
             },
             syntax: Syntax::generic(),
@@ -188,6 +191,21 @@ impl OwnTemplate {
             written = self.probe(&talk(1), tools);
         }
         self.abilities.calls = good(&written);
+        if self.abilities.calls && self.abilities.object_arguments {
+            // A tool without parameters is called with `{}`, which counts as
+            // nothing in a condition. A template that asks for arguments that
+            // way refuses such a call or leaves it out (Apertus 1.5).
+            let mut bare = talk(1);
+            bare[1].tool_calls[0].arguments = "{}".to_string();
+            let names = |text: Result<String>| {
+                text.map_or(0, |text| text.matches(tools::PROBE_NAME).count())
+            };
+            let all = names(written);
+            if names(self.probe(&bare, tools)) < all {
+                self.abilities.empty_arguments = false;
+                self.abilities.empty_arguments = names(self.probe(&bare, tools)) < all;
+            }
+        }
         if !self.abilities.calls {
             // Calls can still be written as what the model said.
             self.syntax = Syntax::of_vocabulary(vocabulary);
@@ -442,8 +460,12 @@ impl OwnTemplate {
 
     /// A tool call, as templates read it.
     fn call(&self, call: &ToolCall) -> Value {
+        let as_object = |object: &Json| {
+            let empty = matches!(object, Json::Object(fields) if fields.is_empty());
+            self.abilities.object_arguments && (self.abilities.empty_arguments || !empty)
+        };
         let arguments = match Json::parse(&call.arguments) {
-            Ok(object) if self.abilities.object_arguments => Value::from_json(&object),
+            Ok(object) if as_object(&object) => Value::from_json(&object),
             _ => Value::outside(call.arguments.as_str()),
         };
         Value::dict(vec![
@@ -805,6 +827,26 @@ mod tests {
                     {{ c.function.name + '<args>' + c.function.arguments }}{% endfor %}{% endfor %}";
         let text = own(text);
         assert!(text.abilities.calls && !text.abilities.object_arguments);
+
+        // Arguments as an object, unless there are none: a template that asks
+        // for them would refuse the call, or leave it out.
+        for otherwise in ["{{ raise_exception('Invalid tool call') }}", ""] {
+            let picky = own(&format!(
+                "{{% if tools %}}{{{{ tools | tojson }}}}{{% endif %}}{{% for m in messages %}}\
+                 <|{{{{ m.role }}}}|>{{{{ m.content }}}}{{% for c in m.tool_calls or [] %}}\
+                 {{% if c.function.arguments %}}<call>{{{{ c.function.name + '<args>' + \
+                 (c.function.arguments if c.function.arguments is string else \
+                 c.function.arguments | tojson) }}}}{{% else %}}{otherwise}{{% endif %}}\
+                 {{% endfor %}}{{% endfor %}}"
+            ));
+            assert!(picky.abilities.object_arguments && !picky.abilities.empty_arguments);
+            let mut call = tools::probe_call(0);
+            call.arguments = "{}".to_string();
+            let mut bare = Message::new(Role::Assistant, "");
+            bare.tool_calls = vec![call];
+            let text = written(&picky, &[question.clone(), bare], &[]);
+            assert!(text.ends_with("<call>probe_function<args>{}"), "{text}");
+        }
 
         // The tokenizer's own beginning of text is not written twice.
         let starts = own("{{ bos_token }}{{ messages[0].content }}");

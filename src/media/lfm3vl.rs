@@ -2,7 +2,8 @@
 //!
 //! The image keeps its shape, resized with torchvision's bicubic filter so
 //! that its sides are whole squares of 2 by 2 patches of 16 pixels, as
-//! Qwen3-VL's `smart_resize` sizes it. A convolution makes each patch a row,
+//! Qwen3-VL's `smart_resize` sizes it. The decision model D1 brings a larger
+//! image down to so many pixels before that. A convolution makes each patch a row,
 //! through both of its kernels, one for each frame of a video, and an RMS
 //! norm follows. No positions are added.
 //!
@@ -80,6 +81,10 @@ pub(crate) struct Lfm3Vision {
     down: Linear,
     min_pixels: usize,
     max_pixels: usize,
+    /// The most pixels of an image before it is sized, where the file has a
+    /// limit (D1), and the filter that sizes it.
+    input_pixels: Option<usize>,
+    filter: Filter,
 }
 
 impl Lfm3Vision {
@@ -175,6 +180,13 @@ impl Lfm3Vision {
         if min == 0 || max < min {
             return Err(Error::format("the image's pixel limits are not usable"));
         }
+        let filter = match file.get_str("clip.vision.image_resize_algo") {
+            None | Some("bicubic") => Filter::Bicubic,
+            Some("bilinear") => Filter::Bilinear,
+            Some(other) => {
+                return Err(Error::unsupported(format!("images resized by {other}")));
+            }
+        };
         Ok(Lfm3Vision {
             patches,
             embedding_norm: projector.vector("v.embedding_norm.weight", width)?,
@@ -188,6 +200,10 @@ impl Lfm3Vision {
             down: projector.linear("mm.2", output, hidden)?,
             min_pixels: min / area * area,
             max_pixels: (max / area).min(4096) * area,
+            input_pixels: file
+                .get_usize("clip.vision.image_input_max_pixels")
+                .filter(|&most| most > 0),
+            filter,
             common,
         })
     }
@@ -201,6 +217,13 @@ impl Lfm3Vision {
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let patch = self.common.patch_size;
         let factor = 2 * patch;
+        let id = media_id(projector, image);
+        // D1's own code brings a large image down with Pillow.
+        let smaller = self
+            .input_pixels
+            .and_then(|most| capped(image.width(), image.height(), most))
+            .map(|(width, height)| resize::resize(image, width, height, Filter::Bicubic));
+        let image = smaller.as_ref().unwrap_or(image);
         let (width, height) = smart_size(
             image.width(),
             image.height(),
@@ -208,7 +231,7 @@ impl Lfm3Vision {
             self.min_pixels,
             self.max_pixels,
         );
-        let resized = resize::resize_torch(image, width, height, Filter::Bicubic);
+        let resized = resize::resize_torch(image, width, height, self.filter);
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, width, height);
         let d = self.width;
@@ -275,7 +298,7 @@ impl Lfm3Vision {
             width: out_across,
             height: out_down,
         };
-        let media = Media::new(rows, self.down.rows, layout, media_id(projector, image))?;
+        let media = Media::new(rows, self.down.rows, layout, id)?;
         Ok(Arc::new(media))
     }
 
@@ -387,6 +410,15 @@ fn rms_rows(projector: &Projector, x: &[f32], norm: &Norm, eps: f32) -> Vec<f32>
     out
 }
 
+/// The size that an image of more than `most` pixels is brought down to before
+/// it is sized, `cap_pixels` of D1's own code. `None` for a smaller one.
+fn capped(width: usize, height: usize, most: usize) -> Option<(usize, usize)> {
+    let pixels = width * height;
+    let scale = (most as f64 / pixels as f64).sqrt();
+    let side = |side: usize| ((side as f64 * scale) as usize).max(1);
+    (pixels > most).then(|| (side(width), side(height)))
+}
+
 /// The size Qwen3-VL's `smart_resize` gives an image, in double precision
 /// with halves rounded to even: sides of whole multiples of `factor`, and
 /// between `min` and `max` pixels.
@@ -442,4 +474,30 @@ pub(crate) fn vision_rope_angles(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_image_is_brought_down_as_d1_brings_it() {
+        // The numbers of llama.cpp's test, from D1's own code: at most
+        // 1,638,400 pixels, then 64 to 4,096 squares of 32 by 32.
+        let most = 1_638_400;
+        assert_eq!(capped(2000, 1500, most), Some((1478, 1108)));
+        assert_eq!(capped(1280, 1280, most), None);
+        let cases = [
+            ((2000, 1500), (1472, 1120)),
+            ((4032, 3024), (1472, 1120)),
+            ((1280, 1280), (1280, 1280)),
+            ((3000, 500), (3008, 512)),
+        ];
+        for ((w, h), size) in cases {
+            let (width, height) = capped(w, h, most).unwrap_or((w, h));
+            let square = 32 * 32;
+            let sized = smart_size(width, height, 32, 64 * square, 4096 * square);
+            assert_eq!(sized, size, "{w} by {h}");
+        }
+    }
 }

@@ -15,6 +15,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   never met are left out.
 - **Rare characters reach Pocket TTS as bytes** where its vocabulary has a token
   for each byte, as in llama.cpp. They were one unknown token.
+- **Images are sized by three settings of newer files:** OpenCV's bicubic filter
+  for Pixtral's encoder, and for LFM3's the filter that the file names and D1's
+  limit on the pixels of an image. A very thin image no longer takes more tokens
+  than its model allows.
+- A call without arguments stays in a conversation with Apertus 1.5, whose
+  template refused it.
 
 ## 0.8.4 - 2026-12-24
 

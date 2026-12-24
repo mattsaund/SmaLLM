@@ -481,6 +481,11 @@ ENTRIES = {
                                       meta={"logit_scale": 0.83}),
     "cohere2": lambda: decoder("cohere2", norms=("attn_norm",), layer_norm=True, tied=True,
                                meta={"logit_scale": 0.25, "attention__sliding_window": 16}),
+    # Both have an output matrix of their own in some files.
+    "command-r-output": lambda: decoder("command-r", norms=("attn_norm",), layer_norm=True,
+                                        meta={"logit_scale": 0.0625}),
+    "cohere2-output": lambda: decoder("cohere2", norms=("attn_norm",), layer_norm=True,
+                                      meta={"logit_scale": 0.25, "attention__sliding_window": 16}),
     "stablelm": lambda: decoder("stablelm", layer_norm=True, norm_bias=True, attn={"bias": True},
                                 meta={"rope__dimension_count": 4}),
     "stablelm-12b": lambda: decoder("stablelm", norms=("attn_norm",), layer_norm=True,

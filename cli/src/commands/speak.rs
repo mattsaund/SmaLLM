@@ -168,7 +168,7 @@ fn specs() -> Vec<Spec> {
 
 /// The families that speak through the synthesizer in their mmproj file, and
 /// what each speaks.
-const FAMILIES: [(&str, &str); 14] = [
+const FAMILIES: [(&str, &str); 15] = [
     (
         "Kokoro",
         "English, in the voices of its file, at any --speed",
@@ -178,6 +178,7 @@ const FAMILIES: [(&str, &str); 14] = [
         "English, in the two voices of its file, at any --speed",
     ),
     ("Pocket TTS", "in the voices of its file, or a cloned one"),
+    ("Phonon", "English, in the voice of its file"),
     (
         "Qwen3-TTS",
         "ten languages, in a voice of its own or a cloned one",

@@ -249,6 +249,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] The architecture `quark`, whose blocks run a short convolution beside attention and take parts of the first
       block's values.
 - [x] Gradium's Phonon, a small speech model made like Pocket TTS, with its own rules for texts.
+- [x] The settings of images that files have since: OpenCV's bicubic filter, LFM3's filter, D1's limit of pixels, and
+      no more tokens than the most for a very thin image.
 - [ ] The rest of it: the architectures `cohere_asr_v2` and `nemochonk`, the encoders `cohere_asr_v2`, `fish_rt_a` and
       `reverb_spkenc`, and the voices of Reverb.
 - [ ] Numbers, amounts and dates as words before Phonon and Pocket TTS read them, as Phonon's own runtime does.

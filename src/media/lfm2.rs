@@ -236,7 +236,7 @@ impl Lfm2 {
             h_bar = (height * beta / step).ceil() as usize * align;
             w_bar = (width * beta / step).ceil() as usize * align;
         }
-        (w_bar, h_bar)
+        resize::within((w_bar, h_bar), align, self.max_pixels as usize)
     }
 
     /// Whether an image is cut into tiles: when it has more than the

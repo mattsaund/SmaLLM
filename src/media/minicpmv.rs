@@ -676,7 +676,10 @@ pub(crate) fn best_resize(
         h = (size as f64 / r.sqrt()).trunc();
         w = (h * r).trunc();
     }
-    (ensure_divide(w, align), ensure_divide(h, align))
+    // At worst a side of one and a half times `align` becomes two of it.
+    let most = size * size / 3 * 4 + align * align;
+    let whole = (ensure_divide(w, align), ensure_divide(h, align));
+    resize::within(whole, align, most)
 }
 
 /// The grid of slices of an image of `width` by `height`, across and down,

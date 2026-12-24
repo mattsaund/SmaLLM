@@ -233,7 +233,24 @@ fn limited(
         h_bar = ceil(h * beta);
         w_bar = ceil(w * beta);
     }
-    (w_bar, h_bar)
+    match max {
+        0 => (w_bar, h_bar),
+        max => within((w_bar, h_bar), factor, max),
+    }
+}
+
+/// `width` by `height`, whole multiples of `factor`, with the longer side cut
+/// where they still have more than `max` pixels. Only a very thin image has:
+/// its shorter side was raised to `factor`. llama.cpp's `limit_long_edge`.
+pub(crate) fn within((width, height): (usize, usize), factor: usize, max: usize) -> (usize, usize) {
+    if width * height <= max {
+        return (width, height);
+    }
+    let cut = |short: usize| factor.max(max / short / factor * factor);
+    match width > height {
+        true => (cut(height), height),
+        false => (width, cut(width)),
+    }
 }
 
 /// Of `candidates`, sizes in pixels, the one that an image of `width` by
@@ -570,6 +587,55 @@ pub(crate) fn resize_floats(
     out
 }
 
+/// `image` resized to `width` by `height` as OpenCV resizes 32-bit floats with
+/// `INTER_CUBIC`, across and then down: four pixels either way whatever the
+/// size, so a smaller image is not smoothed. The values are not rounded or cut
+/// to a byte's range. Three floats a pixel, line by line.
+pub(crate) fn resize_opencv(image: &Image, width: usize, height: usize) -> Vec<f32> {
+    // For each pixel of a side, the four it is made of and their weights. A
+    // place outside the image is its edge.
+    let taps = |from: usize, to: usize| -> Vec<([usize; 4], [f32; 4])> {
+        const A: f32 = -0.75;
+        let scale = from as f64 / to as f64;
+        let near = |x: f32| ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0;
+        let taps = (0..to).map(|at| {
+            let place = ((at as f64 + 0.5) * scale - 0.5) as f32;
+            let base = place.floor();
+            let (x, y) = (place - base, 1.0 - (place - base));
+            let pixel = |k: i64| (base as i64 + k).clamp(0, from as i64 - 1) as usize;
+            let (first, second, third) = (A * x * y * y, near(x), near(y));
+            let last = 1.0 - first - second - third;
+            let pixels = [pixel(-1), pixel(0), pixel(1), pixel(2)];
+            (pixels, [first, second, third, last])
+        });
+        taps.collect()
+    };
+    let columns = taps(image.width(), width);
+    let mut wide = vec![0f32; image.height() * width * 3];
+    let lines = image.pixels().chunks_exact(image.width() * 3);
+    for (line, out) in lines.zip(wide.chunks_exact_mut(width * 3)) {
+        for ((pixels, weights), out) in columns.iter().zip(out.chunks_exact_mut(3)) {
+            for (channel, out) in out.iter_mut().enumerate() {
+                let parts = pixels.iter().zip(weights);
+                *out = parts
+                    .map(|(&x, &weight)| f32::from(line[x * 3 + channel]) * weight)
+                    .sum();
+            }
+        }
+    }
+    let mut out = vec![0f32; height * width * 3];
+    let rows = taps(image.height(), height);
+    for ((lines, weights), out) in rows.iter().zip(out.chunks_exact_mut(width * 3)) {
+        for (&y, &weight) in lines.iter().zip(weights) {
+            let line = &wide[y * width * 3..][..width * 3];
+            for (out, &value) in out.iter_mut().zip(line) {
+                *out += value * weight;
+            }
+        }
+    }
+    out
+}
+
 /// The part of `image` of `width` by `height` pixels whose top left corner
 /// is at `x` and `y`. It must lie inside the image.
 pub(crate) fn crop(image: &Image, x: usize, y: usize, width: usize, height: usize) -> Image {
@@ -585,11 +651,21 @@ pub(crate) fn crop(image: &Image, x: usize, y: usize, width: usize, height: usiz
 /// each byte over 255, less the channel's mean, over its deviation, in
 /// single precision as `mtmd` computes it.
 pub(crate) fn normalize(image: &Image, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
-    let plane = image.width() * image.height();
+    normalize_floats(image.pixels(), mean, std)
+}
+
+/// [`normalize`] for pixels of three values each, bytes or floats of their
+/// range.
+pub(crate) fn normalize_floats<T: Copy + Into<f32>>(
+    pixels: &[T],
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Vec<f32> {
+    let plane = pixels.len() / 3;
     let mut out = vec![0.0; plane * 3];
-    for (at, pixel) in image.pixels().chunks_exact(3).enumerate() {
+    for (at, pixel) in pixels.chunks_exact(3).enumerate() {
         for channel in 0..3 {
-            let value = f32::from(pixel[channel]) / 255.0;
+            let value = pixel[channel].into() / 255.0;
             out[channel * plane + at] = (value - mean[channel]) / std[channel];
         }
     }
@@ -622,6 +698,50 @@ mod tests {
                     "{filter:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_thin_image_stays_within_its_pixels() {
+        // Sixteen patches of 28 by 28 at most: a line of 5,000 by 10 pixels
+        // would have 178 of them, since its height cannot be less than one.
+        let max = 16 * 28 * 28;
+        assert_eq!(kept_shape(5000, 10, 28, 0, max, false), (448, 28));
+        assert_eq!(edge_shape(10, 5000, 28, 5000, 0, max), (28, 448));
+        assert_eq!(kept_shape(100, 60, 28, 0, max, false), (112, 56));
+        assert_eq!(within((56, 28), 28, 28), (28, 28));
+    }
+
+    #[test]
+    fn opencvs_cubic_takes_four_pixels_and_keeps_floats() {
+        // A row whose fourth pixel alone is bright, halved: each new pixel lies
+        // between two and weighs the four around it -3, 19, 19 and -3 in 32.
+        // Pillow's filter, widened to eight, would reach it from the first.
+        let mut pixels = vec![0u8; 8 * 3];
+        pixels[3 * 3..3 * 3 + 3].copy_from_slice(&[32, 64, 96]);
+        let image = Image::new(8, 1, pixels).unwrap();
+        let out = resize_opencv(&image, 4, 1);
+        let red: Vec<f32> = out.chunks(3).map(|pixel| pixel[0]).collect();
+        assert_eq!(red, [0.0, 19.0, -3.0, 0.0]);
+        assert_eq!(out[3 + 1], 38.0);
+        // What OpenCV makes of a checkerboard of 2 by 2, twice as large: past
+        // the range of a byte on both sides.
+        let mut pixels = vec![0u8; 2 * 2 * 3];
+        (pixels[3], pixels[6]) = (255, 255);
+        let image = Image::new(2, 2, pixels).unwrap();
+        let red = resize_opencv(&image, 4, 4);
+        let expected = [-0.233_184_81f32, 0.168_884_28, 0.831_115_7, 1.233_184_8];
+        for (pixel, expected) in red.chunks(3).zip(expected) {
+            assert!((pixel[0] / 255.0 - expected).abs() < 1e-6, "{pixel:?}");
+        }
+        // The same size leaves an image as it is, and a flat one stays flat.
+        let image = gradient(9, 5);
+        let same: Vec<f32> = image.pixels().iter().map(|&v| f32::from(v)).collect();
+        assert_eq!(resize_opencv(&image, 9, 5), same);
+        let flat = Image::new(5, 3, [10u8, 200, 30].repeat(15)).unwrap();
+        for pixel in resize_opencv(&flat, 11, 7).chunks(3) {
+            let apart = pixel.iter().zip([10.0f32, 200.0, 30.0]);
+            assert!(apart.map(|(a, b)| (a - b).abs()).sum::<f32>() < 1e-3);
         }
     }
 
