@@ -675,6 +675,8 @@ What a board with vectors of version 1.0 has to answer first:
   ignored by default, and return at once unless `SMALLM_TEST_GPU` names a
   device, counted from 0 in Vulkan's order:
   `SMALLM_TEST_GPU=0 cargo test --release --lib model::device -- --ignored`.
+  The test of a model split between two takes one twice, or the second of two
+  numbers (`SMALLM_TEST_GPU=0,1`).
 - `scan_speed` and `matmul_speed` in `src/gpu/vulkan/tests.rs` time the scans
   of recurrent blocks and the products of tiles, in shapes that variables set
   (`KERNEL=delta`, `HEADS`, `CHUNK`, `FORMAT`, `TILE`, `ACROSS` and others).

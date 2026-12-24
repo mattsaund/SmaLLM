@@ -9,7 +9,8 @@ use crate::testing::{Rng, random_weights};
 
 /// The device to test on, from `SMALLM_TEST_GPU`.
 fn device() -> Option<Vulkan> {
-    let index = std::env::var("SMALLM_TEST_GPU").ok()?.parse().ok()?;
+    let numbers = std::env::var("SMALLM_TEST_GPU").ok()?;
+    let index = numbers.split(',').next()?.parse().ok()?;
     Some(Vulkan::open(index).expect("the test device"))
 }
 

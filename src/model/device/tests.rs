@@ -15,7 +15,14 @@ use crate::testing::{Rng, TinyModel};
 
 /// The device to test on.
 fn device() -> Option<DeviceInfo> {
-    let index: usize = std::env::var("SMALLM_TEST_GPU").ok()?.parse().ok()?;
+    named_device(0)
+}
+
+/// The device whose number stands at `place` in `SMALLM_TEST_GPU`, which names
+/// one, or two with a comma between them.
+fn named_device(place: usize) -> Option<DeviceInfo> {
+    let numbers = std::env::var("SMALLM_TEST_GPU").ok()?;
+    let index: usize = numbers.split(',').nth(place)?.parse().ok()?;
     gpu::devices()
         .into_iter()
         .find(|device| device.index == index)
@@ -639,12 +646,14 @@ fn contexts_are_saved_and_loaded() {
 #[test]
 #[ignore = "needs a GPU"]
 fn layers_may_be_split_between_devices() {
-    let Some(info) = device() else { return };
-    // The same device twice, or another one.
-    let other = gpu::devices()
-        .into_iter()
-        .find(|other| other.index == info.index + 1)
-        .unwrap_or_else(|| info.clone());
+    let Some(mut info) = device() else { return };
+    // The same device twice, unless a second one is named.
+    let mut other = named_device(1).unwrap_or_else(|| info.clone());
+    // Each gets as many layers as it has room for. Here both have the same,
+    // whatever else runs on them.
+    for info in [&mut info, &mut other] {
+        (info.memory, info.available) = (4 << 30, 4 << 30);
+    }
     for arch in ["llama", "gemma2", "gpt2"] {
         let model = plain(arch);
         let tokens = random_tokens(&model, 90);
