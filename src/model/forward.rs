@@ -230,7 +230,9 @@ impl<'a> Part<'a> {
     pub fn new(context: &'a mut Context, tokens: &'a [u32]) -> Part<'a> {
         let first_position = context.tokens.len();
         Part {
-            rotary: Rotary::From(first_position - context.lag()),
+            // This would be below zero among the rows of an image that is near
+            // the start. They are given positions of their own.
+            rotary: Rotary::From(first_position.saturating_sub(context.lag())),
             first_position,
             context,
             tokens,

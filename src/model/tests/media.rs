@@ -59,7 +59,11 @@ fn prompt(media: &Arc<Media>) -> Prompt {
 /// that rotates by the place in an image, its rows share a time and count
 /// lines and columns from it, and it takes three positions for six rows.
 fn places(model: &Model, together: bool, extra: usize) -> Places {
-    let first = HEAD.len();
+    places_after(HEAD.len(), model, together, extra)
+}
+
+/// The same when the media comes after `first` tokens.
+fn places_after(first: usize, model: &Model, together: bool, extra: usize) -> Places {
     let len = first + MIDDLE.len() + TAIL.len() + extra;
     let mut places = Places::default();
     if model.config().places_media() {
@@ -141,6 +145,29 @@ fn media_takes_the_place_of_tokens() {
                 error < 2e-4,
                 "{arch} together {together}: error {error} after"
             );
+        }
+    }
+}
+
+#[test]
+fn media_may_be_the_first_there_is() {
+    // An image takes fewer positions than it has rows, here by more than what
+    // comes before it.
+    for arch in ["qwen2vl", "qwen3vl"] {
+        let model = load(&spec(arch));
+        for head in 0..HEAD.len() {
+            let tokens = [&HEAD[..head], &MIDDLE, &TAIL].concat();
+            let expected =
+                oracle::logits_placed(&model, &tokens, places_after(head, &model, false, 0));
+            let mut prompt = Prompt::from_tokens(HEAD[..head].to_vec());
+            prompt.push_media(media(&model, false, 7));
+            prompt.push_tokens(&TAIL);
+            for batch in [2, 64] {
+                let mut session = session(&model, 1, batch, None);
+                session.eval_prompt(&prompt, 0).unwrap();
+                let error = relative_error(session.logits(), &expected);
+                assert!(error < 2e-4, "{arch} after {head} tokens: error {error}");
+            }
         }
     }
 }
