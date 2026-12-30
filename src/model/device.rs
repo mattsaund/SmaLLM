@@ -137,6 +137,12 @@ impl Devices {
         self.runners.iter().all(has)
     }
 
+    /// Whether they run the layers of `model` on the rows of media.
+    pub fn read_media(&self, model: &Model) -> bool {
+        let reads = |runner: &Runner| model.reads_media_on(runner.info());
+        self.runners.iter().all(reads)
+    }
+
     /// Bytes of device memory that the layers and their buffers take.
     pub fn bytes(&self) -> u64 {
         self.runners.iter().map(Runner::bytes).sum()
@@ -205,6 +211,7 @@ fn rows_of<'a>(parts: &'a mut [Part<'_>], at: usize) -> Vec<Rows<'a>> {
         cache: &mut part.context.kv.devices[at],
         first_position: part.first_position,
         tokens: part.tokens,
+        embeddings: part.embeddings,
         together: part.together,
     });
     rows.collect()

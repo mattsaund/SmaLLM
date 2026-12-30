@@ -32,8 +32,8 @@ pub const MMPROJ: Spec = value(
     "mmproj",
     None,
     "The encoders that read images and sounds for the model, an mmproj file (default: the \
-     one next to the model). They run on the CPU, and the model with them unless --device \
-     names a GPU",
+     one next to the model). They run on the CPU. So does the model where the graphics cards \
+     cannot read what they make, unless --device names one",
 );
 
 /// Options of `smallm run` that give a model sounds to hear.
@@ -294,12 +294,12 @@ impl Transcript {
     }
 }
 
-/// The session settings of a model that hears. Rows of media are read on
-/// the CPU alone for now, so the model runs there too when the command line
-/// leaves the device to the program.
-pub fn hearing_config(args: &Args) -> Result<SessionConfig, String> {
+/// The session settings of a model that sees or hears. Where the graphics cards
+/// do not read rows of media for it, it runs on the CPU, unless the command line
+/// names a device.
+pub fn media_config(args: &Args, model: &Model) -> Result<SessionConfig, String> {
     let mut config = super::session_config(args)?;
-    if matches!(config.device, DeviceChoice::Auto) {
+    if matches!(config.device, DeviceChoice::Auto) && !model.reads_media_on_cards() {
         config.device = DeviceChoice::Cpu;
     }
     Ok(config)

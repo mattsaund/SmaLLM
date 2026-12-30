@@ -5,7 +5,7 @@
 //! model: the one `smallm pull` saved with it, `<model>.mmproj.gguf`, or
 //! else an mmproj file whose encoder makes rows as wide as the model reads,
 //! the one whose name is most like the model's first. Encoders run on the
-//! CPU, and so must the model that reads their rows.
+//! CPU, and the model that reads their rows may run on a GPU.
 //!
 //! A text-to-speech model's file holds its synthesizer, which makes the
 //! sound of what the model writes. [`find_synth`] finds it the same way.
@@ -152,15 +152,12 @@ pub fn open(path: &Path, model: &Model, threads: usize) -> Result<Projector, Str
     Ok(projector)
 }
 
-/// Why `session` cannot read the rows of images and sounds, if it cannot:
-/// it runs on a GPU, and they are read on the CPU alone.
+/// Why `session` cannot read the rows of images and sounds, if it runs on a GPU
+/// that cannot.
 pub fn refused(session: &Session) -> Option<String> {
-    let on_gpu = !session.places().is_empty();
-    on_gpu.then(|| {
-        "images and sounds are read on the CPU, and the model runs on a GPU. Start with \
-         --device cpu"
-            .to_string()
-    })
+    let error = session.takes_media().err();
+    let error = error.filter(|_| !session.places().is_empty());
+    error.map(|error| format!("{error}. Start with --device cpu"))
 }
 
 #[cfg(test)]

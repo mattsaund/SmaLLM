@@ -2053,10 +2053,13 @@ impl TinyModel {
                 builder.i32s(&key("rope.dimension_sections"), &[1, 1, 2, 0]);
             }
             // Rows of media add one more row after the first block
-            // (deepstack).
+            // (deepstack), or after as many as `numbers` says.
             "qwen3vl" => {
                 builder.i32s(&key("rope.dimension_sections"), &[4, 1, 1, 0]);
-                builder.u32(&key("n_deepstack_layers"), 1);
+                let deepstack = key("n_deepstack_layers");
+                if !self.numbers.iter().any(|(name, _)| *name == deepstack) {
+                    builder.u32(&deepstack, 1);
+                }
             }
             // A pair of a head's four for each axis, and a base that turns
             // even the last of them.

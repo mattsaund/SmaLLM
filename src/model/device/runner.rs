@@ -130,6 +130,9 @@ pub struct Rows<'a> {
     pub cache: &'a mut DeviceCache,
     pub first_position: usize,
     pub tokens: &'a [u32],
+    /// Rows of floats in the places of their embeddings, or none. Those of media
+    /// may have more in them, for deepstack blocks.
+    pub embeddings: &'a [f32],
     /// Whether they attend to each other both ways, as the rows of Gemma 3's
     /// images do.
     pub together: bool,
@@ -341,12 +344,23 @@ impl Runner {
             few * d,
             when(!layout.is_empty(), part_floats),
             batch * given_inputs(&model),
+            batch * d * deepstack_layers(&model).count(),
         ];
         let upload = device.allocate(total_bytes(&upload_sizes), Place::Upload)?;
         blocks.push(upload);
-        let [rows, tokens, tables, written, gained, parts, embedded] = cut(&upload, upload_sizes);
+        let [
+            rows,
+            tokens,
+            tables,
+            written,
+            gained,
+            parts,
+            embedded,
+            deepstack,
+        ] = cut(&upload, upload_sizes);
         (scratch.rows, scratch.tokens, scratch.rope) = (rows, tokens, tables);
         (scratch.parts, scratch.embedded) = (parts, embedded);
+        scratch.deepstack = deepstack;
         scratch.layer_rows = batch;
         let copied = embeds || !device.upload_is_local();
         match copied {
@@ -523,6 +537,8 @@ impl Runner {
             whole: parts.len() == 1,
             layers: true,
             given: self.embeds() && matches!(input, Input::Rows(_)),
+            deepstack: deepstack_layers(&self.model).next().is_some()
+                && parts.iter().any(|part| self.deepens(part)),
             wanted: match &goal {
                 Goal::State => Wanted::State,
                 Goal::Logits(rows, _) => Wanted::Logits(count - rows..count),
@@ -538,6 +554,9 @@ impl Runner {
             device.wait()?;
             self.write_batch(&**device, parts, input, rope);
             self.write_inputs(&**device, per_layer, count);
+            if shape.deepstack {
+                self.write_deepstack(&**device, parts);
+            }
             let start = Instant::now();
             device.submit(compiled)?;
             device.wait()?;
@@ -608,6 +627,7 @@ impl Runner {
                 whole: false,
                 layers: false,
                 given: false,
+                deepstack: false,
                 wanted: Wanted::Logits(first..first + count),
             };
             let compiled = self.program(&shape)?;
@@ -751,6 +771,46 @@ impl Runner {
         }
     }
 
+    /// Whether rows of media in `part` bring something to deepstack blocks. They
+    /// are wider than the embedding then.
+    fn deepens(&self, part: &Rows<'_>) -> bool {
+        let config = &self.model.config;
+        config.deepstack > 0
+            && !part.tokens.is_empty()
+            && part.embeddings.len() == part.tokens.len() * config.media_width()
+    }
+
+    /// Writes what the rows of `parts` bring to the output of deepstack blocks,
+    /// in rows padded to whole groups.
+    fn write_deepstack(&self, device: &dyn Backend, parts: &[Rows<'_>]) {
+        let config = &self.model.config;
+        let (d, width, stride) = (config.n_embd, config.media_width(), padded(config.n_embd));
+        let out: *mut f32 = device.mapped(&self.scratch.deepstack).cast();
+        for (number, layer) in deepstack_layers(&self.model).enumerate() {
+            let at = config.deepstack_at(layer) * d;
+            let mut row = number * self.batch;
+            for part in parts {
+                let mut wide = part.embeddings.chunks_exact(width);
+                let deepens = self.deepens(part);
+                for _ in part.tokens {
+                    let brought = wide.next().filter(|_| deepens).map(|row| &row[at..at + d]);
+                    // SAFETY: the buffer has room for a batch of padded rows for
+                    // every deepstack block, and the device is idle.
+                    unsafe {
+                        let out = out.add(row * stride);
+                        match brought {
+                            Some(brought) => {
+                                std::ptr::copy_nonoverlapping(brought.as_ptr(), out, d)
+                            }
+                            None => out.write_bytes(0, d),
+                        }
+                    }
+                    row += 1;
+                }
+            }
+        }
+    }
+
     /// The program for batches of `shape`, recorded if there is none.
     fn program(&mut self, shape: &Shape) -> Result<Compiled> {
         self.clock += 1;
@@ -847,6 +907,12 @@ fn given_inputs(model: &DeviceModel) -> usize {
         }
         _ => 0,
     }
+}
+
+/// The layers here that add a part of each row of media to their output.
+fn deepstack_layers(model: &DeviceModel) -> impl Iterator<Item = usize> + '_ {
+    let layers = model.layers.iter().map(|layer| layer.index);
+    layers.filter(|&layer| model.config.deepstack_at(layer) > 0)
 }
 
 /// Whether the embeddings of a model are rows of its output matrix, times a

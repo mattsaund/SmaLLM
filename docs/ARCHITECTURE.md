@@ -1090,7 +1090,8 @@ The rows go through the forward pass like tokens, with four differences:
   after it is placed that many after its start, as llama.cpp counts.
 - **Rows that see each other.** The rows of Gemma 3's images attend to each
   other both ways, and to what came before. They are read in one batch,
-  for which the buffers grow if they must.
+  for which the buffers grow if they must. A GPU's cannot, so there they
+  have to fit into its batch, which is 512 rows unless `--batch` says otherwise.
 - **Rows wider than the model.** A row of Qwen3-VL's images is four rows of
   the model's width side by side: the embedding, and one that each of the
   first three blocks adds to what it puts out (deepstack).
@@ -1159,7 +1160,9 @@ where the rows stand, the rotary tables and the tokens.
   own matrix, one pair of a row and a head at a time.
 - **Media** is rows that the CPU writes where the embeddings of tokens would
   be, as it does when it runs the first layers. Each row says how far it
-  sees, so the rows of an image may attend to each other both ways.
+  sees, so the rows of an image may attend to each other both ways. What
+  deepstack blocks add to their output the CPU writes too, a row for each row
+  of the batch and each such block, with zeros for tokens.
 - **Logits on a slow bus.** Where reading a vocabulary's logits takes longer
   than 150 microseconds, as on a card behind a PCIe x1 link, they are copied
   in pieces while the rest are computed. And where the sampler's pick
@@ -1636,7 +1639,7 @@ prompt with one.
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- Images and sounds are read on the CPU alone.
+- Encoders of images and sounds run on the CPU alone.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

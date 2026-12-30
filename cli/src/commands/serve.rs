@@ -14,7 +14,7 @@ use smallm::{Session, SessionConfig};
 
 use super::embed::{POOLING, pooling};
 use super::encoders;
-use super::sound::{MMPROJ, hearing_config, only_writes_down};
+use super::sound::{MMPROJ, media_config, only_writes_down};
 use super::speak::{
     LANG, SPEAKER, VOCODER, VOICE, VOICE_TEXT, choose_voice, open_listener, open_vocoder,
     open_voice, speaker,
@@ -300,17 +300,17 @@ pub fn open_model(
     }
     let template = chat_template(args, model)?;
     // The model's encoders of images and sounds: those of --mmproj, or one
-    // found next to it. They run on the CPU. With --mmproj the model runs
-    // there too unless --device names a GPU. Encoders that were only found
-    // leave the device to the usual choice, and go unused on a GPU.
-    // Those of a model that only speaks are for the voices it clones.
+    // found next to it. They run on the CPU, and the model where it runs
+    // otherwise. Where that is a GPU that does not read their rows for it,
+    // --mmproj has it run on the CPU too, and encoders that were only found go
+    // unused. Those of a model that only speaks are for the voices it clones.
     let encoders = match args.get("mmproj") {
         _ if model.is_speech() => None,
         Some(path) => Some(models::resolve(path)?),
         None => find_encoders(&path, model),
     };
     let mut config = match args.given("mmproj") && encoders.is_some() {
-        true => hearing_config(args)?,
+        true => media_config(args, model)?,
         false => session_config(args)?,
     };
     config.steady = steady;
@@ -358,7 +358,7 @@ fn open_decider(
     steady: bool,
 ) -> Result<Server, String> {
     let mut config = match args.given("mmproj") {
-        true => hearing_config(args)?,
+        true => media_config(args, model)?,
         false => session_config(args)?,
     };
     config.steady = steady;

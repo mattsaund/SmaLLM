@@ -11,7 +11,7 @@
 use super::mixers::{MOST_CHANNEL_STATE, MOST_STATE, MOST_TAPS, MOST_WIDTH};
 use crate::gpu::Feature;
 use crate::model::config::{
-    Beside, Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Mla, Routing, Scored, Ssm,
+    Beside, Config, DeltaKind, DeltaNet, LayerSpec, Lightning, Mixer, Mla, Routing, Ssm,
 };
 use crate::model::head_norm::HeadNorm;
 use crate::model::weights::{
@@ -48,7 +48,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         // Names and sizes.
         arch: _,
         name: _,
-        n_vocab: _,
+        n_vocab,
         n_ctx_train: _,
         n_embd: _,
         n_layer: _,
@@ -67,6 +67,9 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         learned_positions: _,
         output_embeds: _,
         masked_tokens: _,
+        // Which tokens a file may leave out of its output matrix. The matrix
+        // tells below whether this one does.
+        scored: _,
         logit_sigmoid: _,
         pooling: _,
         diffusion: _,
@@ -78,11 +81,13 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         rope_interleaved: _,
         // Folded into the gains of the norms.
         realtime_delay: _,
-        // Rows of media, which are read on the CPU alone.
+        // What rows of media bring to blocks joins their output there too.
+        // Those of blocks with experts for them are read on the CPU alone
+        // (`Model::reads_media_on`).
         deepstack: _,
+        deepstack_map: _,
         spatial_rope: _,
         visual_experts: _,
-        deepstack_map: _,
         rope_attn_factor: _,
         long_context_after: _,
         yarn: _,
@@ -112,7 +117,6 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         norm_residual: _,
         // What they do not.
         inner_eps,
-        scored,
         residual_group,
         draft,
         embedding_skips,
@@ -146,7 +150,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
     } = config;
     let Weights {
         token_embd: _,
-        output: _,
+        output,
         output_norm: _,
         positions: _,
         head: _,
@@ -175,7 +179,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
     } = extras;
     first(&[
         (draft.is_some(), "draft models"),
-        (*scored != Scored::All, "scores of some tokens"),
+        (output.rows < *n_vocab, "scores of some tokens"),
         (inner_eps.is_some(), "its norms inside of attention"),
         (*embedding_skips, "embeddings that join every block"),
         (*unit_heads, "norms of what heads put out"),
@@ -266,7 +270,7 @@ pub fn layer_lacks(
         taps: _,
         per_layer,
         output_scale,
-        // Rows of media, which read them, are read on the CPU alone.
+        // Only rows of media read them, and those are refused then.
         visual: _,
     } = layer;
     let recurrent = !matches!(mixer, Mixer::Attention | Mixer::None) || beside.is_some();

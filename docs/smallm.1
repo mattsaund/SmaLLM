@@ -267,7 +267,7 @@ Fill in the answer in blocks of this many tokens (default: 32 for LLaDA)
 Draw the answer while it is filled in
 .TP
 \fB\-\-mmproj\fR \fIvalue\fR
-The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU. So does the model where the graphics cards cannot read what they make, unless \-\-device names one
 .TP
 \fB\-\-audio\fR \fIvalue\fR
 A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes. \- reads a WAV file from standard input, which Voxtral Realtime, LFM3\-Audio and Cohere Transcribe write down while it is recorded
@@ -318,7 +318,7 @@ A file with the checksums of the model's files, as 'cksum \-a crc32b' prints the
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
 .TP
 \fB\-\-mmproj\fR \fIvalue\fR
-The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU. So does the model where the graphics cards cannot read what they make, unless \-\-device names one
 .TP
 \fB\-\-voice\fR \fIvalue\fR
 Who speaks: a voice of the model's mmproj file by its name, such as Kokoro's af_heart, or a WAV file of someone speaking, whose voice to clone (default: the first voice of the file). A name it does not have lists those it has. LFM3\-Omni speaks as female (the default) or male. For YuE2, what it writes before it sings: a score with chords (full, the default), the melody alone (melody), or nothing (off)
@@ -501,9 +501,9 @@ every request has its result
 it cannot work: a wrong option, a missing file, another job's results
 .TP
 \fB75\fR
-it failed and may work the next time: a full drive, for example, or
+it failed and may work the next time: a full drive, for example, a
 .PP
-nothing that moved for as long as \-\-stall\-limit says
+bit that has flipped, or nothing that moved for as long as \-\-stall\-limit says
 .TP
 \fB129\fR
 stopped by SIGHUP, with all there is saved, as with the next two
@@ -538,7 +538,7 @@ End the program with status 75 once nothing has moved for this many seconds, so 
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
 .TP
 \fB\-\-mmproj\fR \fIvalue\fR
-The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU, and the model with them unless \-\-device names a GPU
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU. So does the model where the graphics cards cannot read what they make, unless \-\-device names one
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to generate with (default: one per performance core)

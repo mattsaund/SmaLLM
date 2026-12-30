@@ -1639,6 +1639,18 @@ impl Config {
         self.n_embd * (1 + self.deepstack)
     }
 
+    /// Which part of a row of media block `layer` adds to what it puts out,
+    /// counted in embeddings: for the first blocks of Qwen3-VL the one after
+    /// the embedding and `layer` others, and for Granite Vision 4.1 the one its
+    /// file names. Zero for none.
+    pub fn deepstack_at(&self, layer: usize) -> usize {
+        match self.deepstack_map.is_empty() {
+            true if layer < self.deepstack => layer + 1,
+            true => 0,
+            false => self.deepstack_map.get(layer).copied().unwrap_or(0),
+        }
+    }
+
     /// Whether the model reads rows of media of this width. Those that are
     /// the embedding alone, as Qwen3-Omni's and Clef Omni's of sounds are,
     /// bring nothing to the deepstack blocks.

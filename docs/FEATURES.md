@@ -406,12 +406,16 @@ found next to it, or named with `--mmproj`. `smallm run Qwen3-VL-2B --image
 photo.jpg "What is in it?"` answers about a PNG or JPEG file, and in a chat
 `/image photo.jpg` shows one with the next message. `smallm serve` sees the
 images of chats: OpenAI's `image_url` parts as data URLs, and Ollama's
-`images`. Images on the web are not fetched. Images and sounds are read on
-the CPU, and the model with them unless `--device` names a GPU. Encoders keep
-their rows as floats against quantized weights, where llama.cpp rounds them
-to 8 bits and loses some rows of most encoders that way. A server
-that only finds a model's encoders, without `--mmproj`, keeps the model on
-its GPU and leaves them unused there.
+`images`. Images on the web are not fetched. Encoders keep their rows as
+floats against quantized weights, where llama.cpp rounds them to 8 bits and
+loses some rows of most encoders that way.
+
+The encoders of images and sounds run on the CPU. The model that reads what
+they make runs where it would without them, on a graphics card through Vulkan
+too. CogVLM, DeepSeek V4 and models on Apple's GPUs cannot do that yet. With
+`--image`, `--audio` or `--mmproj` those run on the CPU, unless `--device` names
+a GPU. A server that only finds the encoders next to such a model keeps it on
+its GPU and leaves them unused.
 
 **Decisions.** A decision model answers questions about a text with numbers and
 writes nothing. `smallm serve` asks one at `/v1/systemone`, as llama.cpp's

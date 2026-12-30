@@ -80,7 +80,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] The language models that read images with more than rows (0.8.1): CogVLM's visual experts, SenseNova's turns
       by line and column, DeepSeek V4's and V4.1's routing of image rows and V4's two-way block, and Hy 4 Flash's
       M-RoPE and Engram.
-- [ ] Images and sounds read on GPUs. Their rows are read on the CPU alone, and so is the model that reads them.
+- [x] The model that reads images and sounds on a Vulkan GPU, with its encoder on the CPU.
+- [ ] Encoders of images and sounds on GPUs. CogVLM's blocks and DeepSeek V4's choice of experts for the rows of images
+      on GPUs, which keep both on the CPU when they are shown one.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
 - [x] Qwen3-ASR's encoder of sounds: windows of 800 frames, convolutions over chunks of 100, positions per chunk.

@@ -1084,8 +1084,8 @@ impl Session {
     /// positions there as its longer side. The rows of media that attend to
     /// each other both ways (Gemma 3's images) are read in one batch, for
     /// which the buffers grow if they have to. On a GPU, whose buffers do not
-    /// grow, they have to fit into a batch. Media cannot run on Metal's GPUs
-    /// yet.
+    /// grow, they have to fit into a batch. Whether the model reads media where
+    /// it runs, [`takes_media`](Self::takes_media) says.
     pub fn eval_prompt(&mut self, prompt: &Prompt, from: usize) -> Result<()> {
         self.read_prompt(prompt, from, Goal::Last)
     }
@@ -1126,8 +1126,26 @@ impl Session {
         Ok(())
     }
 
+    /// Whether this session reads rows of images and sounds: an error says why
+    /// not. It is known before an encoder makes any. Metal's GPUs read none so
+    /// far, and no GPU those of CogVLM and DeepSeek V4.
+    pub fn takes_media(&self) -> Result<()> {
+        if !self.model.takes_embeddings() || self.model.config().cross.is_some() {
+            return Err(Error::unsupported("media as this model's input"));
+        }
+        let worker = self.shared.worker();
+        let there = |devices: &Devices| devices.read_media(&self.model);
+        match worker.devices().is_none_or(there) {
+            true => Ok(()),
+            false => Err(Error::unsupported(
+                "images and sounds for this model on a GPU",
+            )),
+        }
+    }
+
     /// Whether this session can read `media`.
     fn check_media(&self, media: &Media) -> Result<()> {
+        self.takes_media()?;
         let config = self.model.config();
         if !config.takes_media_of(media.width()) {
             return Err(Error::invalid(format!(
@@ -1136,29 +1154,14 @@ impl Session {
                 config.media_width()
             )));
         }
-        if !self.model.takes_embeddings() || config.cross.is_some() {
-            return Err(Error::unsupported("media as this model's input"));
-        }
-        if !self.takes_rows() {
-            return Err(Error::unsupported("media, with Metal"));
-        }
-        // A GPU routes every row by the bias for tokens.
-        let own_bias = self.model.weights().layers.iter().any(|layer| {
-            layer
-                .experts()
-                .is_some_and(|experts| experts.media_bias.is_some())
-        });
-        if own_bias && !self.places().is_empty() {
-            return Err(Error::unsupported(
-                "media of a model whose experts route it apart, on a GPU",
-            ));
-        }
         // Rows that see each other are one batch, whose buffers on a GPU were
         // made for a size.
         if media.is_together() && media.len() > self.batch && !self.places().is_empty() {
-            return Err(Error::unsupported(
-                "media of more rows than a batch, on a GPU",
-            ));
+            return Err(Error::invalid(format!(
+                "media of {} rows that a GPU has to read at once, in batches of {}",
+                media.len(),
+                self.batch
+            )));
         }
         // Rows that see each other are read in one batch, by attention.
         let attends = |layer: &LayerSpec| {

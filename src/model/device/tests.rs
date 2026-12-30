@@ -6,8 +6,10 @@ mod hybrids;
 
 use std::sync::Arc;
 
+use crate::gguf::Gguf;
 use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
 use crate::kernels;
+use crate::media::{File, Projector, prompt_of};
 use crate::model::tests::unusual;
 use crate::model::{CacheType, Input, Layout, Media, Model, Prompt, Session, SessionConfig};
 use crate::tensor::TensorType;
@@ -747,9 +749,9 @@ fn rows_take_the_place_of_embeddings() {
 }
 
 /// Media runs on GPUs: rows placed on a grid, which take fewer positions
-/// than rows in a model that rotates by the place in an image, and rows that
-/// see each other both ways. Those take a batch at least as large as they
-/// are.
+/// than rows in a model that rotates by the place in an image, rows with more
+/// for the output of deepstack blocks, and rows that see each other both ways.
+/// Those take a batch at least as large as they are.
 #[test]
 #[ignore = "needs a GPU"]
 fn media_runs_on_gpus() {
@@ -766,18 +768,20 @@ fn media_runs_on_gpus() {
         ("llama", true),
         ("gemma3", true),
         ("qwen2vl", true),
+        ("qwen3vl", true),
         ("gemma4", false),
         ("lfm2", false),
     ];
     for (arch, attends) in models {
         let model =
             Arc::new(Model::from_bytes(TinyModel::new(arch, TensorType::F32).build()).unwrap());
-        let d = model.config().n_embd;
+        let width = model.config().media_width();
         let tokens = random_tokens(&model, 30);
         let ways: &[bool] = if attends { &[false, true] } else { &[false] };
         for &together in ways {
-            let rows = Rng(5).floats(6 * d, -1.0, 1.0);
-            let media = Media::new(rows, d, grid, 9).unwrap().together(together);
+            let rows = Rng(5).floats(6 * width, -1.0, 1.0);
+            let media = Media::new(rows, width, grid, 9).unwrap();
+            let media = media.together(together);
             let mut prompt = Prompt::from_tokens(tokens[..10].to_vec());
             prompt.push_media(Arc::new(media));
             prompt.push_tokens(&tokens[10..20]);
@@ -802,6 +806,56 @@ fn media_runs_on_gpus() {
                     "{arch}, together {together}, batches of {batch}: off by {off}"
                 );
             }
+        }
+    }
+}
+
+/// Blocks that add a part of each row of media to what they put out may run on
+/// both sides of a session that is split between the CPU and a GPU.
+#[test]
+#[ignore = "needs a GPU"]
+fn deepstack_blocks_may_be_split() {
+    let Some(info) = device() else { return };
+    // A backend without rows in the places of embeddings refuses it (Metal, so far).
+    if !gpu::has(&info, Feature::Embeddings) {
+        return;
+    }
+    let mut tiny = TinyModel::new("qwen3vl", TensorType::F32);
+    tiny.n_layer = 4;
+    tiny.numbers.push(("qwen3vl.n_deepstack_layers", 3));
+    let model = Arc::new(Model::from_bytes(tiny.build()).unwrap());
+    let (n_layer, width) = (model.config().n_layer, model.config().media_width());
+    assert_eq!(width, 4 * model.config().n_embd);
+    let tokens = random_tokens(&model, 30);
+    let grid = Layout::Grid {
+        width: 5,
+        height: 4,
+    };
+    let rows = Rng(6).floats(20 * width, -1.0, 1.0);
+    let mut prompt = Prompt::from_tokens(tokens[..10].to_vec());
+    prompt.push_media(Arc::new(Media::new(rows, width, grid, 3).unwrap()));
+    prompt.push_tokens(&tokens[10..]);
+    let mut cpu = session(&model, 64, None);
+    cpu.eval_prompt(&prompt, 0).unwrap();
+    for layers in 1..=n_layer {
+        // Few rows and many take different ways through the blocks.
+        for batch in [5, 64] {
+            let config = SessionConfig {
+                n_ctx: 2048,
+                batch,
+                kernels: Some(kernels::exact()),
+                device: DeviceChoice::Devices(vec![info.clone()]),
+                gpu_layers: Some(layers),
+                ..Default::default()
+            };
+            let mut split = Session::new(Arc::clone(&model), config).unwrap();
+            assert_eq!(split.places()[0].1.start, n_layer - layers);
+            split.eval_prompt(&prompt, 0).unwrap();
+            let off = difference(cpu.logits(), split.logits());
+            assert!(
+                off < 0.02,
+                "{layers} layers there, batches of {batch}: off by {off}"
+            );
         }
     }
 }
@@ -1025,6 +1079,58 @@ fn a_real_model_agrees() {
             }
             report(&format!("batch {batch}"), on_gpu.logits());
         }
+    }
+}
+
+/// A real model reads an image or a sound: the model from `SMALLM_TEST_MODEL`,
+/// its encoders from `SMALLM_TEST_MMPROJ`, and a PNG, JPEG or WAV file from
+/// `SMALLM_TEST_MEDIA`. The GPU has to be about as close to the exact logits as
+/// the CPU's fast kernels are, or closer.
+#[test]
+#[ignore = "needs a GPU and a model"]
+fn a_real_model_reads_media_there() {
+    let named = |name: &str| std::env::var(name).ok();
+    let (Some(info), Some(path), Some(encoders), Some(media)) = (
+        device(),
+        named("SMALLM_TEST_MODEL"),
+        named("SMALLM_TEST_MMPROJ"),
+        named("SMALLM_TEST_MEDIA"),
+    ) else {
+        return;
+    };
+    let model = Arc::new(Model::load(path).unwrap());
+    let file = File::read(std::fs::read(media).unwrap()).unwrap();
+    let projector = Projector::from_gguf(Gguf::open(encoders).unwrap(), 4).unwrap();
+    let attachments = [projector.attach_file(&file, &model).unwrap()];
+    drop(projector);
+    let text = format!("Look: {} What is it? It is", attachments[0].marker());
+    let prompt = prompt_of(model.tokenizer(), &[(&text, false)], &attachments, true);
+    let read = |kernels, batch, device: Option<DeviceInfo>| {
+        let config = SessionConfig {
+            n_ctx: 4096,
+            threads: 4,
+            batch,
+            kernels,
+            device: device.map_or(DeviceChoice::Cpu, |info| DeviceChoice::Devices(vec![info])),
+            ..Default::default()
+        };
+        let mut session = Session::new(Arc::clone(&model), config).unwrap();
+        session.eval_prompt(&prompt, 0).unwrap();
+        session.logits().to_vec()
+    };
+    let right = read(Some(kernels::exact()), 64, None);
+    let report = |name: &str, logits: &[f32]| {
+        let (off, apart) = (difference(&right, logits), divergence(&right, logits));
+        println!("{name:10} off by {off:.4}, divergence {apart:.2e}");
+        apart
+    };
+    let cpu = report("CPU", &read(None, 64, None));
+    for batch in [8, 64, 512] {
+        let there = report(
+            &format!("batch {batch}"),
+            &read(None, batch, Some(info.clone())),
+        );
+        assert!(there < 3.0 * cpu + 1e-3, "batches of {batch} differ");
     }
 }
 

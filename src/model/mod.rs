@@ -79,6 +79,7 @@ use std::sync::{Arc, OnceLock};
 use crate::chat::Format;
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
+use crate::gpu::{self, DeviceInfo, Feature};
 use crate::grammar::{Grammar, TokenBytes};
 use crate::tokenizer::Tokenizer;
 
@@ -397,6 +398,29 @@ impl Model {
             && routed
             && weights.extras.value_embd.is_none()
             && weights.inkling.is_none()
+    }
+
+    /// Whether the graphics cards that [`DeviceChoice::Auto`] picks run the model
+    /// on the rows of images and sounds too. What some models do with such rows
+    /// alone has no shaders yet, and Metal's take none so far. A session that is
+    /// to read them runs on the CPU then.
+    ///
+    /// [`DeviceChoice::Auto`]: crate::gpu::DeviceChoice::Auto
+    pub fn reads_media_on_cards(&self) -> bool {
+        let cards = gpu::cards();
+        cards.iter().all(|card| self.reads_media_on(card))
+    }
+
+    /// The same for one device.
+    pub(crate) fn reads_media_on(&self, device: &DeviceInfo) -> bool {
+        // CogVLM's blocks have experts for them, and DeepSeek V4's experts are
+        // chosen with a bias for them.
+        let apart = |layer: &Layer| {
+            let experts = layer.experts();
+            layer.visual.is_some() || experts.is_some_and(|experts| experts.media_bias.is_some())
+        };
+        let layers = &self.weights.layers;
+        gpu::has(device, Feature::Embeddings) && !layers.iter().any(|layer| apart(layer))
     }
 
     /// The embedding of `token`, the row of the model's table, before any

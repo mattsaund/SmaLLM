@@ -331,7 +331,10 @@ pub struct Scratch {
     /// row.
     pub per_layer: Span,
     pub embedded: Span,
-    /// Rows of each layer's inputs there: those of a whole batch.
+    /// What rows of media bring to the output of deepstack blocks, for one such
+    /// block after the other. The CPU writes it.
+    pub deepstack: Span,
+    /// Rows of each layer's part in those: those of a whole batch.
     pub layer_rows: usize,
     /// Gemma 3n's residual streams other than the active one, the
     /// predictions of all of them, LAuReL's output and its low-rank form.
@@ -424,6 +427,8 @@ pub struct Shape {
     /// Whether the CPU gives the first layer's input where the device makes
     /// embeddings otherwise: rows of floats take the place of some.
     pub given: bool,
+    /// Whether rows of media bring something to deepstack blocks.
+    pub deepstack: bool,
     pub wanted: Wanted,
 }
 
@@ -684,6 +689,9 @@ impl Recorder<'_> {
             self.streams_start(altup, shape.rows);
         }
         let many = shape.rows > FEW && self.matrices;
+        let config = &self.model.config;
+        // Deepstack blocks so far.
+        let mut deepstack = 0;
         for layer in &self.model.layers {
             let (inputs, active) = self.rows_of(layer, shape);
             let steered = active.clone();
@@ -698,13 +706,34 @@ impl Recorder<'_> {
                 }
             }
             if let Some(direction) = layer.direction {
-                self.steer(direction, steered);
+                self.steer(direction, steered.clone());
+            }
+            if shape.deepstack && config.deepstack_at(layer.index) > 0 {
+                self.deepstack(layer, deepstack, steered, shape.rows <= FEW);
+                deepstack += 1;
             }
         }
         self.add_pending();
         if let Some(altup) = &self.model.altup {
             self.streams_end(altup, shape.wanted.rows(shape.rows));
         }
+    }
+
+    /// Adds what rows of media bring to the output of a deepstack block, which is
+    /// the `number`th on this device, in rows `rows` of the hidden state. Those of
+    /// tokens bring zeros.
+    fn deepstack(&mut self, layer: &DeviceLayer, number: usize, rows: Range<usize>, few: bool) {
+        if rows.is_empty() {
+            return;
+        }
+        self.add_pending();
+        let d = padded(self.model.config.n_embd);
+        let first = number * self.scratch.layer_rows + rows.start;
+        let brought = self.scratch.deepstack.floats(first * d, rows.len() * d);
+        let x = self.scratch.x.floats(rows.start * d, rows.len() * d);
+        // The next norm was applied to a few rows before this joined them.
+        let next = self.next_gains(layer, few);
+        self.add_update(brought, 1.0, (None, None), next, x, rows);
     }
 
     /// Adds what a control vector has for a block to its output, in rows
@@ -1444,12 +1473,32 @@ impl Recorder<'_> {
         let d = padded(config.n_embd);
         let count = rows.len();
         let factor = config.residual_scale;
-        let next = next.map(|gain| model.weights.span(gain));
         if post_norm.is_none() && scale.is_none() {
+            let next = next.map(|gain| model.weights.span(gain));
             return self.multiply(matrix, input, Output::Add(x, factor, next), count, d);
         }
         let update = self.scratch.update.floats(0, count * d);
         self.multiply(matrix, input, Output::Write(update), count, d);
+        self.add_update(update, factor, (post_norm, scale), next, x, rows);
+    }
+
+    /// Adds `update` times `factor` to `x`, which `rows` of the hidden state are
+    /// at, behind a norm if there is one, and multiplies them by `scale` then.
+    /// `next` are the gains of the norm that comes after, where a few rows take
+    /// it apart.
+    fn add_update(
+        &mut self,
+        update: Span,
+        factor: f32,
+        (post_norm, scale): (Option<Loaded>, Option<f32>),
+        next: Option<Loaded>,
+        x: Span,
+        rows: Range<usize>,
+    ) {
+        let (model, config) = (self.model, &self.model.config);
+        let d = padded(config.n_embd);
+        let count = rows.len();
+        let next = next.map(|gain| model.weights.span(gain));
         let gain = post_norm.map(|gain| model.weights.span(gain));
         let mut constants = [0; CONSTANTS];
         constants[1] = 1

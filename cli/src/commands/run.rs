@@ -129,11 +129,9 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         let prompt = one_shot_prompt(&args)?;
         return diffuse::answer(&args, model, template.as_ref(), prompt, report.stats);
     }
-    // Images and sounds are read on the CPU alone, so a prompt with them
-    // runs there unless the command line names a device.
     let media = ["image", "audio", "speech"].iter();
     let config = match media.clone().any(|name| args.given(name)) {
-        true => sound::hearing_config(&args)?,
+        true => sound::media_config(&args, model)?,
         false => super::session_config(&args)?,
     };
     let mut session = Session::new(model.clone(), config).map_err(|e| e.to_string())?;

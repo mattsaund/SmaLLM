@@ -34,6 +34,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   once all of it is on the drive, in the server, the chat and the C API. A
   checksum tells a file that was damaged there. Files from before are read as
   well, but SmaLLM 0.8.4 does not read the new ones.
+- **Models read images and sounds on Vulkan GPUs.** The encoder still runs on the
+  CPU, and the model where it would without an image. An RTX 4070 reads a photo and
+  a question for Qwen3-VL 2B, 323 tokens, at 1,200 tokens/s, and four efficiency
+  cores of an i7-14700K at 116. Twelve models were tried there with real images and
+  sounds. CogVLM, DeepSeek V4 and models on Apple's GPUs keep to the CPU for that.
+- **Qwen3-VL's text models run on GPUs.** Their files were refused there, with or
+  without an image.
 - **Images and sounds in the C API and the Python binding**, from files, and from
   pixels or samples in memory, as a camera or a microphone gives them. What the
   encoder made of one may be asked about as often as you like.
