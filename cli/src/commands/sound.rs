@@ -19,7 +19,7 @@ use smallm::audio::wav::{self, Incoming, Sound};
 use smallm::chat::{Format, Message, Role, Thinking};
 use smallm::generate::{self, Options, Stats};
 use smallm::gpu::DeviceChoice;
-use smallm::media::{Attachment, Kind, Piece, Projector, Scribe, Until};
+use smallm::media::{Attachment, File, Kind, Projector, Scribe, Until};
 use smallm::model::Prompt;
 use smallm::request::MEDIA_MARK;
 use smallm::{Model, Session, SessionConfig};
@@ -337,25 +337,6 @@ pub fn read_sound(path: &str) -> Result<Sound, String> {
     wav::read_named(&bytes, path).map_err(|error| format!("{path}: {error}"))
 }
 
-/// The attachment of a sound: what the encoder makes of it, which must be
-/// as wide as the model's embeddings.
-pub fn attach(projector: &Projector, sound: &Sound, model: &Model) -> Result<Attachment, String> {
-    let pieces = projector.hear(sound).map_err(|error| error.to_string())?;
-    let width = model.config().n_embd;
-    for piece in &pieces {
-        if let Piece::Media(media) = piece {
-            if media.width() != width {
-                return Err(format!(
-                    "the encoder makes rows {} wide, and the model reads {width}: they are not \
-                     made for each other",
-                    media.width()
-                ));
-            }
-        }
-    }
-    Ok(Attachment::new(pieces))
-}
-
 /// Whether all that `model` does is to write down what it hears, as Voxtral
 /// Realtime and Cohere Transcribe do.
 pub fn only_writes_down(model: &Model) -> bool {
@@ -428,9 +409,9 @@ impl Ears {
         };
         let sounds: Vec<Option<Sound>> = self.paths.iter().map(read).collect::<Result<_, _>>()?;
         if !only_writes_down(&model) {
-            let files: Vec<Sound> = sounds.iter().flatten().cloned().collect();
-            let fit = !self.read_stdin() && fits(&self.projector, &files, session.n_ctx()).is_ok();
-            if fit || !alone {
+            let files = sounds.iter().flatten();
+            let fit = || self.projector.fits(files, session.n_ctx()).is_ok();
+            if !alone || (!self.read_stdin() && fit()) {
                 return Ok(false);
             }
         }
@@ -477,26 +458,28 @@ impl Ears {
     ) -> Result<Vec<Recording>, String> {
         let sounds = self.paths.iter().map(|path| read_sound(path));
         let sounds = sounds.collect::<Result<Vec<_>, _>>()?;
-        fits(&self.projector, &sounds, n_ctx)?;
-        let hear = |(path, sound): (&String, &Sound)| {
+        let fit = self.projector.fits(&sounds, n_ctx);
+        fit.map_err(|error| error.to_string())?;
+        let hear = |(path, sound): (&String, Sound)| {
             let start = Instant::now();
-            let attachment = attach(&self.projector, sound, model)?;
+            let seconds = sound.seconds();
+            let attached = self.projector.attach(&[File::Sound(sound)], model, n_ctx);
+            let attachment = attached.map_err(|error| error.to_string())?.remove(0);
             if verbose {
                 let rows: usize = attachment.media().map(|media| media.len()).sum();
                 eprintln!(
-                    "{path}: {:.1} s of sound, {rows} rows in {:.2} s",
-                    sound.seconds(),
+                    "{path}: {seconds:.1} s of sound, {rows} rows in {:.2} s",
                     start.elapsed().as_secs_f64()
                 );
             }
             Ok(Recording {
                 attachment,
-                seconds: sound.seconds(),
+                seconds,
                 language: self.language.clone(),
                 hint: String::new(),
             })
         };
-        self.paths.iter().zip(&sounds).map(hear).collect()
+        self.paths.iter().zip(sounds).map(hear).collect()
     }
 }
 
@@ -551,24 +534,6 @@ fn write_recording(scribe: &mut Scribe, session: &mut Session) -> Result<f64, St
         hear(ear.finish(), Until::End).map_err(failed)?;
     }
     Ok(heard as f64 / f64::from(Scribe::RATE))
-}
-
-/// Whether the rows of `sounds` fit in a context of `n_ctx`, which is
-/// known before they are encoded, the long part of the work.
-pub fn fits(projector: &Projector, sounds: &[Sound], n_ctx: usize) -> Result<(), String> {
-    let mut rows = 0usize;
-    for sound in sounds {
-        let heard = projector
-            .heard_rows(sound)
-            .map_err(|error| error.to_string())?;
-        rows = rows.saturating_add(heard);
-    }
-    match rows < n_ctx {
-        true => Ok(()),
-        false => Err(format!(
-            "the sounds make {rows} rows, which do not fit in a context of {n_ctx}"
-        )),
-    }
 }
 
 /// The prompt of one question about `attachments`, in the chat format if

@@ -15,6 +15,7 @@
 //!
 //! | File           | Role                                                 |
 //! |----------------|------------------------------------------------------|
+//! | `files.rs`     | The images and sounds of a request, and their rows.  |
 //! | `projector.rs` | The files of encoders, and what each kind expects.   |
 //! | `vision.rs`    | The encoders of images, by the kind of projector.    |
 //! | `qwen.rs`      | Qwen VL's, GLM-4V's, EXAONE's, Ling's, Youtu-VL's.   |
@@ -73,6 +74,7 @@ mod convolve;
 mod deepseekocr;
 mod deepseekv4;
 mod dots3a;
+mod files;
 mod gemm;
 mod gemma4;
 mod gemma4a;
@@ -122,6 +124,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::model::{Media, Prompt};
 use crate::tokenizer::Tokenizer;
 
+pub use files::File;
 pub use projector::{Kind, Projector, Settings};
 pub use scribe::{Scribe, Until};
 

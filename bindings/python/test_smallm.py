@@ -2,6 +2,7 @@
 
     SMALLM_LIB=path/to/libsmallm.so python3 test_smallm.py model.gguf
 
+A model that sees images may have its encoders after a plus: model.gguf+mmproj.gguf.
 Exits with an error when a check fails. CI runs this on every platform.
 """
 
@@ -159,9 +160,47 @@ def check(model_path):
     model.close()
 
 
+def check_images(model_path, encoders_path):
+    """Shows a model images in every way the binding has."""
+    model = smallm.Model(model_path)
+    session = model.session(n_ctx=1024)
+    assert not model.sees
+    try:
+        model.image(bytes(12), 2, 2)
+    except smallm.SmallmError as error:
+        assert "encoders" in str(error)
+    else:
+        raise AssertionError("a model saw without its encoders")
+    model.load_encoders(encoders_path)
+    assert model.sees
+    # Red above, blue below.
+    red, blue = bytes([220, 20, 20]) * 64 * 32, bytes([20, 20, 220]) * 64 * 32
+    image = model.image(red + blue, 64, 64)
+    assert image.rows > 0
+    for bad in (lambda: model.image(red, 64, 64), lambda: model.media(b"no image")):
+        try:
+            bad()
+        except (ValueError, smallm.SmallmError):
+            pass
+        else:
+            raise AssertionError("what is no image was seen")
+    ask = {"messages": [{"role": "user", "content": "Name the colors."}], "max_tokens": 16, "temperature": 0}
+    reply = session.request(media=[image], **ask)["text"]
+    print("seen:", repr(reply))
+    ask["messages"][0]["content"] = "<__media__>Name the colors."
+    assert session.request(media=[image], **ask)["text"] == reply
+    assert session.stats["reused_tokens"] >= image.rows
+    image.close()
+    session.close()
+    model.close()
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("usage: python3 test_smallm.py model.gguf [more.gguf ...]")
     for path in sys.argv[1:]:
+        path, _, encoders = path.partition("+")
         check(path)
+        if encoders:
+            check_images(path, encoders)
     print("ok")

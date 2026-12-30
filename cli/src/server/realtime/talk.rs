@@ -13,7 +13,7 @@ use smallm::audio::wav::{self, Sound};
 use smallm::chat::{Format, Message, Role, ToolCall};
 use smallm::generate::{self, Overflow};
 use smallm::json::Json;
-use smallm::media::{Attachment, Kind as MediaKind, Piece};
+use smallm::media::{Attachment, File, Kind as MediaKind, Piece};
 use smallm::model::Prompt;
 use smallm::request::{Input, Job, Kind};
 use smallm::speech::Voice;
@@ -26,7 +26,7 @@ use super::super::speech::Speaking;
 use super::answer::{Answer, Usage, call_item, item};
 use super::events::{Event, Fault, Mail, Outbox, samples};
 use super::settings::{Output, Purpose, Settings};
-use crate::commands::sound::{self, Recording};
+use crate::commands::sound::Recording;
 
 /// The samples a second of the sound that comes in, unless the client says
 /// otherwise. llama.cpp's server expects this rate, which is that of nearly
@@ -189,8 +189,7 @@ impl<'a, W: Write> Talk<'a, W> {
         self.sound.rate = self.settings.rate;
         let before = self.sound.samples.len();
         self.sound.samples.extend(samples);
-        let all = std::slice::from_ref(&self.sound);
-        if let Err(message) = sound::fits(ears, all, self.pool.n_ctx()) {
+        if let Err(message) = ears.fits([&self.sound], self.pool.n_ctx()) {
             self.sound.samples.truncate(before);
             return Err(format!("{kind}: {message}").into());
         }
@@ -205,7 +204,8 @@ impl<'a, W: Write> Talk<'a, W> {
         }
         let sound = std::mem::take(&mut self.sound);
         let seconds = sound.seconds();
-        let heard = self.server.hear(&[sound], self.pool.n_ctx())?;
+        let heard = [File::Sound(sound)];
+        let heard = self.server.attachments(&heard, self.pool.n_ctx())?;
         let content = vec![Json::object([("type", Json::string("input_audio"))])];
         let name = self.out.id("item");
         let previous = self.last.replace(name.clone());
@@ -506,7 +506,7 @@ impl<'a, W: Write> Talk<'a, W> {
         ]);
         let body = Json::object([("messages", Json::Array(vec![message]))]);
         let mut job = Job::from_json(&body, Kind::Chat, &self.server.sampler, None)?;
-        let media = self.server.attachments(&job, self.pool.n_ctx())?;
+        let media = self.server.attachments(&job.files, self.pool.n_ctx())?;
         job.place(&media)?;
         let Input::Chat(messages) = job.input else {
             unreachable!("a chat was read");

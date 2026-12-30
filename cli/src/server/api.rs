@@ -39,7 +39,7 @@ use smallm::chat::Format;
 use smallm::decide::Decider;
 use smallm::generate::{self, Choice, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
-use smallm::media::{Attachment, Kind as MediaKind, Projector};
+use smallm::media::{Attachment, File, Kind as MediaKind, Projector};
 use smallm::model::{Embedder, Pooling, Prompt, normalize};
 use smallm::pulse;
 use smallm::request::{self, Input, Job, Kind, SentCalls};
@@ -585,7 +585,8 @@ impl Server {
     pub(super) fn prepare(&self, job: &mut Job) -> Result<(&Pool, Vec<u32>), String> {
         // Cohere Transcribe takes a sound in a chat too, whose system message
         // says how to write it down.
-        let hears = self.model.attends_to_media() && !(job.sounds.is_empty());
+        let sounds = job.files.iter().any(|file| file.kind() == MediaKind::Sound);
+        let hears = self.model.attends_to_media() && sounds;
         let writes = self
             .pool
             .as_ref()
@@ -602,7 +603,7 @@ impl Server {
         if let Input::Gap(gap) = &mut job.input {
             gap.suffix_first = self.suffix_first;
         }
-        let tokens = match job.sounds.is_empty() && job.images.is_empty() {
+        let tokens = match job.files.is_empty() {
             true => job
                 .prompt(&self.model, format, pool.n_ctx(), self.overflow, self.keep)
                 .map_err(|error| error.to_string())?,
@@ -674,47 +675,34 @@ impl Server {
         format: Option<&Format>,
         n_ctx: usize,
     ) -> Result<Prompt, String> {
-        let attachments = self.attachments(job, n_ctx)?;
+        let attachments = self.attachments(&job.files, n_ctx)?;
         let (overflow, keep) = (self.overflow, self.keep);
         job.prompt_with(&self.model, format, n_ctx, overflow, keep, &attachments)
             .map_err(|error| error.to_string())
     }
 
-    /// What the model's encoders make of the sounds and images of a request,
-    /// in the order of their marks.
-    pub(super) fn attachments(&self, job: &Job, n_ctx: usize) -> Result<Vec<Attachment>, String> {
-        let mut sounds = self.hear(&job.sounds, n_ctx)?.into_iter();
-        let mut images = self.see(&job.images)?.into_iter();
-        let marks = job.marks.iter();
-        let in_order = marks.filter_map(|kind| match kind {
-            MediaKind::Sound => sounds.next(),
-            MediaKind::Image => images.next(),
-        });
-        Ok(in_order.collect())
-    }
-
-    /// The attachments of the image files of a request, made by the
-    /// model's encoder of images.
-    fn see(&self, files: &[Vec<u8>]) -> Result<Vec<Attachment>, String> {
-        if files.is_empty() {
-            return Ok(Vec::new());
+    /// What the model's encoders make of the images and sounds of a request, in
+    /// order. Sounds that would not fit in a context of `n_ctx` are refused.
+    pub(super) fn attachments(
+        &self,
+        files: &[File],
+        n_ctx: usize,
+    ) -> Result<Vec<Attachment>, String> {
+        let encoders = self.encoders.as_ref();
+        let reads = |file: &&File| encoders.is_some_and(|own| own.reads(file.kind()));
+        if let Some(file) = files.iter().find(|file| !reads(file)) {
+            let does_not = match file.kind() {
+                MediaKind::Image => "see images",
+                MediaKind::Sound => "hear sounds",
+            };
+            return Err(format!(
+                "this model does not {does_not}. Serve it with its encoders, an mmproj file \
+                 (--mmproj)"
+            ));
         }
-        let projector = self.encoders.as_ref().filter(|p| p.reads(MediaKind::Image));
-        let projector = projector.ok_or(
-            "this model does not see images. Serve it with its encoder of images, an mmproj \
-             file (--mmproj)",
-        )?;
-        let mut attachments = Vec::with_capacity(files.len());
-        for (index, file) in files.iter().enumerate() {
-            let number = index + 1;
-            let image = smallm::image::decode(file)
-                .map_err(|error| format!("image {number} could not be read: {error}"))?;
-            let attachment = projector
-                .attach_image(&image)
-                .map_err(|error| format!("image {number}: {error}"))?;
-            attachments.push(attachment);
-        }
-        Ok(attachments)
+        let attach = |own: &Arc<Projector>| own.attach(files, &self.model, n_ctx);
+        let attached = encoders.map_or(Ok(Vec::new()), attach);
+        attached.map_err(|error| error.to_string())
     }
 
     /// The seed of the answers to a request that has none: that of its job, or

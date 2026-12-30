@@ -17,12 +17,16 @@
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use smallm::audio::wav::Sound;
 use smallm::chat::{Format, Message, Role};
 use smallm::generate::{self, Finish, Options, Overflow, Piece, Stats};
+use smallm::gguf::Gguf;
 use smallm::gpu::DeviceChoice;
-use smallm::model::{CacheType, Embedder, Pooling, normalize};
+use smallm::image::Image;
+use smallm::media::{Attachment, File, Kind, Projector};
+use smallm::model::{CacheType, Embedder, Pooling, Prompt, normalize};
 use smallm::request::{Job, calls_json};
 use smallm::{Error, Model, Sampler, SamplerConfig, Session, SessionConfig};
 
@@ -104,12 +108,16 @@ unsafe fn copy_out(bytes: &[u8], buf: *mut c_char, len: usize) -> usize {
     bytes.len()
 }
 
+/// What a model sees and hears through, once it was opened. The model and its
+/// sessions share the place, so that sessions which were made before have it too.
+type Encoders = Arc<OnceLock<Projector>>;
+
 /// A loaded model. Sessions share it, so it may be freed while they live.
-pub struct SmallmModel(Arc<Model>);
+pub struct SmallmModel(Arc<Model>, Encoders);
 
 /// One conversation with a model, and the model's chat format once it was
 /// needed. Reading its template takes a moment.
-pub struct SmallmSession(Session, Option<Option<Format>>);
+pub struct SmallmSession(Session, Option<Option<Format>>, Encoders);
 
 impl SmallmSession {
     /// The model's chat format.
@@ -118,6 +126,10 @@ impl SmallmSession {
         self.1.get_or_insert_with(|| model.chat_format()).clone()
     }
 }
+
+/// What a model reads of an image or a sound. Nothing changes it, so several
+/// threads may use it at once.
+pub struct SmallmMedia(Attachment);
 
 /// Makes embeddings, or scores documents.
 pub struct SmallmEmbedder(Embedder);
@@ -286,7 +298,7 @@ pub unsafe extern "C" fn smallm_model_load(path: *const c_char) -> *mut SmallmMo
         return std::ptr::null_mut();
     };
     match Model::load(&path) {
-        Ok(model) => Box::into_raw(Box::new(SmallmModel(Arc::new(model)))),
+        Ok(model) => Box::into_raw(Box::new(SmallmModel(Arc::new(model), Encoders::default()))),
         Err(error) => {
             fail(fail_with(&error), format!("{path}: {error}"));
             std::ptr::null_mut()
@@ -356,6 +368,62 @@ pub unsafe extern "C" fn smallm_model_load_control_vector(
             model.load_control_vector(path, scale)
         })
     }
+}
+
+/// Opens what the model sees or hears through, llama.cpp's `mmproj` file for it,
+/// to run on `n_threads` threads, or on one per physical core for zero. Then
+/// requests may hold images and sounds. Any thread may call it at any time, once
+/// for a model. Returns 0, or a negative status.
+///
+/// # Safety
+///
+/// `model` must be null or a live model, and `path` null or a NUL-terminated
+/// string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_model_load_encoders(
+    model: *const SmallmModel,
+    path: *const c_char,
+    n_threads: u32,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let (Some(model), Some(path)) = (unsafe { (model.as_ref(), text_arg(path)) }) else {
+        return fail(Status::Invalid, "the model or the path is null") as i32;
+    };
+    let opened = Gguf::open(&path)
+        .and_then(|file| Projector::from_gguf(file, n_threads as usize))
+        .and_then(|encoders| encoders.suits(&model.0).map(|()| encoders));
+    let encoders = match opened {
+        Ok(encoders) => encoders,
+        Err(error) => return fail(fail_with(&error), format!("{path}: {error}")) as i32,
+    };
+    match model.1.set(encoders) {
+        Ok(()) => Status::Ok as i32,
+        Err(_) => fail(Status::Invalid, "the model has its encoders already") as i32,
+    }
+}
+
+/// Whether the model sees images, once its encoders are open.
+///
+/// # Safety
+///
+/// `model` must be null or a live model.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_model_sees(model: *const SmallmModel) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let encoders = unsafe { model.as_ref() }.and_then(|model| model.1.get());
+    encoders.is_some_and(|encoders| encoders.reads(Kind::Image))
+}
+
+/// Whether the model hears sounds, once its encoders are open.
+///
+/// # Safety
+///
+/// `model` must be null or a live model.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_model_hears(model: *const SmallmModel) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let encoders = unsafe { model.as_ref() }.and_then(|model| model.1.get());
+    encoders.is_some_and(|encoders| encoders.reads(Kind::Sound))
 }
 
 /// Releases a model. Sessions made from it stay valid.
@@ -620,7 +688,10 @@ pub unsafe extern "C" fn smallm_session_new(
         },
     };
     match Session::new(Arc::clone(&model.0), config) {
-        Ok(session) => Box::into_raw(Box::new(SmallmSession(session, None))),
+        Ok(session) => {
+            let encoders = Arc::clone(&model.1);
+            Box::into_raw(Box::new(SmallmSession(session, None, encoders)))
+        }
         Err(error) => {
             fail_with(&error);
             std::ptr::null_mut()
@@ -645,6 +716,7 @@ pub unsafe extern "C" fn smallm_session_sibling(
         Some(session) => Box::into_raw(Box::new(SmallmSession(
             session.0.sibling(),
             session.1.clone(),
+            Arc::clone(&session.2),
         ))),
         None => {
             fail(Status::Invalid, "the session is null");
@@ -1142,10 +1214,151 @@ pub unsafe extern "C" fn smallm_chat(
     }
 }
 
+/// Has the encoders of a model `make` something of `source`. Null on failure.
+///
+/// # Safety
+///
+/// `model` must be null or a live model.
+unsafe fn encode<S>(
+    model: *const SmallmModel,
+    source: Option<S>,
+    make: impl FnOnce(&Projector, S, &Model) -> smallm::Result<Attachment>,
+) -> *mut SmallmMedia {
+    // SAFETY: guaranteed by the caller.
+    let (Some(model), Some(source)) = (unsafe { model.as_ref() }, source) else {
+        fail(Status::Invalid, "the model or the data is null");
+        return std::ptr::null_mut();
+    };
+    let Some(encoders) = model.1.get() else {
+        fail(Status::Invalid, NO_ENCODERS);
+        return std::ptr::null_mut();
+    };
+    match make(encoders, source, &model.0) {
+        Ok(attachment) => Box::into_raw(Box::new(SmallmMedia(attachment))),
+        Err(error) => {
+            fail_with(&error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+const NO_ENCODERS: &str = "the model has no encoders of images and sounds yet: open its mmproj \
+                           file with smallm_model_load_encoders";
+
+/// What the model sees of `width` by `height` pixels, which are three bytes each,
+/// red, green and blue, row after row from the top. This is the work of the
+/// encoder, and requests may use the result as often as they like. Null on
+/// failure.
+///
+/// # Safety
+///
+/// `model` must be null or a live model, and `pixels` null or valid for
+/// `3 * width * height` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_media_new_image(
+    model: *const SmallmModel,
+    pixels: *const u8,
+    width: u32,
+    height: u32,
+) -> *mut SmallmMedia {
+    let (width, height) = (width as usize, height as usize);
+    let size = width
+        .checked_mul(height)
+        .and_then(|size| size.checked_mul(3));
+    let size = size.filter(|&size| isize::try_from(size).is_ok() && !pixels.is_null());
+    // SAFETY: guaranteed by the caller.
+    let pixels = size.map(|size| unsafe { std::slice::from_raw_parts(pixels, size) });
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        encode(model, pixels, |encoders, pixels, _| {
+            encoders.attach_image(&Image::new(width, height, pixels.to_vec())?)
+        })
+    }
+}
+
+/// What the model hears of `count` samples between -1 and 1, one channel at
+/// `rate` a second. See [`smallm_media_new_image`]. Null on failure.
+///
+/// # Safety
+///
+/// `model` must be null or a live model, and `samples` null or valid for `count`
+/// floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_media_new_sound(
+    model: *const SmallmModel,
+    samples: *const f32,
+    count: usize,
+    rate: u32,
+) -> *mut SmallmMedia {
+    let samples = (!samples.is_null()).then(|| {
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts(samples, count) }.to_vec()
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        encode(model, samples, |encoders, samples, model| {
+            encoders.attach_file(&File::Sound(Sound { samples, rate }), model)
+        })
+    }
+}
+
+/// What the model sees or hears of a file of `len` bytes: a PNG or JPEG image, or
+/// a WAV sound. See [`smallm_media_new_image`]. Null on failure.
+///
+/// # Safety
+///
+/// `model` must be null or a live model, and `file` null or valid for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_media_load(
+    model: *const SmallmModel,
+    file: *const c_void,
+    len: usize,
+) -> *mut SmallmMedia {
+    let bytes = (!file.is_null()).then(|| {
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts(file.cast::<u8>(), len) }.to_vec()
+    });
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        encode(model, bytes, |encoders, bytes, model| {
+            encoders.attach_file(&File::read(bytes)?, model)
+        })
+    }
+}
+
+/// How many places of a context the image or sound takes, without what the model
+/// expects before and after it. Zero for null.
+///
+/// # Safety
+///
+/// `media` must be null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_media_rows(media: *const SmallmMedia) -> usize {
+    // SAFETY: guaranteed by the caller.
+    let media = unsafe { media.as_ref() };
+    media.map_or(0, |media| media.0.media().map(|media| media.len()).sum())
+}
+
+/// Releases an image or a sound. Sessions that read it do not need it any more.
+///
+/// # Safety
+///
+/// `media` must be null or a pointer from a `smallm_media` function that has not
+/// been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_media_free(media: *mut SmallmMedia) {
+    if !media.is_null() {
+        // SAFETY: guaranteed by the caller.
+        drop(unsafe { Box::from_raw(media) });
+    }
+}
+
 /// Answers a request in the form of OpenAI's API, as JSON text. One with
 /// `messages` is a chat, and one with `prompt` a text to complete. It takes
 /// what the server takes: sampling settings, `response_format`, `grammar`,
-/// `tools`, `reasoning_effort`, `chat_template_kwargs`, `lora` and the rest.
+/// `tools`, `reasoning_effort`, `chat_template_kwargs`, `lora` and the rest,
+/// and messages with `image_url` and `input_audio` parts once the model has its
+/// encoders.
 ///
 /// `callback` receives each piece of the answer as it is produced. Reasoning
 /// comes apart from it, and tool calls at its end. It may be null, and so
@@ -1164,8 +1377,44 @@ pub unsafe extern "C" fn smallm_request(
     stats: *mut SmallmStats,
 ) -> i32 {
     // SAFETY: guaranteed by the caller.
+    unsafe { smallm_request_media(session, request, std::ptr::null(), 0, callback, user, stats) }
+}
+
+/// Like [`smallm_request`], about images and sounds that were made before.
+///
+/// Each `<__media__>` in the texts of the request says where the next of the
+/// `count` in `media` goes. Those without a place go before what the user said
+/// last. A request that holds images or sounds itself takes no others.
+///
+/// # Safety
+///
+/// As for [`smallm_request`]. `media` must be null or an array of `count`
+/// pointers, each null or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_request_media(
+    session: *mut SmallmSession,
+    request: *const c_char,
+    media: *const *const SmallmMedia,
+    count: usize,
+    callback: SmallmPieceCallback,
+    user: *mut c_void,
+    stats: *mut SmallmStats,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
     let (Some(session), Some(request)) = (unsafe { (session.as_mut(), text_arg(request)) }) else {
         return fail(Status::Invalid, "the session or the request is null") as i32;
+    };
+    let beside: &[*const SmallmMedia] = match (media.is_null(), count) {
+        (_, 0) => &[],
+        (true, _) => return fail(Status::Invalid, "the media is null") as i32,
+        // SAFETY: guaranteed by the caller.
+        (false, _) => unsafe { std::slice::from_raw_parts(media, count) },
+    };
+    // SAFETY: guaranteed by the caller.
+    let beside = beside.iter().map(|&media| unsafe { media.as_ref() });
+    let beside: Option<Vec<Attachment>> = beside.map(|media| Some(media?.0.clone())).collect();
+    let Some(mut attachments) = beside else {
+        return fail(Status::Invalid, "one of the media is null") as i32;
     };
     let model = Arc::clone(session.0.model());
     let defaults = SamplerConfig::from_model_file(model.gguf());
@@ -1181,12 +1430,32 @@ pub unsafe extern "C" fn smallm_request(
         return fail(Status::NoChatFormat, "the model has no chat format") as i32;
     }
     let n_ctx = session.0.n_ctx();
-    let prompt = job.prompt(&model, format.as_ref(), n_ctx, Overflow::default(), None);
-    let tokens = match prompt {
-        Ok(tokens) if tokens.is_empty() => {
+    match (session.2.get(), &job.files[..]) {
+        (_, []) => job.make_places(attachments.len()),
+        _ if !attachments.is_empty() => {
+            return fail(
+                Status::Invalid,
+                "the request has images or sounds of its own, and more beside it",
+            ) as i32;
+        }
+        (None, _) => return fail(Status::Invalid, NO_ENCODERS) as i32,
+        (Some(encoders), files) => match encoders.attach(files, &model, n_ctx) {
+            Ok(own) => attachments = own,
+            Err(error) => return fail_with(&error) as i32,
+        },
+    }
+    let (format, overflow) = (format.as_ref(), Overflow::default());
+    let prompt = match attachments.is_empty() {
+        true => job
+            .prompt(&model, format, n_ctx, overflow, None)
+            .map(Prompt::from_tokens),
+        false => job.prompt_with(&model, format, n_ctx, overflow, None, &attachments),
+    };
+    let prompt = match prompt {
+        Ok(prompt) if prompt.is_empty() => {
             return fail(Status::Invalid, "the prompt is empty") as i32;
         }
-        Ok(tokens) => tokens,
+        Ok(prompt) => prompt,
         Err(error) => return fail_with(&error) as i32,
     };
     let send = |kind: i32, text: &str| match callback {
@@ -1206,7 +1475,7 @@ pub unsafe extern "C" fn smallm_request(
         return fail_with(&error) as i32;
     }
     let result =
-        generate::run_tokens_with(&mut session.0, &tokens, &job.options, |piece: Piece| {
+        generate::run_prompt_with(&mut session.0, &prompt, &job.options, |piece: Piece| {
             if !piece.calls.is_empty() {
                 let calls = calls_json(job.allowed_calls(piece.calls));
                 return send(2, &calls.to_text());
@@ -1460,6 +1729,21 @@ mod tests {
                 smallm_request(null_mut(), null(), None, null_mut(), null_mut()),
                 Status::Invalid as i32
             );
+            assert_eq!(
+                smallm_model_load_encoders(null(), null(), 0),
+                Status::Invalid as i32
+            );
+            assert!(!smallm_model_sees(null()) && !smallm_model_hears(null()));
+            assert!(smallm_media_new_image(null(), null(), 1, 1).is_null());
+            assert!(smallm_media_new_sound(null(), null(), 1, 16_000).is_null());
+            assert!(smallm_media_load(null(), null(), 1).is_null());
+            assert_eq!(smallm_media_rows(null()), 0);
+            smallm_media_free(null_mut());
+            let (request, media) = (null(), null());
+            assert_eq!(
+                smallm_request_media(null_mut(), request, media, 1, None, null_mut(), null_mut()),
+                Status::Invalid as i32
+            );
             assert!(smallm_embedder_new(null(), null(), 0).is_null());
             smallm_embedder_free(null_mut());
             assert_eq!(
@@ -1504,6 +1788,128 @@ mod tests {
                 null_mut(),
             );
             assert_eq!(status, Status::Invalid as i32);
+        }
+    }
+
+    /// `bytes` in base64.
+    fn base64(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let digits = |group: &[u8]| {
+            let bits = group
+                .iter()
+                .fold(0u32, |bits, &byte| (bits << 8) | byte as u32);
+            let bits = bits << (8 * (3 - group.len()));
+            let digit = move |at: usize| DIGITS[(bits >> (18 - 6 * at)) as usize & 63] as char;
+            (0..=group.len()).map(digit).collect::<String>()
+        };
+        bytes.chunks(3).map(digits).collect()
+    }
+
+    #[test]
+    fn a_model_sees_an_image_however_it_comes() {
+        let (Some(model), Some(encoders)) = (
+            test_model("LFM2-VL-450M-Q4_0"),
+            test_model("mmproj-LFM2-VL-450M-Q8_0"),
+        ) else {
+            return;
+        };
+        let file: &[u8] = include_bytes!("../../tests/golden/images/j444.jpg");
+        let image = smallm::image::decode(file).unwrap();
+        let invalid = Status::Invalid as i32;
+        // SAFETY: every pointer is live, and each thing is freed once.
+        unsafe {
+            let model = smallm_model_load(model.as_ptr());
+            let params = SmallmSessionParams {
+                n_ctx: 1024,
+                ..smallm_session_default_params()
+            };
+            let session = smallm_session_new(model, &params);
+            let ask = |content: &str, media: &[*const SmallmMedia]| {
+                let request = format!(
+                    r#"{{"messages": [{{"role": "user", "content": {content}}}],
+                        "max_tokens": 12, "temperature": 0}}"#
+                );
+                let request = CString::new(request).unwrap();
+                let (mut text, mut stats) = (String::new(), SmallmStats::default());
+                let status = smallm_request_media(
+                    session,
+                    request.as_ptr(),
+                    media.as_ptr(),
+                    media.len(),
+                    Some(collect_pieces),
+                    (&raw mut text).cast(),
+                    &mut stats,
+                );
+                (status, text, stats)
+            };
+            let url = format!("data:image/jpeg;base64,{}", base64(file));
+            let within = format!(
+                r#"[{{"type": "image_url", "image_url": {{"url": "{url}"}}}},
+                    {{"type": "text", "text": "Describe it."}}]"#
+            );
+
+            // Nothing is seen without the encoders, which are opened once.
+            assert!(!smallm_model_sees(model));
+            assert_eq!(ask(&within, &[]).0, invalid);
+            assert!(last_error().contains("smallm_model_load_encoders"));
+            let nothing = smallm_media_load(model, file.as_ptr().cast(), file.len());
+            assert!(nothing.is_null());
+            assert_eq!(smallm_model_load_encoders(model, encoders.as_ptr(), 0), 0);
+            assert_eq!(
+                smallm_model_load_encoders(model, encoders.as_ptr(), 0),
+                invalid
+            );
+            assert!(smallm_model_sees(model) && !smallm_model_hears(model));
+
+            // The same image in the request, as a file and as pixels, to the
+            // session that was made before.
+            let (status, seen, stats) = ask(&within, &[]);
+            assert_eq!(status, 0, "{}", last_error());
+            assert!(!seen.is_empty());
+            let by_file = smallm_media_load(model, file.as_ptr().cast(), file.len());
+            let pixels = smallm_media_new_image(
+                model,
+                image.pixels().as_ptr(),
+                image.width() as u32,
+                image.height() as u32,
+            );
+            for media in [by_file, pixels] {
+                let rows = smallm_media_rows(media);
+                assert!(rows > 0 && rows < stats.prompt_tokens as usize);
+                for content in [r#""Describe it.""#, r#""<__media__>Describe it.""#] {
+                    // An answer from what the context holds may differ in the last
+                    // digits.
+                    smallm_session_truncate(session, 0);
+                    let (status, text, own) = ask(content, &[media]);
+                    assert_eq!((status, &text), (0, &seen), "{}", last_error());
+                    assert_eq!(own.prompt_tokens, stats.prompt_tokens);
+                }
+            }
+            // The context has the image already, and asks no encoder.
+            let (_, _, again) = ask(r#""Which colors?""#, &[pixels]);
+            assert!(again.reused_tokens as usize > smallm_media_rows(pixels));
+
+            // Two images, none, and what cannot be.
+            let (status, _, two) = ask(r#""<__media__> or <__media__>?""#, &[by_file, pixels]);
+            assert_eq!(status, 0, "{}", last_error());
+            assert!(two.prompt_tokens > 2 * smallm_media_rows(pixels) as i32);
+            assert_eq!(ask(&within, &[pixels]).0, invalid);
+            assert_eq!(ask(r#""What?""#, &[null()]).0, invalid);
+            // Without media the mark is a text like any other.
+            assert_eq!(ask(r#""<__media__>?""#, &[]).0, 0);
+            assert!(smallm_media_load(model, file.as_ptr().cast(), 9).is_null());
+            assert!(smallm_media_new_image(model, null(), 4, 4).is_null());
+            assert!(smallm_media_new_image(model, file.as_ptr(), 0, 4).is_null());
+            assert!(smallm_media_new_sound(model, [0.5f32; 4].as_ptr(), 4, 16_000).is_null());
+
+            // They outlive the model, and sessions outlive them.
+            smallm_model_free(model);
+            smallm_media_free(by_file);
+            smallm_session_truncate(session, 0);
+            assert_eq!(ask(r#""Describe it.""#, &[pixels]).1, seen);
+            smallm_media_free(pixels);
+            smallm_session_free(session);
         }
     }
 

@@ -13,7 +13,7 @@ use crate::error::{Error, Result as EngineResult};
 use crate::generate::{self, Options, Overflow, ToolUse, Trigger};
 use crate::grammar::Grammar;
 use crate::json::Json;
-use crate::media::{Attachment, Kind as MediaKind};
+use crate::media::{Attachment, File, Kind as MediaKind};
 use crate::model::{Adapters, Prompt, Scales};
 use crate::sampler::Step;
 use crate::tokenizer::{Gap, Tokenizer};
@@ -133,7 +133,7 @@ pub enum Part {
 /// tokens and texts.
 pub fn inputs(body: &Json, name: &str) -> Result<Vec<Input>, String> {
     let read = gathered(body, name)?;
-    if read.iter().any(|(_, media)| !media.marks.is_empty()) {
+    if read.iter().any(|(_, files)| !files.is_empty()) {
         return Err(format!("'{name}' cannot hold media here"));
     }
     Ok(read.into_iter().map(|(input, _)| input).collect())
@@ -190,16 +190,10 @@ pub struct Job {
     pub stream: bool,
     /// Send token counts as a last event of a stream.
     pub include_usage: bool,
-    /// The sounds that the messages hold, in order. A [`MEDIA_MARK`] stands
-    /// for each in the text.
-    pub sounds: Vec<Sound>,
-    /// The files of the images that the messages hold, in order, a
-    /// [`MEDIA_MARK`] for each as well.
-    pub images: Vec<Vec<u8>>,
-    /// What each [`MEDIA_MARK`] of the messages stands for, in order: the
-    /// next image or the next sound.
-    pub marks: Vec<MediaKind>,
-    /// The prompt with the rows of that media in it, once they are made.
+    /// The images and sounds that the messages hold, in order. A
+    /// [`MEDIA_MARK`] stands for each in the text.
+    pub files: Vec<File>,
+    /// The prompt with their rows in it, once they are made.
     pub media: Option<Prompt>,
 }
 
@@ -280,15 +274,11 @@ impl Job {
         self.options.overflow = overflow;
         self.options.keep = keep;
         self.name_tokens(model)?;
-        if !self.sounds.is_empty() {
-            return Err(Error::unsupported(
-                "sounds here: they need the encoders of a model that hears",
-            ));
-        }
-        if !self.images.is_empty() {
-            return Err(Error::unsupported(
-                "images here: they need the encoders of a model that sees",
-            ));
+        if let Some(file) = self.files.first() {
+            return Err(Error::unsupported(match file.kind() {
+                MediaKind::Sound => "sounds here: they need the encoders of a model that hears",
+                MediaKind::Image => "images here: they need the encoders of a model that sees",
+            }));
         }
         match &self.input {
             Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
@@ -331,6 +321,24 @@ impl Job {
         }
         let prompt = self.chat_prompt(model, format, n_ctx, ANSWER_RESERVE, attachments);
         prompt.map(|(prompt, _)| prompt)
+    }
+
+    /// Makes places for `count` images and sounds that come beside the request.
+    /// The texts of a chat may say where they go with a [`MEDIA_MARK`] each. Those
+    /// without a place go before what the user said last.
+    pub fn make_places(&mut self, count: usize) {
+        // What has no mark in a text goes before it already.
+        let Input::Chat(messages) = &mut self.input else {
+            return;
+        };
+        let places = messages
+            .iter()
+            .map(|m| m.content.matches(MEDIA_MARK).count());
+        let missing = count.saturating_sub(places.sum());
+        let last = messages.iter_mut().rev().find(|m| m.role == Role::User);
+        if let Some(message) = last.filter(|_| missing > 0) {
+            message.content.insert_str(0, &MEDIA_MARK.repeat(missing));
+        }
     }
 
     /// Puts the marker of each of `attachments` where a [`MEDIA_MARK`] is, in
@@ -473,21 +481,21 @@ impl Job {
                     .get("messages")
                     .and_then(Json::as_array)
                     .ok_or("'messages' must be an array")?;
-                let mut media = Gathered::default();
+                let mut files = Vec::new();
                 let mut messages = Vec::with_capacity(list.len());
                 for item in list {
-                    messages.push(message(item, &mut media)?);
+                    messages.push(message(item, &mut files)?);
                 }
                 name_results(&mut messages);
                 if messages.is_empty() {
                     return Err("'messages' is empty".to_string());
                 }
-                vec![(Input::Chat(messages), media)]
+                vec![(Input::Chat(messages), files)]
             }
             Kind::Text => prompts(body)?,
         };
         let jobs = inputs.into_iter();
-        jobs.map(|(input, media)| Job::read(body, kind, input, media, defaults, seed))
+        jobs.map(|(input, files)| Job::read(body, kind, input, files, defaults, seed))
             .collect()
     }
 
@@ -526,8 +534,14 @@ impl Job {
             others,
             suffix_first: false,
         };
-        let media = Gathered::default();
-        Job::read(body, Kind::Text, Input::Gap(gap), media, defaults, seed)
+        Job::read(
+            body,
+            Kind::Text,
+            Input::Gap(gap),
+            Vec::new(),
+            defaults,
+            seed,
+        )
     }
 
     /// Reads all of a request but what it generates from.
@@ -535,7 +549,7 @@ impl Job {
         body: &Json,
         kind: Kind,
         input: Input,
-        media: Gathered,
+        files: Vec<File>,
         defaults: &SamplerConfig,
         seed: Option<u64>,
     ) -> Result<Job, String> {
@@ -710,9 +724,7 @@ impl Job {
             live_calls: false,
             stream: flag("stream"),
             include_usage,
-            sounds: media.sounds,
-            images: media.images,
-            marks: media.marks,
+            files,
             media: None,
         })
     }
@@ -1012,18 +1024,10 @@ pub fn from_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The media of the messages of a request, as [`message`] reads it.
-#[derive(Default)]
-struct Gathered {
-    sounds: Vec<Sound>,
-    images: Vec<Vec<u8>>,
-    marks: Vec<MediaKind>,
-}
-
 /// Reads what a request has under `name`: a text, a list of tokens, or of
 /// texts and tokens, or an object of llama.cpp's with a text and its media. A
 /// list without tokens has several of them.
-fn gathered(body: &Json, name: &str) -> Result<Vec<(Input, Gathered)>, String> {
+fn gathered(body: &Json, name: &str) -> Result<Vec<(Input, Vec<File>)>, String> {
     let read = match body.get(name) {
         None => return Err(format!("'{name}' is missing")),
         Some(Json::Array(items)) if items.iter().all(|item| item.as_f64().is_none()) => {
@@ -1040,20 +1044,20 @@ fn gathered(body: &Json, name: &str) -> Result<Vec<(Input, Gathered)>, String> {
 
 /// Reads the `prompt` of a plain completion, which may be several. With a
 /// `suffix`, a text is what comes before a gap.
-fn prompts(body: &Json) -> Result<Vec<(Input, Gathered)>, String> {
+fn prompts(body: &Json) -> Result<Vec<(Input, Vec<File>)>, String> {
     let read = gathered(body, "prompt")?;
     let after = body.get("suffix").and_then(Json::as_str);
     let Some(after) = after.filter(|after| !after.is_empty()) else {
         return Ok(read);
     };
-    let read = read.into_iter().map(|(input, media)| match input {
-        Input::Text(before) if media.marks.is_empty() => {
+    let read = read.into_iter().map(|(input, files)| match input {
+        Input::Text(before) if files.is_empty() => {
             let gap = Gap {
                 before,
                 after: after.to_string(),
                 ..Gap::default()
             };
-            Ok((Input::Gap(gap), media))
+            Ok((Input::Gap(gap), files))
         }
         _ => Err("'suffix' is for a prompt that is a text".to_string()),
     });
@@ -1061,14 +1065,14 @@ fn prompts(body: &Json) -> Result<Vec<(Input, Gathered)>, String> {
 }
 
 /// Reads one text or list of what a request has under `name`.
-fn one_input(json: &Json, name: &str) -> Result<(Input, Gathered), String> {
+fn one_input(json: &Json, name: &str) -> Result<(Input, Vec<File>), String> {
     let bad = || {
         format!(
             "'{name}' must be a string, a list of tokens and strings, an object with a \
              'prompt_string', or a list of those"
         )
     };
-    let mut media = Gathered::default();
+    let mut files = Vec::new();
     let input = match json {
         Json::String(text) => Input::Text(text.clone()),
         Json::Array(items) if items.is_empty() => return Err(format!("'{name}' is empty")),
@@ -1084,33 +1088,22 @@ fn one_input(json: &Json, name: &str) -> Result<(Input, Gathered), String> {
         }
         other => {
             let text = other.get("prompt_string").and_then(Json::as_str);
-            let files = other.get("multimodal_data").and_then(Json::as_array);
-            for file in files.unwrap_or(&[]) {
+            let media = other.get("multimodal_data").and_then(Json::as_array);
+            for file in media.unwrap_or(&[]) {
                 let bytes = file.as_str().and_then(from_base64);
                 let bytes = bytes.ok_or("'multimodal_data' is a list of files in base64")?;
-                match bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
-                    true => {
-                        let sound = wav::read(&bytes).map_err(|error| error.to_string())?;
-                        media.sounds.push(sound);
-                        media.marks.push(MediaKind::Sound);
-                    }
-                    false => {
-                        media.images.push(bytes);
-                        media.marks.push(MediaKind::Image);
-                    }
-                }
+                files.push(File::read(bytes).map_err(|error| error.to_string())?);
             }
             Input::Text(text.ok_or_else(bad)?.to_string())
         }
     };
-    Ok((input, media))
+    Ok((input, files))
 }
 
 /// Reads one chat message. Content is a string, or a list of text parts,
-/// `input_audio` parts and `image_url` parts. The sounds and the files of
-/// the images go to `media`, and a [`MEDIA_MARK`] in the text stands for
-/// each.
-fn message(json: &Json, media: &mut Gathered) -> Result<Message, String> {
+/// `input_audio` parts and `image_url` parts. The sounds and images go to
+/// `files`, and a [`MEDIA_MARK`] in the text stands for each.
+fn message(json: &Json, files: &mut Vec<File>) -> Result<Message, String> {
     let role = json
         .get("role")
         .and_then(Json::as_str)
@@ -1126,13 +1119,11 @@ fn message(json: &Json, media: &mut Gathered) -> Result<Message, String> {
                         text.push_str(part.get("text").and_then(Json::as_str).unwrap_or_default())
                     }
                     Some("input_audio") => {
-                        media.sounds.push(sound(part)?);
-                        media.marks.push(MediaKind::Sound);
+                        files.push(File::Sound(sound(part)?));
                         text.push_str(MEDIA_MARK);
                     }
                     Some("image_url") => {
-                        media.images.push(image(part)?);
-                        media.marks.push(MediaKind::Image);
+                        files.push(File::Image(image(part)?));
                         text.push_str(MEDIA_MARK);
                     }
                     other => {
@@ -1843,11 +1834,11 @@ mod tests {
               "format":"PCM16"}}}}]}}]}}"#
         );
         let job = job(&body, Kind::Chat).unwrap();
-        let sounds: Vec<(u32, usize)> = job
-            .sounds
-            .iter()
-            .map(|sound| (sound.rate, sound.samples.len()))
-            .collect();
+        let sound = |file: &File| match file {
+            File::Sound(sound) => (sound.rate, sound.samples.len()),
+            File::Image(_) => panic!("a sound"),
+        };
+        let sounds: Vec<(u32, usize)> = job.files.iter().map(sound).collect();
         assert_eq!(sounds, [(16_000, 2), (24_000, 3)]);
         let Input::Chat(messages) = &job.input else {
             panic!("a chat")
@@ -1882,10 +1873,12 @@ mod tests {
             {{"type":"text","text":" Say."}}]}}]}}"#
         );
         let job = job(&body, Kind::Chat).unwrap();
-        assert_eq!(job.images, [vec![0x89, b'P', b'N', b'G'], vec![0, 1, 2]]);
-        assert_eq!(job.sounds.len(), 1);
-        let (image, sound) = (MediaKind::Image, MediaKind::Sound);
-        assert_eq!(job.marks, [image, sound, image]);
+        let [first, sound, last] = &job.files[..] else {
+            panic!("three files")
+        };
+        assert_eq!(*first, File::Image(vec![0x89, b'P', b'N', b'G']));
+        assert_eq!(sound.kind(), MediaKind::Sound);
+        assert_eq!(*last, File::Image(vec![0, 1, 2]));
         let Input::Chat(messages) = &job.input else {
             panic!("a chat")
         };
@@ -1927,6 +1920,22 @@ mod tests {
         let made = prompt(std::slice::from_ref(&attachment)).unwrap();
         assert_eq!(made.media().len(), 1);
         assert!(made.is_whole());
+        // Those that come beside a request go where it says, and else before the
+        // last question.
+        let beside = |body: &str, count: usize| {
+            let mut job = super::tests::job(body, Kind::Chat).unwrap();
+            job.make_places(count);
+            let Input::Chat(messages) = job.input else {
+                panic!("a chat")
+            };
+            messages.into_iter().map(|m| m.content).collect::<Vec<_>>()
+        };
+        let chat = r#"{"messages":[{"role":"user","content":"a <__media__> b"},
+            {"role":"assistant","content":"c"},{"role":"user","content":"d"},
+            {"role":"assistant","content":"e"}]}"#;
+        assert_eq!(beside(chat, 1), ["a <__media__> b", "c", "d", "e"]);
+        let two = "<__media__><__media__>d";
+        assert_eq!(beside(chat, 3), ["a <__media__> b", "c", two, "e"]);
         // A file too many, or too few, is refused.
         assert!(prompt(&[attachment.clone(), attachment]).is_err());
         assert!(prompt(&[]).is_err());

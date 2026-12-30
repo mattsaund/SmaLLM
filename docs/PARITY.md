@@ -339,7 +339,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Convert and quantize | No | Yes, with importance matrices | Quantize on create |
 | Perplexity and evaluation | Perplexity, KL divergence, HellaSwag, WinoGrande, multiple choice | The same | No |
 | Benchmark | `bench`, with a per-stage profile | `llama-bench` | Timings only |
-| C API | Yes | Yes | No, HTTP only |
+| C API | Yes, with images and sounds from files or memory | Yes, with libmtmd for media | No, HTTP only |
 | Bindings | Python | Many, mostly community | HTTP clients |
 
 ## Summary

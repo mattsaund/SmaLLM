@@ -1017,7 +1017,9 @@ they were.
 An encoder turns an image or a sound into rows of embeddings, one for each
 place it takes in the context, and the language model reads them where
 tokens would go. The encoders come from llama.cpp's `mmproj` files, which
-`media/projector.rs` opens. What an encoder makes of one image is a list of
+`media/projector.rs` opens. The images and sounds of a request reach them as a
+list of files (`media/files.rs`), from the server, the C API and the decision
+models alike. What an encoder makes of one image is a list of
 pieces: rows of media, and the markup the model expects around them, such as
 Gemma 3's `<start_of_image>`. Models that cut an image into tiles have text
 between the tiles as well.

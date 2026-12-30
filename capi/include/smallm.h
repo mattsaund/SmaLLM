@@ -12,8 +12,8 @@
  * - Strings are UTF-8. Input strings end with a NUL byte unless a length is
  *   passed alongside.
  * - Passing NULL where an object is required is reported as an error.
- * - A model may be used from several threads at once. A session or a
- *   sampler may be used from one thread at a time.
+ * - A model, an image and a sound may be used from several threads at once. A
+ *   session or a sampler may be used from one thread at a time.
  *
  * The shortest complete program:
  *
@@ -45,6 +45,9 @@ typedef struct smallm_session smallm_session;
 
 /* A token sampler. */
 typedef struct smallm_sampler smallm_sampler;
+
+/* What a model reads of an image or a sound. */
+typedef struct smallm_media smallm_media;
 
 /* Makes embeddings, or scores documents. */
 typedef struct smallm_embedder smallm_embedder;
@@ -361,11 +364,65 @@ int32_t smallm_chat(smallm_session *session, const char *const *roles, const cha
  *
  * It takes what the server takes: sampling settings, response_format,
  * grammar, tools, tool_choice, reasoning_effort, chat_template_kwargs and
- * the rest. What it leaves out is as the model's file recommends. callback
- * and stats may be NULL. Returns SMALLM_OK or a negative status.
+ * the rest. What it leaves out is as the model's file recommends. Messages may
+ * hold images and sounds, as image_url and input_audio parts, once the model has
+ * its encoders. callback and stats may be NULL. Returns SMALLM_OK or a negative
+ * status.
  */
 int32_t smallm_request(smallm_session *session, const char *request, smallm_piece_callback callback,
                        void *user, smallm_stats *stats);
+
+/* ---- Images and sounds ------------------------------------------------ */
+
+/*
+ * Opens what a model sees or hears through, llama.cpp's mmproj file for it. Any
+ * thread may call it at any time, once for a model, and all of its sessions have
+ * them from then on. Zero threads picks one per physical core. Returns SMALLM_OK
+ * or a negative status.
+ */
+int32_t smallm_model_load_encoders(const smallm_model *model, const char *path, uint32_t n_threads);
+
+/* Whether the model sees images, or hears sounds, once its encoders are open. */
+bool smallm_model_sees(const smallm_model *model);
+bool smallm_model_hears(const smallm_model *model);
+
+/*
+ * What the model sees of width by height pixels, which are three bytes each, red,
+ * green and blue, row after row from the top, as a camera gives them. This is the
+ * work of the encoder. Requests may use the result as often as they like. NULL on
+ * failure.
+ */
+smallm_media *smallm_media_new_image(const smallm_model *model, const uint8_t *pixels, uint32_t width,
+                                     uint32_t height);
+
+/* The same of count samples between -1 and 1, one channel at rate a second. */
+smallm_media *smallm_media_new_sound(const smallm_model *model, const float *samples, size_t count,
+                                     uint32_t rate);
+
+/* The same of a file of len bytes in memory: a PNG or JPEG image, or a WAV sound. */
+smallm_media *smallm_media_load(const smallm_model *model, const void *file, size_t len);
+
+/*
+ * How many places of a context it takes, without the few that the model expects
+ * before and after it.
+ */
+size_t smallm_media_rows(const smallm_media *media);
+
+/* Releases an image or a sound. */
+void smallm_media_free(smallm_media *media);
+
+/*
+ * Like smallm_request, about count images and sounds that were made before:
+ *
+ *     {"messages": [{"role": "user", "content": "What is on <__media__>?"}]}
+ *
+ * Each <__media__> in the texts says where the next one goes. Those without a
+ * place go before what the user said last. A second question about the same image
+ * does not read it again. A request with images or sounds of its own takes no
+ * others.
+ */
+int32_t smallm_request_media(smallm_session *session, const char *request, const smallm_media *const *media,
+                             size_t count, smallm_piece_callback callback, void *user, smallm_stats *stats);
 
 /* ---- Embeddings ------------------------------------------------------- */
 

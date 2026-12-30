@@ -16,12 +16,11 @@ mod tests;
 
 use std::sync::Arc;
 
-use crate::audio::wav::{self, Sound};
+use crate::audio::wav;
 use crate::error::{Error, Result};
-use crate::image;
 use crate::jinja::{Template, Text, Value};
 use crate::json::Json;
-use crate::media::{self, Attachment, Projector};
+use crate::media::{self, Attachment, File, Projector};
 use crate::model::{Asked, Model, Prompt, QuestionKind, Session, SessionConfig};
 use crate::request;
 
@@ -45,13 +44,6 @@ struct Question {
     instructions: Json,
     /// The options and their descriptions, in the order the model sees them.
     options: Vec<(String, Json)>,
-}
-
-/// An image or a sound of a request.
-enum File {
-    /// The bytes of an image file.
-    Image(Vec<u8>),
-    Sound(Sound),
 }
 
 /// The answers to a request.
@@ -211,23 +203,7 @@ impl Decider {
                 "images and sounds in decisions without the model's encoders, an mmproj file",
             )
         })?;
-        // Sounds that do not fit are refused before the work, since anyone
-        // may send a long one.
-        let mut needed = 0usize;
-        for file in files {
-            if let File::Sound(sound) = file {
-                needed = needed.saturating_add(encoders.heard_rows(sound)?);
-            }
-        }
-        let n_ctx = self.session.n_ctx();
-        if needed >= n_ctx {
-            return Err(Error::ContextFull { n_ctx, needed });
-        }
-        let attach = |file: &File| match file {
-            File::Image(bytes) => encoders.attach_image(&image::decode(bytes)?),
-            File::Sound(sound) => Ok(Attachment::new(encoders.hear(sound)?)),
-        };
-        files.iter().map(attach).collect()
+        encoders.attach(files, self.model(), self.session.n_ctx())
     }
 
     /// Reads the questions of a request.

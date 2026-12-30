@@ -28,7 +28,7 @@ import json
 import os
 import sys
 
-__all__ = ["Embedder", "Model", "Session", "SmallmError", "limit_threads", "version"]
+__all__ = ["Embedder", "Media", "Model", "Session", "SmallmError", "limit_threads", "version"]
 
 
 class SmallmError(RuntimeError):
@@ -174,7 +174,26 @@ def _load_library():
             ],
             c_int,
         ),
-        "smallm_request": ([c_void, c_char, _PieceCallback, c_void, ctypes.POINTER(_Stats)], c_int),
+        "smallm_model_load_encoders": ([c_void, c_char, ctypes.c_uint32], c_int),
+        "smallm_model_sees": ([c_void], ctypes.c_bool),
+        "smallm_model_hears": ([c_void], ctypes.c_bool),
+        "smallm_media_new_image": ([c_void, c_char, ctypes.c_uint32, ctypes.c_uint32], c_void),
+        "smallm_media_new_sound": ([c_void, ctypes.POINTER(ctypes.c_float), c_size, ctypes.c_uint32], c_void),
+        "smallm_media_load": ([c_void, c_char, c_size], c_void),
+        "smallm_media_rows": ([c_void], c_size),
+        "smallm_media_free": ([c_void], None),
+        "smallm_request_media": (
+            [
+                c_void,
+                c_char,
+                ctypes.POINTER(c_void),
+                c_size,
+                _PieceCallback,
+                c_void,
+                ctypes.POINTER(_Stats),
+            ],
+            c_int,
+        ),
         "smallm_embedder_new": ([c_void, c_char, ctypes.c_uint32], c_void),
         "smallm_embedder_free": ([c_void], None),
         "smallm_embed": ([c_void, c_char, ctypes.POINTER(ctypes.c_float), c_size], c_int),
@@ -223,6 +242,42 @@ class Model:
         """Adds a control vector, scaled. Only before a session is made."""
         if _lib.smallm_model_load_control_vector(self._handle, os.fsencode(path), scale) < 0:
             raise SmallmError(_last_error())
+
+    def load_encoders(self, path, threads=0):
+        """Opens what the model sees or hears through, its mmproj file."""
+        if _lib.smallm_model_load_encoders(self._handle, os.fsencode(path), threads) < 0:
+            raise SmallmError(_last_error())
+
+    @property
+    def sees(self):
+        """Whether it sees images, once its encoders are open."""
+        return _lib.smallm_model_sees(self._handle)
+
+    @property
+    def hears(self):
+        """Whether it hears sounds, once its encoders are open."""
+        return _lib.smallm_model_hears(self._handle)
+
+    def image(self, pixels, width, height):
+        """What it sees of an image: bytes, three for each pixel, row after row.
+
+        A request may ask about it as often as it likes. See Session.request."""
+        pixels = bytes(pixels)
+        if len(pixels) != 3 * width * height:
+            raise ValueError(f"{len(pixels)} bytes are not {width} by {height} pixels")
+        return Media(_lib.smallm_media_new_image(self._handle, pixels, width, height))
+
+    def sound(self, samples, rate):
+        """What it hears of a sound: samples between -1 and 1 at a rate a second."""
+        samples = (ctypes.c_float * len(samples))(*samples)
+        return Media(_lib.smallm_media_new_sound(self._handle, samples, len(samples), rate))
+
+    def media(self, file):
+        """The same of a PNG, JPEG or WAV file, by its path or as bytes."""
+        if not isinstance(file, (bytes, bytearray)):
+            with open(file, "rb") as opened:
+                file = opened.read()
+        return Media(_lib.smallm_media_load(self._handle, bytes(file), len(file)))
 
     def close(self):
         """Releases the model. Sessions made from it keep working."""
@@ -498,7 +553,7 @@ class Session:
         return "".join(pieces)
 
 
-    def request(self, on_piece=None, **fields):
+    def request(self, on_piece=None, media=(), **fields):
         """Answers a request in the form of OpenAI's API.
 
         The fields are those of a chat completion (messages=...) or of a
@@ -510,6 +565,10 @@ class Session:
         on_piece, when given, receives the kind of each piece ("text",
         "reasoning" or "tool_calls") and the piece, as they are produced.
         Return False from it to stop early.
+
+        media are images and sounds that the model made something of. Each
+        <__media__> in the texts says where the next one goes, and those
+        without a place go before what the user said last.
         """
         reply = {"text": "", "reasoning": "", "tool_calls": []}
 
@@ -523,9 +582,36 @@ class Session:
 
         stats = _Stats()
         body = json.dumps(fields).encode("utf-8")
-        status = _lib.smallm_request(self._handle, body, _PieceCallback(receive), None, ctypes.byref(stats))
+        handles = (ctypes.c_void_p * len(media))(*(item._handle for item in media))
+        status = _lib.smallm_request_media(
+            self._handle, body, handles, len(media), _PieceCallback(receive), None, ctypes.byref(stats)
+        )
         self._finish(status, stats)
         return reply
+
+
+class Media:
+    """What a model reads of an image or a sound. Model.image, Model.sound and
+    Model.media make one."""
+
+    def __init__(self, handle):
+        self._handle = handle
+        if not handle:
+            raise SmallmError(_last_error())
+
+    @property
+    def rows(self):
+        """How many places of a context it takes."""
+        return _lib.smallm_media_rows(self._handle)
+
+    def close(self):
+        """Releases it. Sessions that read it keep working."""
+        if self._handle:
+            _lib.smallm_media_free(self._handle)
+            self._handle = None
+
+    def __del__(self):
+        self.close()
 
 
 class Embedder:

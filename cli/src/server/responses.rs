@@ -855,7 +855,7 @@ mod tests {
         // It is one that chats understand, with the tools named in results.
         let job = Job::from_json(&chat, Kind::Chat, &SamplerConfig::default(), None).unwrap();
         assert_eq!((job.options.max_tokens, job.tools.len()), (9, 1));
-        assert_eq!(job.images.len(), 1);
+        assert_eq!(job.files.len(), 1);
         let smallm::request::Input::Chat(messages) = &job.input else {
             panic!("a chat");
         };

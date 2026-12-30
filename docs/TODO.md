@@ -300,7 +300,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] One settings file for everything, with a reset to the defaults
 - [x] Chat, one-shot answers, model downloads and benchmarks from one program
 - [x] An OpenAI-compatible server with streaming
-- [x] A C API as a shared and a static library, and a Python binding
+- [x] A C API as a shared and a static library, and a Python binding. Both show a model images and sounds, from files
+      or from memory (`smallm_media_new_image`, `smallm_request_media`).
 - [x] One-line installers that bring what SmaLLM needs, a full uninstall, and static Linux binaries for x86-64,
       ARM64, ARMv7, ARMv6 and RISC-V
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation

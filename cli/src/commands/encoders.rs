@@ -147,15 +147,8 @@ pub fn open(path: &Path, model: &Model, threads: usize) -> Result<Projector, Str
     let file = Gguf::open(path).map_err(|error| format!("{shown}: {error}"))?;
     let projector =
         Projector::from_gguf(file, threads).map_err(|error| format!("{shown}: {error}"))?;
-    if let Some(width) = projector.image_width() {
-        let wanted = model.config().media_width();
-        if width != wanted {
-            return Err(format!(
-                "{shown} makes rows of {width} for a model that reads {wanted}: they are not \
-                 made for each other"
-            ));
-        }
-    }
+    let suits = projector.suits(model);
+    suits.map_err(|error| format!("{shown}: {error}"))?;
     Ok(projector)
 }
 

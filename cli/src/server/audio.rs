@@ -15,7 +15,7 @@ use smallm::audio::wav::{self, Sound};
 use smallm::chat::{Format, Message, Role, Thinking};
 use smallm::generate::{self, Options, Stats};
 use smallm::json::Json;
-use smallm::media::{Attachment, Kind, Projector, Scribe};
+use smallm::media::{File, Projector, Scribe};
 
 use super::api::{Server, send_error, send_json};
 use super::form;
@@ -53,22 +53,6 @@ fn usage(read: usize, cached: usize, wrote: usize) -> Json {
 }
 
 impl Server {
-    /// The attachments of sounds, made by the model's encoders. Sounds whose
-    /// rows would not fit in a context of `n_ctx` are refused before the
-    /// work, since anyone may send a long one.
-    pub(super) fn hear(&self, sounds: &[Sound], n_ctx: usize) -> Result<Vec<Attachment>, String> {
-        if sounds.is_empty() {
-            return Ok(Vec::new());
-        }
-        let projector = self.encoders.as_ref().filter(|p| p.reads(Kind::Sound));
-        let projector = projector.ok_or(
-            "this model does not hear sounds. Serve it with its encoders, an mmproj file (--mmproj)",
-        )?;
-        sound::fits(projector, sounds, n_ctx)?;
-        let attach = |sound: &Sound| sound::attach(projector, sound, &self.model);
-        sounds.iter().map(attach).collect()
-    }
-
     /// Handles `/v1/audio/transcriptions` in OpenAI's shape: a form with the
     /// sound as `file`, a WAV file or 16-bit samples at 24 kHz in a file
     /// named `.pcm`, and maybe `prompt`, `language`, `temperature`,
@@ -195,8 +179,7 @@ impl Server {
         hint: String,
     ) -> Result<Way<'_>, String> {
         if let Some((_, projector)) = self.live(true) {
-            let sounds = std::slice::from_ref(&sound);
-            let fits = || sound::fits(projector, sounds, pool.n_ctx()).is_ok();
+            let fits = || projector.fits([&sound], pool.n_ctx()).is_ok();
             if self.only_writes_down() || !fits() {
                 return Ok(Way::Live(projector, sound, language));
             }
@@ -205,7 +188,9 @@ impl Server {
         let format = format.ok_or("this model does not write down sounds")?;
         let recording = Recording {
             seconds: sound.seconds(),
-            attachment: self.hear(&[sound], pool.n_ctx())?.remove(0),
+            attachment: self
+                .attachments(&[File::Sound(sound)], pool.n_ctx())?
+                .remove(0),
             language,
             hint,
         };
