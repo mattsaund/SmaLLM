@@ -571,7 +571,7 @@ pub unsafe extern "C" fn smallm_session_new(
     // SAFETY: guaranteed by the caller.
     let params = unsafe { params.as_ref() }
         .copied()
-        .unwrap_or_else(|| smallm_session_default_params());
+        .unwrap_or(smallm_session_default_params());
     let device = match params.device {
         0 => DeviceChoice::Cpu,
         SMALLM_DEVICE_AUTO => DeviceChoice::Auto,
@@ -882,7 +882,7 @@ pub unsafe extern "C" fn smallm_sampler_new(
     // SAFETY: guaranteed by the caller.
     let params = unsafe { params.as_ref() }
         .copied()
-        .unwrap_or_else(|| smallm_sampler_default_params());
+        .unwrap_or(smallm_sampler_default_params());
     Box::into_raw(Box::new(SmallmSampler(Sampler::new(params.to_config()))))
 }
 

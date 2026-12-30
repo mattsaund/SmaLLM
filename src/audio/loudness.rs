@@ -110,7 +110,7 @@ pub fn integrated(samples: &[f32], rate: u32) -> Option<f64> {
     let mean = |loud: &dyn Fn(f64) -> bool| {
         let kept = powers.iter().filter(|&&power| loud(loudness(power)));
         let (sum, count) = kept.fold((0.0, 0usize), |(sum, count), v| (sum + v, count + 1));
-        (count > 0).then(|| sum / count as f64)
+        (count > 0).then_some(sum / count as f64)
     };
     let gate = loudness(mean(&|block| block >= SILENCE)?) - 10.0;
     let kept = mean(&|block| block > gate && block > SILENCE)?;
