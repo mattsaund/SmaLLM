@@ -92,6 +92,21 @@ impl Embedder {
     /// pool its output, or to pool it another way. Any decoder can be used
     /// like this.
     pub fn with_pooling(model: Arc<Model>, threads: usize, pooling: Pooling) -> Result<Embedder> {
+        let config = SessionConfig {
+            threads,
+            batch_threads: threads,
+            ..Default::default()
+        };
+        Embedder::with_config(model, &config, pooling)
+    }
+
+    /// Like [`with_pooling`](Self::with_pooling), with what `config` says of
+    /// threads and batches. The size of the context is that of the model.
+    pub fn with_config(
+        model: Arc<Model>,
+        config: &SessionConfig,
+        pooling: Pooling,
+    ) -> Result<Embedder> {
         if model.decoder_start().is_some() {
             return Err(Error::unsupported(
                 "embeddings from a model with a decoder too",
@@ -112,8 +127,8 @@ impl Embedder {
         }
         model.gguf().read_ahead();
         let runs = match model.is_encoder() {
-            true => Runs::Encoder(Box::new(Runner::new(threads)?)),
-            false => Runs::Decoder(Box::new(session(&model, threads, 1)?)),
+            true => Runs::Encoder(Box::new(Runner::new(config.threads)?)),
+            false => Runs::Decoder(Box::new(session(&model, config, 1)?)),
         };
         Ok(Embedder {
             scales: Arc::clone(model.adapters().scales()),
@@ -248,18 +263,16 @@ impl Embedder {
 /// A session for embedding inputs up to the length the model was trained
 /// for. One that reads its input at once starts with room for `batch`
 /// tokens.
-fn session(model: &Arc<Model>, threads: usize, batch: usize) -> Result<Session> {
+fn session(model: &Arc<Model>, config: &SessionConfig, batch: usize) -> Result<Session> {
     match model.config().causal {
         true => {
             let config = SessionConfig {
                 n_ctx: model.config().n_ctx_train,
-                threads,
-                batch_threads: threads,
-                ..Default::default()
+                ..config.clone()
             };
             Session::unchecked(Arc::clone(model), config)
         }
-        false => session_for_batch(model, threads, batch),
+        false => session_for_batch(model, config.batch_threads, batch),
     }
 }
 

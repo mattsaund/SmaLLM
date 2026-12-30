@@ -11,7 +11,7 @@
 //! had anyway: batches this small are computed exactly as single tokens are.
 //! So a guess changes when a token is ready, and never which one it is.
 //!
-//! Guesses come from four places:
+//! Guesses come from five places:
 //!
 //! - **The grammar.** Where it leaves one way to go on, such as the name of
 //!   a JSON member, that is the guess.
@@ -23,6 +23,8 @@
 //! - **A rest.** A model that writes while it listens chooses a token for each
 //!   row of sound, and most say that there is nothing to write yet. That is
 //!   the guess for the rows that wait (`media/voxtralrt.rs`).
+//! - **An earlier run** that broke off in the middle of the answer
+//!   (`record.rs`).
 //!
 //! A guess that is wrong costs the arithmetic of its tokens, and those of a
 //! draft model cost its own work as well. What that is depends on the machine
@@ -62,11 +64,13 @@ pub(crate) enum Source {
     Draft,
     /// Nothing to write yet.
     Rest,
+    /// What an earlier run wrote.
+    Record,
 }
 
 /// How often guesses are taken to be right before any was tried, by their
 /// [record](Source::record).
-const EXPECTED: [f64; 7] = [0.35, 0.5, 0.65, 0.85, 0.8, 0.8, 0.6];
+const EXPECTED: [f64; 8] = [0.35, 0.5, 0.65, 0.85, 0.8, 0.8, 0.6, 1.0];
 
 impl Source {
     /// Where it is kept how often guess number `place` of a batch is right.
@@ -84,6 +88,7 @@ impl Source {
             Source::Forced => 4,
             Source::Draft => 5,
             Source::Rest => 6,
+            Source::Record => 7,
         }
     }
 }
@@ -203,7 +208,7 @@ pub(crate) struct Guesser {
     /// What one token takes to evaluate, what each guessed one adds, and what
     /// the draft model takes.
     cost: Cost,
-    records: [Record; 7],
+    records: [Record; 8],
     drafts: Drafts,
     /// Tokens of the last steps, of all sessions, and what they took in single
     /// ones.
@@ -226,7 +231,7 @@ impl Guesser {
         Guesser {
             limit,
             cost,
-            records: [Record::default(); 7],
+            records: [Record::default(); 8],
             drafts: Drafts::new(),
             won: EXPECTATION_WEIGHT,
             took: EXPECTATION_WEIGHT,

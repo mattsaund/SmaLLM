@@ -51,6 +51,47 @@ pub(super) struct Context {
     anchor: Option<usize>,
     /// Set while a prompt is read, when its positions are not yet an anchor.
     prompting: bool,
+    /// The start that was read in whole batches.
+    pub whole: Whole,
+}
+
+/// The start of a context that was read in whole batches of tokens, one after
+/// the other from the first.
+///
+/// The last digits of what a token leaves depend on the size of the batch it
+/// was in. Every prompt that begins with these tokens is read in the same
+/// batches. So they are what it would have made of them, to the last bit.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Whole {
+    tokens: usize,
+    /// The size of the batches. Zero before there was one.
+    batch: usize,
+}
+
+impl Whole {
+    /// How many of the first `len` tokens are in whole batches.
+    pub fn within(self, len: usize) -> usize {
+        match self.batch {
+            0 => 0,
+            batch => self.tokens.min(len) / batch * batch,
+        }
+    }
+
+    /// Takes note that the `batch` tokens from `from` on were read together, as
+    /// many as go into a batch.
+    pub fn read(&mut self, from: usize, batch: usize) {
+        if from == 0 || (from == self.tokens && batch == self.batch) {
+            *self = Whole {
+                tokens: from + batch,
+                batch,
+            };
+        }
+    }
+
+    /// Forgets what was after the first `len` tokens.
+    pub fn truncate(&mut self, len: usize) {
+        self.tokens = self.within(len);
+    }
 }
 
 /// Positions of a context, and what is added to each score that attention
@@ -205,6 +246,7 @@ impl Context {
             lean: None,
             anchor: None,
             prompting: false,
+            whole: Whole::default(),
         }
     }
 
@@ -355,6 +397,7 @@ impl Context {
         }
         let again = self.prompt_of(resume..len);
         self.tokens.truncate(resume);
+        self.whole.truncate(resume);
         self.media.retain(|span| span.end() <= resume);
         again
     }
@@ -419,6 +462,7 @@ impl Context {
             return None;
         }
         self.applied.shift(keep, discard);
+        self.whole.truncate(keep);
         // The rows after the gap move back by as many rotary positions as the
         // gap takes, which is fewer than its places where it holds images.
         let gone = self
@@ -510,6 +554,7 @@ impl Context {
         self.media.clear();
         self.anchor = None;
         self.prompting = false;
+        self.whole = Whole::default();
     }
 
     /// Writes the states. Those of the layers on GPUs come from there, in

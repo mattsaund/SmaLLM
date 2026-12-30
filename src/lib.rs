@@ -11,10 +11,12 @@
 //! |---------------|----------------------------------------------------------|
 //! | [`error`]     | The error type.                                          |
 //! | [`json`]      | Reads and writes JSON.                                   |
+//! | [`files`]     | Files that a power cut leaves whole.                     |
 //! | [`gguf`]      | Reads the model file: metadata and the tensor table.     |
 //! | [`tensor`]    | Tensor types and the bit layout of quantized blocks.     |
 //! | [`image`]     | PNG and JPEG files decoded to pixels.                    |
 //! | [`kernels`]   | Dot products, scalar and SIMD, picked at startup.        |
+//! | [`pulse`]     | Counts the work done, for whoever watches.               |
 //! | [`threads`]   | The thread pool that runs the kernels in parallel.       |
 //! | [`audio`]     | Fourier transforms, and WAV files.                       |
 //! | [`tokenizer`] | Text to token ids and back.                              |
@@ -56,6 +58,7 @@ pub mod audio;
 pub mod decide;
 pub mod diffuse;
 pub mod evaluate;
+pub mod files;
 pub mod generate;
 pub mod gguf;
 pub mod gpu;
@@ -63,6 +66,7 @@ pub mod image;
 pub mod kernels;
 pub mod media;
 pub mod model;
+pub mod pulse;
 pub mod request;
 pub mod sampler;
 pub mod speech;

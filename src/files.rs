@@ -1,0 +1,97 @@
+//! Files that a power cut leaves whole.
+//!
+//! A file that is written over is neither the old one nor the new one for as
+//! long as that takes. A program that ends then, or a computer that loses its
+//! power, leaves neither. And what a program has written is not on the drive
+//! yet. The system keeps it in memory for up to half a minute, and may write a
+//! new name before what it names.
+//!
+//! So a new file is written beside the old one, brought to the drive, and only
+//! then given the name of the old one, which is one step. Whatever happens and
+//! whenever, there is a whole file with that name: the new one, or the one
+//! before.
+
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::Result;
+
+/// Writes the file at `path` anew, as `write` does it. It takes the place of
+/// the old one once it is on the drive. If anything goes wrong, the old one
+/// stays. Returns the size of the file.
+///
+/// The new one is `path` with `.part` after it until then. One that a break
+/// has left is written over the next time.
+pub fn replace(path: &Path, write: &mut dyn FnMut(&mut dyn Write) -> Result<()>) -> Result<u64> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".part");
+    let partial = PathBuf::from(name);
+    let mut written = || -> Result<u64> {
+        let mut out = BufWriter::new(File::create(&partial)?);
+        write(&mut out)?;
+        let file = out.into_inner().map_err(|error| error.into_error())?;
+        file.sync_all()?;
+        let size = file.metadata()?.len();
+        std::fs::rename(&partial, path)?;
+        Ok(size)
+    };
+    let size = written().inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })?;
+    sync_folder_of(path)?;
+    Ok(size)
+}
+
+/// Brings the names in the folder of `path` to the drive, after a file was made,
+/// renamed or deleted there.
+pub fn sync_folder_of(path: &Path) -> io::Result<()> {
+    // Only Unix opens folders like files. Other systems see to it themselves.
+    if cfg!(not(unix)) {
+        return Ok(());
+    }
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    // Some file systems do not know how, and say that it is not valid.
+    match File::open(folder)?.sync_all() {
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+
+    #[test]
+    fn a_file_is_replaced_whole_or_not_at_all() {
+        let folder = std::env::temp_dir().join(format!("smallm-files-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("context.bin");
+        let whole = |text: &'static str| {
+            move |out: &mut dyn Write| -> Result<()> { Ok(out.write_all(text.as_bytes())?) }
+        };
+        assert_eq!(replace(&path, &mut whole("the first")).unwrap(), 9);
+        assert_eq!(replace(&path, &mut whole("another")).unwrap(), 7);
+        assert_eq!(std::fs::read(&path).unwrap(), b"another");
+
+        // One that fails in the middle changes nothing and leaves nothing.
+        let failed = replace(&path, &mut |out| {
+            out.write_all(&[7; 100_000])?;
+            Err(Error::invalid("enough"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "enough");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another");
+        let left: Vec<_> = std::fs::read_dir(&folder).unwrap().collect();
+        assert_eq!(left.len(), 1);
+
+        // What a break has left is no obstacle.
+        std::fs::write(folder.join("context.bin.part"), b"ha").unwrap();
+        replace(&path, &mut whole("a third")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a third");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

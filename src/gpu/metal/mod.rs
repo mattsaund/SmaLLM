@@ -19,6 +19,7 @@ use super::program::{CONSTANTS, Compiled, Groups, Kernel, Place, Program, Push, 
 use super::{Backend, DeviceInfo, DeviceKind, Feature};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
+use crate::pulse;
 use objc::{Id, NIL, Runtime, Size, msg};
 
 /// The device there is, if its GPU does what the shaders need.
@@ -824,6 +825,7 @@ impl Backend for Metal {
         if let Some(program) = &mut self.programs[number] {
             program.took = seconds;
         }
+        pulse::beat();
         problem.map_or(Ok(()), Err)
     }
 }

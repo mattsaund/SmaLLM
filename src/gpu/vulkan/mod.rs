@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use super::program::{CONSTANTS, Compiled, Groups, Kernel, PUSH_BYTES, Place, Program, Span, Step};
 use super::{Backend, DeviceInfo, DeviceKind, Feature};
 use crate::error::{Error, Result};
+use crate::pulse;
 use ffi::{bits, feature, kind};
 use memory::Memory;
 
@@ -1138,6 +1139,7 @@ impl Backend for Vulkan {
         if let Some(commands) = &mut self.programs[compiled.0] {
             commands.took = start.elapsed();
         }
+        pulse::beat();
         // SAFETY: the fence is signaled, and nothing waits for it.
         check("a fence", unsafe {
             (self.f.reset_fences)(self.device, 1, &self.fence)

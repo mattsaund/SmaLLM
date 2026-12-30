@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::pulse;
+
 /// How long an idle worker spins before it goes to sleep.
 const SPIN_TIME: Duration = Duration::from_micros(200);
 
@@ -109,6 +111,7 @@ impl ThreadPool {
     /// makes each call: a number below [`threads`](Self::threads) that no
     /// two threads share. The caller's own thread is slot 0.
     pub fn run_slotted(&self, chunks: usize, body: &Body<'_>) {
+        pulse::beat();
         if chunks <= 1 || self.workers.is_empty() {
             for index in 0..chunks {
                 body(index, 0);

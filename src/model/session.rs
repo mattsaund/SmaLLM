@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::Model;
 use super::adapter::{Applied, Scales};
 use super::config::{LayerSpec, Mixer};
-use super::context::{Context, Lean};
+use super::context::{Context, Lean, Whole};
 use super::cost::Cost;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
@@ -26,6 +26,7 @@ use super::weights::Linear;
 use crate::error::{Error, Result};
 use crate::gpu::DeviceChoice;
 use crate::kernels::Kernels;
+use crate::pulse;
 
 /// Context length used when the caller does not choose one.
 const DEFAULT_CONTEXT: usize = 4096;
@@ -83,9 +84,14 @@ pub struct SessionConfig {
     /// where generating waits on memory.
     pub batch_threads: usize,
     /// Tokens evaluated together while reading a prompt. Zero picks 64, or
-    /// 128 for a model with experts.
+    /// 128 for a model with experts, and twice that on more than eight threads.
     /// Larger batches read prompts faster and use more scratch memory.
     pub batch: usize,
+    /// Leave the number of threads out of that choice. The last digits of what
+    /// a prompt leaves depend on its batches, and with them now and then an
+    /// answer. So a prompt then leaves the same on any number of threads,
+    /// where it is read a little slower on more than eight.
+    pub steady: bool,
     /// The kernel backend. `None` picks the fastest one the CPU supports.
     pub kernels: Option<&'static Kernels>,
     /// What the key/value cache stores: 16-bit floats by default, half the
@@ -139,6 +145,8 @@ pub struct Start {
     media: Vec<Span>,
     /// The scales that adapters had when it was read.
     applied: Applied,
+    /// What of it was read in whole batches.
+    whole: Whole,
     /// What runs the sessions it is good for.
     shared: Arc<Shared>,
 }
@@ -192,6 +200,7 @@ impl Session {
             kv: self.context().start(self.model.config(), len)?,
             media: media.cloned().collect(),
             applied: self.context().applied.clone(),
+            whole: self.context().whole,
             shared: Arc::clone(&self.shared),
         })
     }
@@ -212,6 +221,8 @@ impl Session {
         let own = self.model.adapters().over(&[], &self.scales);
         let context = self.context_mut();
         context.go_on(&start.tokens[..len], kv, &start.media);
+        context.whole = start.whole;
+        context.whole.truncate(len);
         context.applied = start.applied.clone();
         context.applied.change(len, Arc::clone(own.at(0)));
         true
@@ -858,6 +869,13 @@ impl Session {
             Some(encoded) => common(&encoded.tokens, prompt),
             None => common(&context.tokens, prompt).min(context.applied.same(applied)),
         }
+    }
+
+    /// How many of the first `len` tokens of the context are what every prompt
+    /// that begins with them would leave, to the last bit: those that were read
+    /// in whole batches from the start.
+    pub(crate) fn whole(&self, len: usize) -> usize {
+        self.context().whole.within(len)
     }
 
     /// Empties the context without reading anything again, whatever state it
@@ -1630,8 +1648,15 @@ impl Session {
                 }
                 context.given = given.or(context.given.take());
             });
+            // Rows that take the place of tokens are read in batches of their
+            // own, which other prompts need not have at the same places.
+            let plain = embeddings.is_empty() && place.axes.is_empty() && !place.together;
+            if plain && batch.len() == self.batch {
+                self.context_mut().whole.read(from, batch.len());
+            }
             self.context_mut().release();
             self.follow();
+            pulse::has_read(batch.len());
             done += batch.len();
         }
     }

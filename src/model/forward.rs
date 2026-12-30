@@ -765,7 +765,8 @@ impl Worker {
             (0, _) => threads,
             (chosen, _) => chosen,
         };
-        let more = if batch_threads > FEW_THREADS { 2 } else { 1 };
+        let many = batch_threads > FEW_THREADS && !config.steady;
+        let more = if many { 2 } else { 1 };
         let batch = match config.batch {
             0 if !shares.is_empty() => DEFAULT_BATCH_DEVICES,
             0 if c.routing.is_some() => DEFAULT_BATCH_EXPERTS * more,

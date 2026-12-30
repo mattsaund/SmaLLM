@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use super::context::Context;
 use super::cost::Cost;
 use super::forward::{Part, Want, Worker};
+use crate::pulse;
 
 /// The shortest and the longest wait for sessions that are expected.
 const SHORTEST_WAIT: Duration = Duration::from_micros(200);
@@ -275,12 +276,14 @@ impl Shared {
         took
     }
 
-    /// Waits for a change of the queue, no longer than `most`.
+    /// Waits for a change of the queue, no longer than `most`. Something else
+    /// runs meanwhile.
     fn wait<'a>(
         &self,
         queue: MutexGuard<'a, Queue>,
         most: Option<Duration>,
     ) -> MutexGuard<'a, Queue> {
+        let _waits = pulse::wait();
         match most {
             None => (self.changed.wait(queue)).unwrap_or_else(|poisoned| poisoned.into_inner()),
             Some(most) => {

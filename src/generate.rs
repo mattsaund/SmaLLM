@@ -18,6 +18,7 @@ mod channels;
 mod guess;
 mod marks;
 mod rail;
+mod record;
 mod stream;
 
 use std::collections::VecDeque;
@@ -29,6 +30,7 @@ use crate::error::{Error, Result};
 use crate::grammar::Grammar;
 use crate::media::{self, Attachment};
 use crate::model::{Prompt, Session};
+use crate::pulse;
 use crate::sampler::{Sampler, SamplerConfig, Step};
 use crate::tokenizer::Tokenizer;
 pub use calls::ToolUse;
@@ -36,6 +38,7 @@ use calls::Watcher;
 use channels::{Channels, To};
 pub(crate) use guess::{Guesser, Source};
 use rail::Rail;
+pub use record::Record;
 pub(crate) use stream::{Flow, TextStream};
 
 /// Tokens guessed ahead, unless [`Options::guess`] says otherwise.
@@ -135,6 +138,15 @@ pub struct Options {
     /// with sums that end in other digits, so only this gives a prompt the
     /// same answer every time.
     pub fresh: bool,
+    /// Give a prompt the same answer every time, and still leave out what the
+    /// context holds of it where that changes no digit: whole batches from the
+    /// start, read as this prompt would be.
+    pub exact: bool,
+    /// Where the tokens of the answer are kept as they are written. Those that
+    /// are in it already, from an earlier run of the same request that broke
+    /// off, are gone through again, several at a time, and the answer goes on
+    /// after them. All of its text is reported, that of an earlier run too.
+    pub record: Option<Arc<Record>>,
     /// End the answer where a line after its first begins with fewer blanks
     /// than this, for filling in code that is indented.
     pub indent: usize,
@@ -802,13 +814,25 @@ fn run_loop(
         .zip(prompt.tokens())
         .take_while(|(have, want)| have == want && !options.fresh)
         .count()
-        .min(applied.same(session.applied()));
-    session.truncate(prompt.floor(shared.min(prompt.len() - 1)));
+        .min(applied.same(session.applied()))
+        .min(prompt.len() - 1);
+    let shared = match options.exact {
+        true => session.whole(shared),
+        false => shared,
+    };
+    session.truncate(prompt.floor(shared));
     // Where embeddings cannot be read again, less of it is left.
-    let reused = prompt.floor(session.tokens().len());
+    let mut reused = prompt.floor(session.tokens().len());
     session.truncate(reused);
+    // A state that was built again from another place than a batch's start is
+    // not what this prompt would leave.
+    if options.exact && session.whole(reused) != reused {
+        session.clear();
+        reused = 0;
+    }
     session.adapt(applied);
     session.start_prompt();
+    pulse::reads(prompt.len(), reused);
     session.eval_prompt(prompt, reused)?;
     session.start_answer();
     let prompt_time = start.elapsed();
@@ -878,6 +902,9 @@ fn run_loop(
     let mut guesses: Vec<u32> = Vec::new();
     let mut source = Source::Match(0);
     let (mut guessed, mut accepted) = (0, 0);
+    let record = options.record.as_deref();
+    // Tokens of the answer, as the record counts them.
+    let mut written = 0;
     let finish = 'answer: loop {
         let full = options.max_tokens > 0 && counted(generated, reasoned) >= options.max_tokens;
         if full || options.prompt_only {
@@ -923,7 +950,14 @@ fn run_loop(
             if !spoke {
                 // Guesses that would crowd out other sessions cost more than
                 // they bring.
-                let room = guesser.room(room.min(left)).min(session.free_rows() - 1);
+                let room = room.min(left).min(session.free_rows() - 1);
+                // What was written before needs no other guess.
+                let again = record.map(|record| record.after(written, room));
+                let again = again.filter(|again| !again.is_empty());
+                let room = match again {
+                    Some(_) => 0,
+                    None => guesser.room(room),
+                };
                 let certain = rail
                     .as_mut()
                     .filter(|rail| rail.is_part() || channels.answering());
@@ -941,6 +975,10 @@ fn run_loop(
                 }
                 if guesses.is_empty() && room > 0 {
                     source = guess::find(session, token, room, &mut guesser, &mut guesses);
+                }
+                if let Some(again) = again {
+                    guesses = again;
+                    source = Source::Record;
                 }
                 if guesses.is_empty() {
                     // Where the pick depends only on the most likely tokens, a
@@ -1012,8 +1050,13 @@ fn run_loop(
                 }
             };
             generated += 1;
+            pulse::has_written(1);
             reasoned += usize::from(!channels.answering());
             pending = Some(token);
+            if let Some(record) = record {
+                record.wrote(written, token);
+            }
+            written += 1;
             if let Some(aside) = &mut aside {
                 aside.wrote(token);
             }
@@ -1668,6 +1711,182 @@ mod tests {
             }
         }
         assert!(guessed > 1000, "{guessed}");
+    }
+
+    /// Answers of every kind that a request may ask for.
+    fn kinds_of_answers() -> Vec<Options> {
+        let grammar =
+            Grammar::parse("root ::= (\"w4w5w6w7\" [0-9] \"w8\" | \"w9w10w11\"){3,20} \"w12\"");
+        let grammar = Arc::new(grammar.unwrap());
+        let sampled = |temperature: f32, seed: u64| SamplerConfig {
+            temperature,
+            seed,
+            ..Default::default()
+        };
+        let all = [
+            (sampled(0.0, 0), None, 50),
+            (sampled(0.8, 7), None, 50),
+            // Past the end of the context, which then slides.
+            (sampled(0.3, 9), None, 200),
+            (
+                SamplerConfig {
+                    dry_multiplier: 0.5,
+                    repeat_penalty: 1.2,
+                    mirostat: 2,
+                    ..sampled(0.8, 3)
+                },
+                None,
+                50,
+            ),
+            (sampled(0.9, 11), Some(grammar), 70),
+        ];
+        let options = all.map(|(sampler, grammar, max_tokens)| Options {
+            max_tokens,
+            sampler,
+            probabilities: Some(1),
+            grammar,
+            ..Default::default()
+        });
+        options.into()
+    }
+
+    #[test]
+    fn an_answer_goes_on_where_an_earlier_run_broke_off() {
+        let config = SessionConfig {
+            n_ctx: 160,
+            threads: 2,
+            ..Default::default()
+        };
+        let mut long = 0;
+        for arch in ["llama", "gemma3", "lfm2", "olmoe", "rwkv7", "mamba2"] {
+            let model = TinyModel::new(arch, TensorType::Q8_0).build();
+            let model = Arc::new(Model::from_bytes(model).unwrap());
+            for options in kinds_of_answers() {
+                // Each run is one of a program that has just started.
+                let run = |guess: usize, record: Option<Arc<Record>>| {
+                    let mut session = Session::new(Arc::clone(&model), config.clone()).unwrap();
+                    let options = Options {
+                        record,
+                        ..options.clone()
+                    };
+                    let (mut text, mut chances) = (String::new(), Vec::new());
+                    let options = Options {
+                        guess: Some(guess),
+                        ..options
+                    };
+                    let stats = run_tokens_with(&mut session, &GUESSED, &options, |piece| {
+                        text.push_str(piece.text);
+                        chances.extend(piece.tokens.iter().cloned());
+                        true
+                    })
+                    .unwrap();
+                    let context = session.tokens().to_vec();
+                    ((text, chances, stats.finish, context), stats)
+                };
+                let record = Record::new(Vec::new());
+                let (whole, stats) = run(0, Some(Arc::clone(&record)));
+                assert_eq!(whole, run(0, None).0, "{arch}");
+                let (first, tokens) = record.take().unwrap_or_default();
+                assert_eq!((first, tokens.len()), (0, stats.generated_tokens));
+                // Some of these models have little to say.
+                if tokens.len() < 3 {
+                    continue;
+                }
+                long += usize::from(tokens.len() > 40);
+                for broke in [1, 2, 17, tokens.len() / 2, tokens.len()] {
+                    let begun = tokens[..broke.min(tokens.len())].to_vec();
+                    let left = tokens.len() - begun.len();
+                    let record = Record::new(begun);
+                    let (again, stats) = run(0, Some(Arc::clone(&record)));
+                    assert_eq!(again, whole, "{arch} from {broke} on");
+                    // It wrote what was left, and nothing twice.
+                    let news = record.take().map_or(0, |(_, news)| news.len());
+                    assert_eq!(news, left);
+                    // The others came several at a time. A step takes 15 of them
+                    // and leads to one more, or fewer where the context ends.
+                    let old = tokens.len() - left - 1;
+                    assert!(stats.accepted_tokens >= old * 7 / 8, "{arch}: {stats:?}");
+                }
+                // One that would not have been written ends what is taken from
+                // the record.
+                let mut other = tokens.clone();
+                let middle = other.len() / 2;
+                other[middle] = other[middle] % 20 + 1;
+                let record = Record::new(other);
+                assert_eq!(run(5, Some(Arc::clone(&record))).0, whole, "{arch}");
+                assert_eq!(record.take(), Some((middle, tokens[middle..].to_vec())));
+            }
+        }
+        assert!(long > 10, "{long} long answers");
+    }
+
+    #[test]
+    fn an_exact_answer_does_not_depend_on_what_was_read_before() {
+        const BATCH: usize = 20;
+        let config = SessionConfig {
+            n_ctx: 256,
+            batch: BATCH,
+            threads: 2,
+            ..Default::default()
+        };
+        let text = |len: usize, end: u32| -> Vec<u32> {
+            let mut tokens: Vec<u32> = (0..len as u32).map(|i| 3 + i * 7 % 23).collect();
+            tokens[len - 1] = end;
+            tokens
+        };
+        let greedy = SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let read = |session: &mut Session, prompt: &[u32], exact: bool| {
+            let options = Options {
+                max_tokens: 9,
+                sampler: greedy.clone(),
+                exact,
+                ..Default::default()
+            };
+            let stats = run_tokens(session, prompt, &options, |_| true).unwrap();
+            // The context has the prompt and all of the answer but its end.
+            let answer = session.tokens()[prompt.len()..].to_vec();
+            session
+                .eval_prompt(&Prompt::from_tokens(vec![5]), 0)
+                .unwrap();
+            let logits: Vec<u32> = session.logits().iter().map(|x| x.to_bits()).collect();
+            session.truncate(prompt.len() + answer.len());
+            ((answer, logits), stats.reused_tokens)
+        };
+        let mut others = 0;
+        for arch in ["llama", "gemma3", "lfm2", "olmoe", "mamba2", "qwen3next"] {
+            let model = TinyModel::new(arch, TensorType::Q8_0).build();
+            let model = Arc::new(Model::from_bytes(model).unwrap());
+            let new = || Session::new(Arc::clone(&model), config.clone()).unwrap();
+            for (len, before) in [(95, 70), (95, 96), (61, 95), (41, 60), (90, 19), (100, 100)] {
+                let (prompt, before) = (text(len, 4), text(before, 6));
+                let (fresh, reused) = read(&mut new(), &prompt, false);
+                assert_eq!(reused, 0);
+                let mut session = new();
+                read(&mut session, &before, false);
+                let mut sibling = session.sibling();
+                let start = session.start();
+                let (exact, reused) = read(&mut session, &prompt, true);
+                assert_eq!(exact, fresh, "{arch}: {len} after {}", before.len());
+                assert!(reused % BATCH == 0 && reused < len.min(before.len()));
+                if arch == "llama" {
+                    let shared = len.min(before.len()) - 1;
+                    assert_eq!(reused, shared / BATCH * BATCH);
+                }
+                // The same in a context that goes on from the start of another.
+                if let Some(start) = start {
+                    assert!(sibling.go_on_from(&start, start.tokens().len()));
+                    assert_eq!(read(&mut sibling, &prompt, true).0, exact, "{arch}");
+                }
+                // Without asking for it, other digits may come out.
+                let mut session = new();
+                read(&mut session, &before, false);
+                others += usize::from(read(&mut session, &prompt, false).0 != fresh);
+            }
+        }
+        assert!(others > 0, "nothing here shows that it matters");
     }
 
     #[test]
