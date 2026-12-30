@@ -4170,16 +4170,24 @@ fn saved_contexts_are_checked() {
         session.eval(&[3]).unwrap();
         assert_eq!(session.logits(), expected);
     }
-    // So are broken numbers.
-    for byte in (0..80).chain(file.len() - 4..file.len()) {
+    // So is a file with a bit that changed on the drive, wherever that is.
+    let inside = (80..file.len() - 12).step_by(101);
+    let ends = (0..80).chain(file.len() - 12..file.len());
+    for byte in ends.chain(inside) {
         let mut broken = file.clone();
-        broken[byte] ^= 0xff;
-        let _ = session.restore(&mut &broken[..]);
+        broken[byte] ^= 1 << (byte % 8);
+        assert!(session.restore(&mut &broken[..]).is_err(), "{byte}");
         session.clear();
         session.eval(&PROMPT).unwrap();
         session.eval(&[3]).unwrap();
         assert_eq!(session.logits(), expected, "{byte}");
     }
+    // The files of older versions have no checksum, and are read as before.
+    let mut old = file[..file.len() - 8].to_vec();
+    old[7] = 1;
+    session.restore(&mut &old[..]).unwrap();
+    session.eval(&[3]).unwrap();
+    assert_eq!(session.logits(), expected);
     let message = |model: &Arc<Model>, config: SessionConfig| {
         let mut other = Session::new(Arc::clone(model), config).unwrap();
         other.restore(&mut &file[..]).unwrap_err().to_string()

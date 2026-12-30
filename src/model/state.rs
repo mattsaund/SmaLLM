@@ -8,7 +8,8 @@
 //! A file belongs to one model, and to how the session was set up. Both are
 //! checked by a fingerprint. The file is not trusted otherwise: what it says
 //! is checked against the session before it is used, and a file that ends
-//! early leaves an empty context.
+//! early leaves an empty context. So does one that was damaged on the drive,
+//! which its checksum tells.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -17,10 +18,16 @@ use super::adapter::{Applied, Scales};
 use super::config::Config;
 use super::media::{Canvas, Layout, Media, Span, is_media};
 use super::session::{NO_TOKEN, Session};
+use crate::checksum::Summed;
 use crate::error::{Error, Result};
+use crate::pulse;
 
-/// What a file starts with. The last byte is the version of the layout.
-const MAGIC: &[u8; 8] = b"smallm\x00\x01";
+/// What a file starts with. The version of the layout follows.
+const MAGIC: &[u8; 7] = b"smallm\x00";
+
+/// The version. Files of the first one have no checksum, and are the same
+/// otherwise.
+const VERSION: u8 = 2;
 
 /// What it ends with.
 const END: u32 = 0x5d5d_5d5d;
@@ -69,6 +76,7 @@ impl<'a> Writer<'a> {
             self.buffer
                 .extend(part.iter().flat_map(|&value| bytes(value)));
             self.out.write_all(&self.buffer)?;
+            pulse::beat_within();
         }
         Ok(())
     }
@@ -146,6 +154,7 @@ impl<'a> Reader<'a> {
         for part in values.chunks_mut(1 << 14) {
             self.buffer.resize(part.len() * N, 0);
             self.input.read_exact(&mut self.buffer)?;
+            pulse::beat_within();
             for (value, bytes) in part.iter_mut().zip(self.buffer.chunks_exact(N)) {
                 *value = from(bytes.try_into().expect("chunks are whole"));
             }
@@ -202,9 +211,15 @@ impl Session {
     ///
     /// The file takes what the context takes in memory, such as 32 KB per
     /// token for Llama 3.2 1B.
+    ///
+    /// Whoever writes over an older file does well to use
+    /// [`files::replace`](crate::files::replace), which leaves that one as it is
+    /// if the power goes meanwhile.
     pub fn save(&self, out: &mut impl Write, note: &[u8]) -> Result<()> {
-        let mut writer = Writer::over(out);
+        let mut out = Summed::new(out);
+        let mut writer = Writer::over(&mut out);
         writer.out.write_all(MAGIC)?;
+        writer.out.write_all(&[VERSION])?;
         writer.u64(self.fingerprint().0)?;
         writer.u64(note.len() as u64)?;
         writer.out.write_all(note)?;
@@ -232,7 +247,8 @@ impl Session {
             }
         }
         writer.u32(END)?;
-        Ok(())
+        let sum = out.sum.value();
+        Ok(out.around.write_all(&sum.to_le_bytes())?)
     }
 
     /// Replaces the context with the one that [`save`](Self::save) wrote,
@@ -242,13 +258,16 @@ impl Session {
     /// an error that changes nothing. One that turns out to be damaged
     /// leaves an empty context.
     pub fn restore(&mut self, input: &mut impl Read) -> Result<Vec<u8>> {
-        let mut reader = Reader::over(input);
-        let mut magic = [0; 8];
+        let mut input = Summed::new(input);
+        let mut reader = Reader::over(&mut input);
+        let (mut magic, mut version) = ([0; 7], [0]);
         reader.input.read_exact(&mut magic)?;
-        if magic[..7] != MAGIC[..7] {
+        reader.input.read_exact(&mut version)?;
+        if magic != *MAGIC {
             return Err(Error::invalid("this is not a saved context"));
         }
-        if magic != *MAGIC || reader.u64()? != self.fingerprint().0 {
+        let [version] = version;
+        if !(1..=VERSION).contains(&version) || reader.u64()? != self.fingerprint().0 {
             return Err(Error::invalid(
                 "the saved context is from another model, another kind of cache, or another \
                  version of SmaLLM",
@@ -295,6 +314,18 @@ impl Session {
                 match kind {
                     END => Ok(()),
                     _ => Err(damaged()),
+                }
+            })
+            .and_then(|()| {
+                if version == 1 {
+                    return Ok(());
+                }
+                let sum = input.sum.value();
+                let mut kept = [0; 8];
+                input.around.read_exact(&mut kept)?;
+                match u64::from_le_bytes(kept) == sum {
+                    true => Ok(()),
+                    false => Err(damaged()),
                 }
             });
         if let Err(error) = restored {

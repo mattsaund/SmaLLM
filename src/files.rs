@@ -16,6 +16,14 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
+use crate::pulse;
+
+/// A file is brought to the drive in steps of this size. A slow card takes less
+/// than a second for one, and whoever watches sees it go on.
+const STEP: usize = 8 << 20;
+
+/// What is collected before it is written.
+const AT_ONCE: usize = 1 << 17;
 
 /// Writes the file at `path` anew, as `write` does it. It takes the place of
 /// the old one once it is on the drive. If anything goes wrong, the old one
@@ -28,9 +36,14 @@ pub fn replace(path: &Path, write: &mut dyn FnMut(&mut dyn Write) -> Result<()>)
     name.push(".part");
     let partial = PathBuf::from(name);
     let mut written = || -> Result<u64> {
-        let mut out = BufWriter::new(File::create(&partial)?);
+        let steps = Steps {
+            file: File::create(&partial)?,
+            since: 0,
+        };
+        let mut out = BufWriter::with_capacity(AT_ONCE, steps);
         write(&mut out)?;
-        let file = out.into_inner().map_err(|error| error.into_error())?;
+        let steps = out.into_inner().map_err(|error| error.into_error())?;
+        let file = steps.file;
         file.sync_all()?;
         let size = file.metadata()?.len();
         std::fs::rename(&partial, path)?;
@@ -41,6 +54,30 @@ pub fn replace(path: &Path, write: &mut dyn FnMut(&mut dyn Write) -> Result<()>)
     })?;
     sync_folder_of(path)?;
     Ok(size)
+}
+
+/// A file that is brought to the drive while it is written.
+struct Steps {
+    file: File,
+    /// Bytes since it was the last time.
+    since: usize,
+}
+
+impl Write for Steps {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = self.file.write(bytes)?;
+        self.since += count;
+        if self.since >= STEP {
+            self.file.sync_data()?;
+            self.since = 0;
+            pulse::beat();
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// Brings the names in the folder of `path` to the drive, after a file was made,

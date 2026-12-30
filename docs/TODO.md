@@ -463,6 +463,8 @@ What is left for GPUs and NPUs is at the top of this page.
 - [x] Saving a session's context to a file and loading it again: `--session` and `/save` in a chat, `/slots` in the
       server (`--slot-save-path`), `Session::save` in the library. 2,311 tokens of Llama 3.2 1B are back in 0.3 seconds
       instead of 3.8.
+- [x] Saved contexts that a power cut leaves whole, with a checksum. A server that was killed twelve times while it
+      saved had a file that loads each time, seven of them in the middle of writing.
 - [x] An 8-bit key/value cache (`--cache-type q8`), in 56 percent of the memory and with the perplexity of the 16-bit
       one. Keys are rotated before they are rounded, as in llama.cpp. Qwen3 0.6B generates 12 percent faster with it
       at 2,000 tokens and reads prompts 9 percent slower, Llama 3.2 1B 2 and 3 percent (i7-14700K, 6 threads).
@@ -632,6 +634,10 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       downloading or making models.
 - [x] Sampling options on `serve`, as defaults for requests.
 - [x] Metrics for Prometheus (`/metrics`).
+- [x] Jobs from a file that go on after a crash or a power cut, in the middle of an answer too, with the same results to
+      the byte (`smallm batch`).
+- [x] A count that moves while anything is computed, in `/health`, `/metrics` and systemd's messages, so that a watcher
+      can tell a server that hangs from one that takes long. `--stall-limit` ends it.
 - [ ] A built-in web page.
 
 ## Tools

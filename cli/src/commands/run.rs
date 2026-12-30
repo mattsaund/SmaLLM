@@ -8,10 +8,11 @@
 //! `image.rs`. `--speech` has the answer spoken as well, see `aloud.rs`.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::Path;
 
 use smallm::chat::{Format, Message, Role};
+use smallm::files;
 use smallm::generate::{self, Options, Stats};
 use smallm::json::Json;
 use smallm::media::{Attachment, Piece};
@@ -401,22 +402,13 @@ impl Conversation {
             ("messages", Json::Array(messages.collect())),
             ("images", self.media_json()),
         ]);
-        // The new file takes the old one's place once it is whole.
-        let mut partial = path.as_os_str().to_owned();
-        partial.push(".part");
-        let partial = Path::new(&partial);
-        let error = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
-        let write = || -> smallm::Result<()> {
-            let mut out = BufWriter::new(File::create(partial)?);
-            session.save(&mut out, note.to_text().as_bytes())?;
-            out.into_inner().map_err(|error| error.into_error())?;
-            std::fs::rename(partial, path)?;
-            Ok(())
-        };
-        write().map_err(|problem| {
-            let _ = std::fs::remove_file(partial);
-            error(&problem)
-        })
+        let note = note.to_text().into_bytes();
+        // The new file takes the old one's place once it is on the drive.
+        let saved = files::replace(path, &mut |mut out| session.save(&mut out, &note));
+        match saved {
+            Ok(_) => Ok(()),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
     }
 
     /// Loads a conversation, and the context the model had of it.

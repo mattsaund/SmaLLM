@@ -55,6 +55,7 @@
 compile_error!("SmaLLM runs on little-endian machines only, like the GGUF files it reads");
 
 pub mod audio;
+pub(crate) mod checksum;
 pub mod decide;
 pub mod diffuse;
 pub mod evaluate;

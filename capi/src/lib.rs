@@ -701,6 +701,9 @@ pub unsafe extern "C" fn smallm_session_use_predictor(session: *mut SmallmSessio
 /// Writes the context of a session to a file, to be read back by
 /// [`smallm_session_load`]. Returns zero or a negative status.
 ///
+/// A file that is there already stays as it is until the new one is whole and
+/// on the drive.
+///
 /// # Safety
 ///
 /// `session` must be null or a live session, and `path` null or a
@@ -714,11 +717,11 @@ pub unsafe extern "C" fn smallm_session_save(
     let (Some(session), Some(path)) = (unsafe { (session.as_ref(), text_arg(path)) }) else {
         return fail(Status::Invalid, "the session or the path is null") as i32;
     };
-    let saved = std::fs::File::create(&path)
-        .map_err(Error::from)
-        .and_then(|mut file| session.0.save(&mut file, b""));
+    let saved = smallm::files::replace(std::path::Path::new(&path), &mut |mut out| {
+        session.0.save(&mut out, b"")
+    });
     match saved {
-        Ok(()) => Status::Ok as i32,
+        Ok(_) => Status::Ok as i32,
         Err(error) => fail(fail_with(&error), format!("{path}: {error}")) as i32,
     }
 }
@@ -741,7 +744,7 @@ pub unsafe extern "C" fn smallm_session_load(
     };
     let loaded = std::fs::File::open(&path)
         .map_err(Error::from)
-        .and_then(|mut file| session.0.restore(&mut file));
+        .and_then(|file| session.0.restore(&mut std::io::BufReader::new(file)));
     match loaded {
         Ok(_) => Status::Ok as i32,
         Err(error) => fail(fail_with(&error), format!("{path}: {error}")) as i32,

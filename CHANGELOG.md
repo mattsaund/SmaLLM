@@ -5,6 +5,26 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## Unreleased
 
+- **`smallm batch` answers a file of requests, and goes on after a break.** It takes
+  OpenAI's batch files, or a request on each line. It may be stopped, killed or
+  lose its power at any time. The same command goes on in the middle of an answer,
+  and the results are those of a job that ran through, to the byte. What it keeps
+  for that is a few kilobytes every five seconds.
+- **A server that hangs is told from one that takes long.** `/health` has a count
+  that moves while anything is computed, also while a long prompt is read or a
+  model loads, and turns to 503 when nothing has moved for a minute. systemd
+  hears the same, so `WatchdogSec=` restarts a server that hangs. With
+  `--stall-limit SECONDS` it ends by itself. `/slots` shows how far each request
+  is, and `/metrics` has the same numbers.
+- **`smallm serve` and `smallm batch` end with status 75** when it may help to
+  start them again, as with a port that is taken, and with 1 when it cannot.
+- **Saved contexts survive a power cut.** The new file takes the old one's place
+  once all of it is on the drive, in the server, the chat and the C API. A
+  checksum tells a file that was damaged there. Files from before are read as
+  well, but SmaLLM 0.8.4 does not read the new ones.
+- One model that loads no longer keeps a server of several from answering for the
+  others. A client that stops reading gives its context back after ten minutes.
+  A request that is too large is told so, where its connection was reset.
 - **Reasoning is told from the answer for models with marks of their own.** The
   marks are read off a model's chat template, as those of tool calls are. So
   what Ministral 3, Granite 3.3, Hunyuan, RWKV-7 G1, Kimi K3, Seed-OSS, Hy 3,

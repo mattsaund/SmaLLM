@@ -270,6 +270,11 @@ int32_t smallm_session_use_predictor(smallm_session *session);
 /*
  * Writes the context to a file, or replaces it with one that was saved from
  * the same model and settings. Returns SMALLM_OK or a negative status.
+ *
+ * A file that is there already stays as it is until the new one is whole and on
+ * the drive, so a power cut leaves one or the other. The new one is written to
+ * the same path with ".part" after it. A file that was damaged on the drive
+ * gives a negative status when it is loaded, and leaves an empty context.
  */
 int32_t smallm_session_save(const smallm_session *session, const char *path);
 int32_t smallm_session_load(smallm_session *session, const char *path);
