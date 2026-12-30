@@ -116,6 +116,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   schemas of the tools and read back like all others. It was told about tools in
   words. Tried on the templates of M3 and M3.1 Flash, not on the models, whose
   smallest files take 129 GB.
+- **Guesses no longer change an answer with `--cache-type q4`.** When part of that
+  cache was packed into 4 bits, tokens that were computed in the same step saw it
+  packed a little too early. The other caches were not affected.
 - A recording at an odd rate, such as 44,099 samples a second, no longer takes
   gigabytes of memory where Fish S2 Pro or Drama 3 clones its voice.
 - A call without arguments stays in a conversation with Apertus 1.5, whose

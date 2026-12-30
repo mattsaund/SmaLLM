@@ -224,6 +224,11 @@ impl Chunk {
         }
     }
 
+    /// Whether any of its rows are, or were, in 4 bits.
+    fn was_packed(&self) -> bool {
+        matches!(self, Chunk::Q4(_) | Chunk::Q8 { was: Some(_), .. })
+    }
+
     /// Bytes the chunk holds.
     fn bytes(&self) -> usize {
         match self {
@@ -621,6 +626,12 @@ impl LayerShape {
     fn packs_at(&self, position: usize) -> bool {
         self.packed && position > CHUNK_POSITIONS && position % CHUNK_POSITIONS == PACK_AFTER - 1
     }
+
+    /// The same for a position of the context. A row that stands for several is
+    /// written with the last of them.
+    fn packs_with(&self, position: usize) -> bool {
+        (position + 1) % self.ratio == 0 && self.packs_at(position / self.ratio)
+    }
 }
 
 /// Keys and values for every layer, head and position.
@@ -826,6 +837,40 @@ impl KvCache {
                 keep_only(valid, 0..len);
             }
         }
+    }
+
+    /// How many of the next `rows` positions one step may write, if what it
+    /// computes is to be what steps of a single one do. A position that packs a
+    /// chunk is the first of its step. Those before it attend to the chunk as
+    /// it was, and a guess may have to be taken back.
+    pub fn rows_alike(&self, rows: usize) -> usize {
+        let packs = |row: &usize| {
+            let position = self.len + row;
+            self.layers.iter().any(|shape| shape.packs_with(position))
+        };
+        (1..rows).find(packs).unwrap_or(rows)
+    }
+
+    /// Whether the first `len` positions are what they were when nothing had
+    /// followed them, as far as the batch that goes on up to `end` can tell.
+    /// What followed may have packed the last full chunk, which that batch packs
+    /// only if it is long enough. And a packed chunk that is written to again
+    /// has lost what 4 bits do not hold.
+    pub fn is_as_left(&self, len: usize, end: usize) -> bool {
+        let is_as_left = |shape: &LayerShape| {
+            let (rows, end) = (len / shape.ratio, end / shape.ratio);
+            let full = rows / CHUNK_POSITIONS;
+            let packs = end >= full * CHUNK_POSITIONS + PACK_AFTER;
+            let last = full.checked_sub(1).filter(|_| !packs);
+            let begun = (rows % CHUNK_POSITIONS > 0).then_some(full);
+            let mut looked_at = last.into_iter().chain(begun);
+            // The heads of a layer are packed at the same time.
+            let head = self.heads[shape.heads()].first();
+            head.is_none_or(|head| {
+                looked_at.all(|chunk| !head.keys.get(chunk).is_some_and(|keys| keys.was_packed()))
+            })
+        };
+        self.layers.iter().all(is_as_left)
     }
 
     /// The first `len` positions as a cache of their own, whose memory the

@@ -256,6 +256,18 @@ impl Context {
         self.media.iter().map(Span::lag).sum()
     }
 
+    /// How many of the first `len` tokens are what every prompt that begins
+    /// with them would leave, to the last bit, if the next batch goes on up to
+    /// `end` at most: those that were read in whole batches from the start,
+    /// unless what followed has changed how they are kept.
+    pub fn whole(&self, len: usize, end: usize) -> usize {
+        let mut whole = self.whole.within(len);
+        while !self.kv.is_as_left(whole, end.min(whole + self.whole.batch)) {
+            whole = self.whole.within(whole - 1);
+        }
+        whole
+    }
+
     /// The rotary position of place `index` as M-RoPE's four numbers.
     pub fn axes_of(&self, index: usize) -> [u32; 4] {
         axes(&self.media, index..index + 1)[0]
@@ -397,7 +409,8 @@ impl Context {
         }
         let again = self.prompt_of(resume..len);
         self.tokens.truncate(resume);
-        self.whole.truncate(resume);
+        // What is read next may be written into a packed chunk.
+        self.whole.truncate(self.whole(resume, usize::MAX));
         self.media.retain(|span| span.end() <= resume);
         again
     }

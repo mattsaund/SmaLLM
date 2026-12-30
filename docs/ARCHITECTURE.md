@@ -564,7 +564,9 @@ what tells the tokens apart. So the cache does more (`Packed` in
 `model/kv.rs`):
 
 - A chunk of 256 positions has 8 bits while it is written. It is packed when 32
-  more positions have followed, which is further back than a step ever goes.
+  more positions have followed, which is further back than a step ever goes. A
+  step of guesses ends before the position that packs one, since those before it
+  still attend to the 8 bits (`KvCache::rows_alike`).
 - The mean of a chunk's keys is taken out and kept once.
 - The first 4 rows of the context stay in 8 bits. Models rest most of their
   attention on the first token, so an error there reaches every answer.
@@ -861,8 +863,8 @@ The result is the same to the byte, because of three more rules:
 - **A prompt is read in the same batches each time.** Its last digits depend on
   them. A context that holds part of a prompt already only counts as far as it was
   read in whole batches from the first token (`Whole` in `model/context.rs`), and
-  the size of a batch does not follow the number of threads
-  (`SessionConfig::steady`).
+  not past a chunk that has been packed into 4 bits since. The size of a batch does
+  not follow the number of threads (`SessionConfig::steady`).
 - **Nothing else of the run gets into an answer**: not how many requests there are
   at once, which the engine sees to, nor the clock. Templates that state the date
   are told when the job began. Names and seeds come from a hash of the request, the

@@ -816,8 +816,10 @@ fn run_loop(
         .count()
         .min(applied.same(session.applied()))
         .min(prompt.len() - 1);
+    // The last token of a prompt may be read by itself.
+    let end = prompt.len() - 1;
     let shared = match options.exact {
-        true => session.whole(shared),
+        true => session.whole(shared, end),
         false => shared,
     };
     session.truncate(prompt.floor(shared));
@@ -826,7 +828,7 @@ fn run_loop(
     session.truncate(reused);
     // A state that was built again from another place than a batch's start is
     // not what this prompt would leave.
-    if options.exact && session.whole(reused) != reused {
+    if options.exact && session.whole(reused, end) != reused {
         session.clear();
         reused = 0;
     }
@@ -980,6 +982,8 @@ fn run_loop(
                     guesses = again;
                     source = Source::Record;
                 }
+                // A step is to compute what its tokens would one by one.
+                guesses.truncate(session.rows_alike(1 + guesses.len()) - 1);
                 // Guesses of a draft model have cost their time already.
                 if source != Source::Draft {
                     guesses.truncate(session.ready_rows(1 + guesses.len()) - 1);
@@ -1308,7 +1312,7 @@ fn run_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Model, Next, SessionConfig};
+    use crate::model::{CacheType, Model, Next, SessionConfig};
     use crate::tensor::TensorType;
     use crate::testing::TinyModel;
     use std::sync::Arc;
@@ -1891,6 +1895,90 @@ mod tests {
             }
         }
         assert!(others > 0, "nothing here shows that it matters");
+    }
+
+    /// A cache of 4-bit integers packs a chunk once the next one has some rows.
+    /// No answer may depend on what else was read or guessed at that time.
+    #[test]
+    fn packing_the_cache_changes_no_answer() {
+        let config = SessionConfig {
+            n_ctx: 700,
+            batch: 64,
+            threads: 2,
+            cache: CacheType::Q4,
+            ..Default::default()
+        };
+        let text = |len: usize, end: u32| -> Vec<u32> {
+            let mut tokens: Vec<u32> = (0..len as u32).map(|i| 3 + i * 7 % 23).collect();
+            tokens[len - 1] = end;
+            tokens
+        };
+        let mut guessed = 0;
+        for arch in ["llama", "gemma3", "lfm2", "mamba2"] {
+            let model = TinyModel::new(arch, TensorType::Q8_0).build();
+            let model = Arc::new(Model::from_bytes(model).unwrap());
+            let new = || Session::new(Arc::clone(&model), config.clone()).unwrap();
+            // These models would end their answers early.
+            let ends = (0..model.config().n_vocab as u32).filter(|&t| model.tokenizer().is_end(t));
+            let sampler = SamplerConfig {
+                temperature: 0.0,
+                logit_bias: ends.map(|token| (token, f32::NEG_INFINITY)).collect(),
+                ..Default::default()
+            };
+            // What an answer is made of: its tokens and how likely each was.
+            let answer = |session: &mut Session, prompt: &[u32], options: Options| {
+                let options = Options {
+                    // The last one goes on past the end of the context.
+                    max_tokens: if prompt.len() == 330 { 500 } else { 60 },
+                    exact: true,
+                    sampler: sampler.clone(),
+                    probabilities: Some(1),
+                    ..options
+                };
+                let mut chances = Vec::new();
+                let stats = run_tokens_with(session, prompt, &options, |piece| {
+                    let of = |choice: &Choice| (choice.token, choice.log_probability.to_bits());
+                    chances.extend(piece.tokens.iter().map(of));
+                    true
+                });
+                (chances, stats.unwrap())
+            };
+            let alone = || Options {
+                guess: Some(0),
+                ..Default::default()
+            };
+            for len in [230, 257, 270, 280, 320, 330] {
+                let prompt = text(len, 4);
+                let (whole, stats) = answer(&mut new(), &prompt, alone());
+                assert_eq!((stats.reused_tokens, stats.guessed_tokens), (0, 0));
+                assert_eq!(stats.dropped_tokens > 0, len == 330);
+
+                // Guesses are read several at a time.
+                let mut free = new();
+                free.guess_freely();
+                let (again, stats) = answer(&mut free, &prompt, Options::default());
+                assert_eq!(again, whole, "{arch}: guesses after {len} tokens");
+                guessed += stats.accepted_tokens;
+                let tokens: Vec<u32> = whole.iter().map(|&(token, _)| token).collect();
+                let written = Options {
+                    record: Some(Record::new(tokens)),
+                    ..alone()
+                };
+                let (again, stats) = answer(&mut new(), &prompt, written);
+                assert_eq!(again, whole, "{arch}: written before after {len} tokens");
+                guessed += stats.accepted_tokens;
+
+                // The context went on further with another prompt.
+                for before in [len + 10, len + 70, 640] {
+                    let mut session = new();
+                    answer(&mut session, &text(before, 6), alone());
+                    let (again, stats) = answer(&mut session, &prompt, alone());
+                    assert_eq!(again, whole, "{arch}: {len} tokens after {before}");
+                    assert_eq!(stats.reused_tokens % 64, 0);
+                }
+            }
+        }
+        assert!(guessed > 1000, "{guessed}");
     }
 
     #[test]

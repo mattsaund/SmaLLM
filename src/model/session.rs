@@ -613,6 +613,12 @@ impl Session {
         self.shared.ready_rows(rows)
     }
 
+    /// How many of the next token and its guesses, `rows` together, one step may
+    /// evaluate and compute what steps of a single token would.
+    pub(crate) fn rows_alike(&self, rows: usize) -> usize {
+        self.context().kv.rows_alike(rows)
+    }
+
     /// What generating takes, as this session and those that it shares with
     /// found so far.
     pub(crate) fn cost(&self) -> Cost {
@@ -884,11 +890,11 @@ impl Session {
         }
     }
 
-    /// How many of the first `len` tokens of the context are what every prompt
-    /// that begins with them would leave, to the last bit: those that were read
-    /// in whole batches from the start.
-    pub(crate) fn whole(&self, len: usize) -> usize {
-        self.context().whole.within(len)
+    /// How many of the first `len` tokens of the context are what a prompt of
+    /// `end` tokens that begins with them would leave, to the last bit: those
+    /// that were read in whole batches from the start, for the most part.
+    pub(crate) fn whole(&self, len: usize, end: usize) -> usize {
+        self.context().whole(len, end)
     }
 
     /// Empties the context without reading anything again, whatever state it
