@@ -3,12 +3,12 @@
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::book::journal_of;
 use super::request::Line;
-use super::{Done, Plan, open, reply};
+use super::{Done, Job, Plan, open, reply};
 use crate::crc32::Sum;
 use crate::failure::Failure;
 use crate::server::http::InJob;
@@ -45,6 +45,7 @@ impl Folder {
             save_every: Duration::from_millis(3),
             tries: 3,
             sum: None,
+            checks: false,
         }
     }
 }
@@ -68,6 +69,16 @@ fn length(line: &Line) -> usize {
 /// Writes an answer as a model would, a token at a time. `writes` is told
 /// before each one.
 fn answer(line: &Line, job: &Arc<InJob>, writes: &(dyn Fn(&Line) + Sync)) -> (String, bool) {
+    answer_by(&|| true, line, job, writes)
+}
+
+/// The same with a model that writes other tokens while it is not `whole`.
+fn answer_by(
+    whole: &(dyn Fn() -> bool + Sync),
+    line: &Line,
+    job: &Arc<InJob>,
+    writes: &(dyn Fn(&Line) + Sync),
+) -> (String, bool) {
     let id = Json::string(line.number.to_string());
     if line.number % 5 == 3 {
         return (
@@ -79,9 +90,9 @@ fn answer(line: &Line, job: &Arc<InJob>, writes: &(dyn Fn(&Line) + Sync)) -> (St
     let mut text = String::new();
     for place in 0..length(line) {
         writes(line);
-        let token = token(line, place);
+        let token = token(line, place) + u32::from(!whole());
         if let Some(&before) = record.after(place, 1).first() {
-            assert_eq!(before, token, "a token of another answer");
+            assert!(before == token || !whole(), "a token of another answer");
         }
         record.wrote(place, token);
         text.push_str(&format!("{token} "));
@@ -473,4 +484,59 @@ fn two_programs_do_not_work_on_one_job() {
     );
     drop(first);
     assert!(open(&plan).unwrap().is_some());
+}
+
+#[test]
+fn what_a_damaged_model_made_does_not_count() {
+    let folder = Folder::new("model");
+    let plan = Plan {
+        checks: true,
+        // The thread that saves would end the program.
+        save_every: Duration::from_secs(3600),
+        ..folder.plan(60, "a")
+    };
+    let tokens = AtomicUsize::new(0);
+    let count = |_: &Line| {
+        tokens.fetch_add(1, Ordering::Relaxed);
+    };
+    run(&plan, &count).unwrap();
+    let (whole, tokens) = (read(&plan.results), tokens.into_inner());
+
+    let mut kept = 0;
+    for flips_at in (0..tokens).step_by(83) {
+        std::fs::remove_file(&plan.results).unwrap();
+        // From this token on the model is another one.
+        let written = Arc::new(AtomicUsize::new(0));
+        let is_whole = {
+            let written = Arc::clone(&written);
+            move || written.load(Ordering::Relaxed) <= flips_at
+        };
+        let job: OnceLock<Arc<Job>> = OnceLock::new();
+        let writes = |_: &Line| {
+            if written.fetch_add(1, Ordering::Relaxed) % 40 == 39 {
+                // This fails once the model is damaged.
+                let job = job.get().unwrap();
+                let saved = job.state().book.keep();
+                assert!(saved.is_ok() || !is_whole());
+            }
+        };
+        let mut opened = open(&plan).unwrap().unwrap();
+        opened.guard(Box::new(is_whole.clone()));
+        let answer = |line: &Line, job: &Arc<InJob>| answer_by(&is_whole, line, job, &writes);
+        let begun = |begun: &Arc<Job>| drop(job.set(Arc::clone(begun)));
+        let failure = opened.run(&plan, begun, &answer).unwrap_err();
+        assert!(failure.again && failure.message.contains("flipped"));
+        drop(job);
+
+        // Started again, the program has a model that is whole.
+        let done = run(&plan, &slowly).unwrap().unwrap();
+        assert!(read(&plan.results) == whole, "{flips_at} of {tokens}");
+        kept += plan_len(&whole) - done.answered;
+    }
+    assert!(kept > 60, "{kept}");
+}
+
+/// How many results there are.
+fn plan_len(results: &[u8]) -> usize {
+    results.iter().filter(|&&byte| byte == b'\n').count()
 }

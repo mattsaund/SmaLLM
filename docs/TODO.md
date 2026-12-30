@@ -639,6 +639,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       results to the bit.
 - [x] Jobs from a file that go on after a crash or a power cut, in the middle of an answer too, with the same results to
       the byte (`smallm batch`). Results that were damaged meanwhile are made again.
+- [x] A check of the model for bits that flip in memory, for jobs and servers on computers without ECC memory
+      (`--check-weights`). Not for contexts, and not for what is on a graphics card.
 - [x] A count that moves while anything is computed, in `/health`, `/metrics` and systemd's messages, so that a watcher
       can tell a server that hangs from one that takes long. `--stall-limit` ends it.
 - [ ] A built-in web page.

@@ -53,7 +53,7 @@ use crate::failure::{AGAIN, Failure};
 use crate::server::http::InJob;
 use crate::term;
 use crate::watch::{Kind, WATCH, Working};
-use book::Book;
+use book::{Book, IsWhole};
 use request::{Line, Lines, digest};
 
 /// How many requests may be done before one that others wait for.
@@ -82,6 +82,9 @@ pub struct Plan {
     pub tries: usize,
     /// The file that says in the end what the results have to be.
     pub sum: Option<PathBuf>,
+    /// Whether what is made counts only once the model was found whole after it
+    /// ([`Opened::guard`]).
+    pub checks: bool,
 }
 
 /// Answers a request. Gives its line of results, and whether that is an answer
@@ -197,6 +200,12 @@ impl Opened {
     /// How many requests there are, and how many of them have their results.
     pub fn progress(&self) -> (usize, usize) {
         (self.count, self.book.count())
+    }
+
+    /// Has `is_whole` tell whether the model is whole in memory, as the plan of
+    /// this job wants it.
+    pub fn guard(&mut self, is_whole: IsWhole) {
+        self.book.guard(is_whole);
     }
 
     /// Has `answer` answer what is left. `begun` is given the job first, for
@@ -352,7 +361,7 @@ fn work_on(job: &Job, plan: &Plan, line: Line, answer: &Answer<'_>, work: &Worki
         // The load of the first ones is what a weak supply may give in to. The
         // next run is to know what was begun.
         if state.begun <= plan.parallel {
-            state.book.keep()?;
+            state.book.sync()?;
         }
         Ok(Some(begun))
     };

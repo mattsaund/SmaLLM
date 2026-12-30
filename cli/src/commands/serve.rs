@@ -3,9 +3,10 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use smallm::decide::Decider;
-use smallm::gguf::Part;
+use smallm::gguf::{Integrity, Part, open_files};
 use smallm::media::{Kind, Projector, Scribe};
 use smallm::model::{Embedder, Pooling};
 use smallm::speech::{Options, Speech, Voice};
@@ -29,16 +30,20 @@ use crate::server::hub::Hub;
 use crate::server::pool::Pool;
 use crate::server::realtime::Listening;
 use crate::server::speech::{Speaking, Talker};
-use crate::watch::{STALL_LIMIT, WATCH, stall_limit};
+use crate::watch::{Kind as Work, STALL_LIMIT, WATCH, stall_limit};
+use crate::weights::{CHECK_WEIGHTS, Weights};
 use crate::{models, term};
 
 /// Requests answered at once when the command line does not say.
 pub const PARALLEL: usize = 4;
 
+/// How often a model is checked in memory.
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 15] = [
+const SPECS: [Spec; 16] = [
     value(
         "host",
         None,
@@ -68,6 +73,7 @@ const SPECS: [Spec; 15] = [
          as some models prefer",
     ),
     STALL_LIMIT,
+    CHECK_WEIGHTS,
     POOLING,
     MMPROJ,
     VOICE,
@@ -147,7 +153,14 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         let message = "no models are downloaded. Usage: smallm serve <model>";
         return Err(Failure::never(message.to_string()));
     }
-    for option in ["lora", "control-vector", "model-draft", "mmproj", "voice"] {
+    for option in [
+        "lora",
+        "control-vector",
+        "model-draft",
+        "mmproj",
+        "voice",
+        "check-weights",
+    ] {
         if list.len() > 1 && args.given(option) {
             let message = format!("--{option} is for one model, and there are several");
             return Err(Failure::never(message));
@@ -164,11 +177,24 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     if reachable_by_others && api_key.is_none() {
         eprintln!("smallm: warning: other machines can reach this server and no --api-key is set");
     }
+    // This comes before anything is read from the model.
+    let checking = || WATCH.begin(Work::Loading, "the checksums of the model".to_string());
+    let weights = match args.get("check-weights") {
+        Some(path) => {
+            let _loading = checking();
+            Some(Weights::verify(Path::new(path))?)
+        }
+        None => None,
+    };
     let open = Box::new(move |name: &str| open(name, &args));
     let hub = Hub::new(list, open, most, api_key);
     // A model that was asked for is loaded now, so that a fault in it shows.
-    if given {
+    if given || weights.is_some() {
         hub.model(Some(&first))?;
+    }
+    if let Some(weights) = weights {
+        let _loading = checking();
+        keep_whole(weights.watch(open_files())?);
     }
     if count > 1 {
         eprintln!("{count} models, loaded when a request wants them, {most} at a time");
@@ -178,6 +204,24 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
 
     Arc::new(hub).run(listener);
     Ok(())
+}
+
+/// Looks at the model once a minute from now on. When a bit of it has flipped,
+/// the program ends, and whatever starts it again gets one that is whole.
+fn keep_whole(integrity: Integrity) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(CHECK_EVERY);
+            if !integrity.holds() {
+                eprintln!(
+                    "smallm: a bit of the model has flipped in memory. It is read from the drive \
+                     again when the server is started again"
+                );
+                WATCH.stopping();
+                term::leave(AGAIN)
+            }
+        }
+    });
 }
 
 /// The name that clients know the model at `path` by.

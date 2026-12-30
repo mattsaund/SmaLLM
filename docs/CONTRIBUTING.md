@@ -87,6 +87,7 @@ SmaLLM/
 │   │   ├── reader.rs        bounds-checked little-endian cursor
 │   │   ├── fold.rs          weights stored times a Hadamard matrix, and their inputs
 │   │   ├── split.rs         the names of models in several files
+│   │   ├── integrity.rs     tells whether a bit of a model has flipped in memory
 │   │   └── mmap.rs          memory maps the files on each system
 │   ├── tensor/              weight formats
 │   │   ├── mod.rs           the list of element types and their sizes
@@ -426,7 +427,8 @@ SmaLLM/
 │       │   ├── sum.rs       says what the results have to be, once they are done
 │       │   ├── lock.rs      keeps two programs from working on the same job
 │       │   └── tests.rs     jobs broken off at every kind of moment
-│       ├── crc32.rs         the checksum of a job's results
+│       ├── crc32.rs         the checksum of a job's results, and of a model
+│       ├── weights.rs       finds a bit of the model that has flipped
 │       ├── watch/           tells whether the work gets anywhere
 │       │   ├── mod.rs       the pieces of work, and who is stuck
 │       │   └── notify.rs    messages to systemd, or whatever else watches

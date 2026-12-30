@@ -13,11 +13,13 @@
 //! of the tensors. They are read as if they were one.
 
 mod fold;
+mod integrity;
 mod mmap;
 mod reader;
 mod split;
 
 pub use fold::Fold;
+pub use integrity::{Integrity, open_files, sums_of_blocks};
 pub use mmap::Mapping;
 pub use split::{Part, parts};
 
@@ -399,7 +401,12 @@ impl Gguf {
     /// model is split over (`name-00001-of-00004.gguf`), the others are
     /// opened with it.
     pub fn open(path: impl AsRef<Path>) -> Result<Gguf> {
-        let path = path.as_ref();
+        let file = Gguf::open_with_parts(path.as_ref())?;
+        integrity::has_opened(&file.map);
+        Ok(file)
+    }
+
+    fn open_with_parts(path: &Path) -> Result<Gguf> {
         let file = Gguf::parse_files(Arc::new(Mapping::open(path)?))?;
         let count = file.get_usize("split.count").unwrap_or(1);
         if count <= 1 {

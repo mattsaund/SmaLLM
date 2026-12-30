@@ -11,8 +11,10 @@
 
 use std::fs::File;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::Result;
 use crate::pulse;
@@ -27,7 +29,15 @@ pub struct Mapping {
     len: usize,
     /// Where each file is. What lies between two of them is not to be read.
     files: Vec<Range<usize>>,
+    /// What they are called. Bytes that were in memory already have no name.
+    paths: Vec<PathBuf>,
     backing: Backing,
+    /// The files themselves, to say what the system may drop of them.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    opened: Vec<File>,
+    /// Whether the pages are kept in memory, see [`lock`](Self::lock).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    is_locked: AtomicBool,
 }
 
 /// What keeps the bytes alive, and how to release them.
@@ -75,10 +85,12 @@ impl Mapping {
             files.push(start..end);
             opened.push(file);
         }
-        if files.iter().any(|file| file.is_empty()) {
-            return Mapping::read_files(opened, files);
-        }
-        Mapping::map_files(opened, files)
+        let mut mapping = match files.iter().any(|file| file.is_empty()) {
+            true => Mapping::read_files(opened, files),
+            false => Mapping::map_files(opened, files),
+        }?;
+        mapping.paths = paths.iter().map(|path| path.as_ref().into()).collect();
+        Ok(mapping)
     }
 
     /// Wraps bytes that are already in memory.
@@ -88,7 +100,12 @@ impl Mapping {
             ptr: bytes.as_ptr(),
             len: bytes.len(),
             files: vec![whole],
+            paths: Vec::new(),
             backing: Backing::Heap(bytes),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            opened: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            is_locked: AtomicBool::new(false),
         }
     }
 
@@ -106,6 +123,11 @@ impl Mapping {
     /// Where each file is, in order.
     pub fn files(&self) -> &[Range<usize>] {
         &self.files
+    }
+
+    /// What each file is called, as it was opened.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
     }
 
     /// Size of the mapping in bytes: of the file, or of all of them with
@@ -142,15 +164,24 @@ impl Mapping {
             // kept.
             if unsafe { sys::mlock(self.ptr.add(piece.start).cast(), piece.len()) } != 0 {
                 let error = std::io::Error::last_os_error();
-                for piece in self.pieces().take(index) {
-                    // SAFETY: as above.
-                    unsafe { sys::munlock(self.ptr.add(piece.start).cast(), piece.len()) };
-                }
+                self.unlock(index);
                 return Err(error);
             }
             pulse::beat();
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        self.is_locked.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Lets the system drop the first `count` pieces again.
+    #[cfg(unix)]
+    fn unlock(&self, count: usize) {
+        for piece in self.pieces().take(count) {
+            // SAFETY: the range is this mapping's own. Unlocking only changes
+            // how pages are kept.
+            unsafe { sys::munlock(self.ptr.add(piece.start).cast(), piece.len()) };
+        }
     }
 
     /// The files in pieces that a slow drive reads in less than a second. Each
@@ -282,6 +313,43 @@ impl Mapping {
     #[cfg(not(unix))]
     pub fn forget(&self) {}
 
+    /// Has the system drop what it holds of the files in memory, so that they
+    /// are read from the drive again. This is for pages that were damaged in
+    /// memory. Those that another program uses as well stay, and so may some
+    /// that another thread reads at this time.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn read_again(&self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if !self.is_mapped() {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        // Pages that are locked, or that this program sees, are not dropped.
+        let is_locked = self.is_locked.swap(false, Ordering::Relaxed);
+        if is_locked {
+            self.unlock(usize::MAX);
+        }
+        self.forget();
+        for file in &self.opened {
+            // SAFETY: advice about all of an open file, which changes nothing in
+            // it. This call returns what went wrong.
+            let error =
+                unsafe { sys::posix_fadvise(file.as_raw_fd(), 0, 0, sys::POSIX_FADV_DONTNEED) };
+            if error != 0 {
+                return Err(std::io::Error::from_raw_os_error(error));
+            }
+        }
+        match is_locked {
+            true => self.lock(),
+            false => Ok(()),
+        }
+    }
+
+    /// Other systems have no way to do this that is known to work.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn read_again(&self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     /// Maps `files` at their places. The first one is mapped over the whole
     /// range, which reserves the addresses, and the others over it.
     #[cfg(unix)]
@@ -301,11 +369,17 @@ impl Mapping {
             // Some filesystems cannot be mapped. Reading still works there.
             return Mapping::read_files(opened, files);
         }
-        let mapping = Mapping {
+        #[allow(unused_mut)]
+        let mut mapping = Mapping {
             ptr: ptr as *const u8,
             len,
             files,
+            paths: Vec::new(),
             backing: Backing::Mapped,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            opened: Vec::new(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            is_locked: AtomicBool::new(false),
         };
         for (place, file) in mapping.files.iter().zip(&opened).skip(1) {
             // SAFETY: the place lies within the mapping above.
@@ -315,6 +389,10 @@ impl Mapping {
                 drop(mapping);
                 return Mapping::read_files(opened, files);
             }
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            mapping.opened = opened;
         }
         Ok(mapping)
     }
@@ -331,6 +409,7 @@ impl Mapping {
                 ptr: std::ptr::null(),
                 len,
                 files: Vec::new(),
+                paths: Vec::new(),
                 backing: Backing::Mapped,
             };
             if files.len() > 1 {
@@ -458,6 +537,8 @@ mod sys {
     pub const MADV_DONTNEED: c_int = if cfg!(target_os = "haiku") { 5 } else { 4 };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const MADV_WILLNEED: c_int = 3;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub const POSIX_FADV_DONTNEED: c_int = 4;
 
     /// `off_t`. It is 32 bits wide only on 32-bit systems whose C library
     /// predates large file support by default.
@@ -485,6 +566,8 @@ mod sys {
         pub fn mlock(addr: *const c_void, len: usize) -> c_int;
         pub fn munlock(addr: *const c_void, len: usize) -> c_int;
         pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub fn posix_fadvise(fd: c_int, offset: Offset, len: Offset, advice: c_int) -> c_int;
     }
 }
 

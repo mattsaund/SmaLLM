@@ -311,6 +311,9 @@ Have the model read what is after a gap in code before what is ahead of it, as s
 \fB\-\-stall\-limit\fR \fIvalue\fR
 End the program with status 75 once nothing has moved for this many seconds, so that whatever started it can start it again (default: never)
 .TP
+\fB\-\-check\-weights\fR \fIvalue\fR
+A file with the checksums of the model's files, as 'cksum \-a crc32b' prints them. It is made from what is on the drive if it is not there. The model is held against it at the start, and then checked in memory, so that nothing counts that was made with a bit of it flipped. This is for computers whose memory does not correct errors, and for models on the CPU
+.TP
 \fB\-\-pooling\fR \fIvalue\fR
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
 .TP
@@ -524,6 +527,9 @@ How many times in a row the program may end in the middle of a request, with not
 .TP
 \fB\-\-sum\fR \fIvalue\fR
 A file that says what the results have to be, once every request has its own: their CRC\-32 and size as they were made, not as they are read back. 'cksum \-a crc32b' prints the same line for results that are whole
+.TP
+\fB\-\-check\-weights\fR \fIvalue\fR
+A file with the checksums of the model's files, as 'cksum \-a crc32b' prints them. It is made from what is on the drive if it is not there. The model is held against it at the start, and then checked in memory, so that nothing counts that was made with a bit of it flipped. This is for computers whose memory does not correct errors, and for models on the CPU
 .TP
 \fB\-\-stall\-limit\fR \fIvalue\fR
 End the program with status 75 once nothing has moved for this many seconds, so that whatever started it can start it again (default: never)

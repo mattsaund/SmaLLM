@@ -561,11 +561,19 @@ pub fn places(session: &Session) -> Option<String> {
     (!places.is_empty()).then(|| places.join(", "))
 }
 
-/// Reads `--device`.
+/// Reads `--device`. A model that is to be checked runs on the CPU, since only
+/// what is in the computer's own memory can be.
 fn device_option(args: &Args) -> Result<DeviceChoice, String> {
+    let is_checked = args.has("check-weights");
     let numbers = match args.get("device") {
+        None | Some("auto") if is_checked => return Ok(DeviceChoice::Cpu),
         None | Some("auto") => return Ok(DeviceChoice::Auto),
         Some("cpu") => return Ok(DeviceChoice::Cpu),
+        Some(_) if is_checked => {
+            return Err(
+                "--check-weights is for models on the CPU, and --device names a GPU".into(),
+            );
+        }
         Some(numbers) => numbers,
     };
     let devices = smallm::gpu::devices();

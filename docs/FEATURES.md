@@ -557,7 +557,7 @@ The status that the program ends with says what to do next:
 |---|---|
 | 0 | Every request has its result |
 | 1 | It cannot work like this: a wrong option, a missing file, the results of another job |
-| 75 | It failed and may work the next time: a full drive, for example, a result that was damaged after it was made, or nothing that moved for as long as `--stall-limit` says |
+| 75 | It failed and may work the next time: a full drive, for example, a bit that has flipped, or nothing that moved for as long as `--stall-limit` says |
 | 129, 130, 143 | It was stopped by SIGHUP, Ctrl+C or SIGTERM, with everything saved |
 | Any other, or a signal | A crash. The same command goes on |
 
@@ -634,3 +634,34 @@ echo 0 | sudo tee /sys/devices/system/cpu/cpu3/online  # one less for all
 The answers stay the same to the bit, and the threads come back with the cores. In
 programs of your own `smallm::threads::limit` does it on every system, and
 `smallm_limit_threads` in C.
+
+## Memory that flips a bit
+
+Memory without error correction (ECC) changes a bit now and then. Radiation does
+it, and so does a weak supply. The model is most of what is in memory, and with a
+wrong weight it still writes fluent text. The damaged page belongs to the file cache
+of the system, so the next program gets it as well. This finds it:
+
+```sh
+smallm batch model.gguf requests.jsonl results.jsonl --check-weights model.sum
+smallm serve model.gguf --check-weights model.sum
+```
+
+`model.sum` has the checksums of the model's files, as `cksum -a crc32b` prints
+them. If it is not there, the first run makes it, from what is on the drive.
+
+- **At each start** the files are held against it, before anything is read from
+  them. One that does not fit is read from the drive again.
+- **A job** checks the model before it saves, but spends no more than 2 percent of
+  the time on that. Only what was made before a check counts. The rest is made
+  again if a bit has flipped, or if the job is broken off.
+- **A server** checks it once a minute.
+
+When a bit has flipped, the program ends with status 75, and the next start puts it
+right. A check of 1.1 GB takes 40 milliseconds on four efficiency cores of an
+i7-14700K.
+
+This is for models on the CPU. What a graphics card has in its own memory is not
+checked, and neither are contexts and LoRA adapters. Only Linux and Android can drop
+a damaged page. On other systems the bit is noticed too, but the computer has to be
+started again to be rid of it.

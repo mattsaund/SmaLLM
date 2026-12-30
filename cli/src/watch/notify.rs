@@ -54,7 +54,7 @@ mod sys {
             let to = match name.as_bytes() {
                 [b'/', ..] => SocketAddr::from_pathname(name)?,
                 [b'@', name @ ..] => without_a_file(name)?,
-                _ => return Err(unknown("it is neither a path nor a name after @")),
+                _ => return Err(unknown("it has to begin with / or @")),
             };
             let socket = UnixDatagram::unbound()?;
             socket.set_nonblocking(true)?;

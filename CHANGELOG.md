@@ -12,6 +12,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   for that is a few kilobytes every five seconds. A result that was damaged
   meanwhile, by a flipped bit say, is found by its checksum and made again, and
   `--sum FILE` says what the results have to be in the end.
+- **A bit of the model that flips in memory is found** by jobs and servers with
+  `--check-weights model.sum`, on computers whose memory does not correct errors. A
+  model with a wrong weight still writes fluent text, and it would stay in memory for
+  the next program too. Here the program ends with status 75, the next start reads
+  the model from the drive again, and a job makes again what was made since the last
+  check. A check of 1.1 GB takes 40 milliseconds.
 - **A server that hangs is told from one that takes long.** `/health` has a count
   that moves while anything is computed, also while a long prompt is read or a
   model loads, and turns to 503 when nothing has moved for a minute. systemd

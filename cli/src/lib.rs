@@ -12,7 +12,8 @@
 //! | `term.rs`     | Signals, and what the terminal can show.           |
 //! | `screen.rs`   | A scrolling log with one progress bar under it.    |
 //! | `sha256.rs`   | Checks that a download arrived intact.             |
-//! | `crc32.rs`    | The checksum of a job's results.                   |
+//! | `crc32.rs`    | The checksum of a job's results, and of a model.   |
+//! | `weights.rs`  | Finds a bit of the model that has flipped.         |
 //! | `config.rs`   | The settings file, `smallm.conf`.                  |
 
 mod args;
@@ -27,6 +28,7 @@ mod server;
 mod sha256;
 mod term;
 mod watch;
+mod weights;
 
 use std::ffi::OsString;
 use std::process::ExitCode;

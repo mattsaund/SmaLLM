@@ -14,12 +14,18 @@
 //! is made, which the journal keeps until the job is done. Each is held against
 //! its own when a job goes on, and once more before it ends. A result that is
 //! damaged is made again. Good ones after it wait in the journal until then.
+//!
+//! The model is much larger, and with a flipped bit it goes on to write fluent
+//! text. So it may be checked as well ([`Book::guard`]), before what was made is
+//! saved. The journal says up to where that went well. What comes after that is
+//! made again when the program ends for whatever reason.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use smallm::{files, pulse};
 
@@ -76,7 +82,23 @@ pub struct Book {
     at_work: Vec<AtWork>,
     /// What earlier runs left of requests that are still to be begun.
     pasts: BTreeMap<usize, Past>,
+    /// How to check the model, if what is made counts only after that.
+    guard: Option<Guard>,
 }
+
+/// Tells whether the model is whole in memory.
+pub type IsWhole = Box<dyn Fn() -> bool + Send>;
+
+struct Guard {
+    is_whole: IsWhole,
+    /// When the last check ended, and how long it took.
+    checked: Instant,
+    took: Duration,
+}
+
+/// A check takes as long as a token of a large model. The next one waits for this
+/// many times as long, so that they take 2 percent of the time at most.
+const REST: u32 = 50;
 
 /// Where the journal of the job with these results is.
 pub fn journal_of(results: &Path) -> PathBuf {
@@ -129,14 +151,19 @@ impl Book {
             None => look_over(&results, lines, said, &name)?,
         };
         let Notes {
-            head, mut pasts, ..
+            mut head,
+            mut pasts,
+            ..
         } = notes.unwrap_or_else(|| Notes {
             head: Head {
                 job: plan.job.clone(),
                 time: plan.time,
+                checks: plan.checks,
             },
             ..Notes::default()
         });
+        // What the last run left counts, whichever way it was kept.
+        head.checks = plan.checks;
         for (number, result) in later {
             pasts.entry(number).or_default().result = Some(result);
         }
@@ -172,9 +199,35 @@ impl Book {
             waiting,
             at_work: Vec::new(),
             pasts,
+            guard: None,
         };
         book.catch_up().map_err(system)?;
         Ok(book)
+    }
+
+    /// Has `is_whole` check the model from now on. It is whole at this time.
+    pub fn guard(&mut self, is_whole: IsWhole) {
+        self.guard = Some(Guard {
+            is_whole,
+            checked: Instant::now(),
+            took: Duration::ZERO,
+        });
+    }
+
+    /// Checks the model. All that the journal says counts from then on.
+    fn check_model(&mut self) -> io::Result<()> {
+        let Some(guard) = &mut self.guard else {
+            return Ok(());
+        };
+        let begun = Instant::now();
+        if !(guard.is_whole)() {
+            return Err(io::Error::other(
+                "a bit of the model has flipped in memory. What was made since the last check \
+                 does not count",
+            ));
+        }
+        (guard.checked, guard.took) = (Instant::now(), begun.elapsed());
+        self.journal.whole()
     }
 
     /// When the job began, in seconds since 1970.
@@ -255,9 +308,21 @@ impl Book {
 
     /// Brings all there is to the drive: the results, and the tokens of the
     /// answers that are being written.
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.sync_results()?;
+        self.note_news()?;
+        self.journal.sync()
+    }
+
+    /// The same, and has all of it count, for which the model may have to be
+    /// checked. Where it was not long ago, that is left to the next time.
     pub fn keep(&mut self) -> io::Result<()> {
         self.sync_results()?;
         self.note_news()?;
+        let is_time = |guard: &Guard| guard.checked.elapsed() >= guard.took * REST;
+        if self.journal.is_doubtful() && self.guard.as_ref().is_some_and(is_time) {
+            self.check_model()?;
+        }
         self.journal.sync()
     }
 
@@ -265,6 +330,9 @@ impl Book {
     pub fn stop(&mut self, status: u8) -> io::Result<()> {
         self.sync_results()?;
         self.note_news()?;
+        if self.journal.is_doubtful() {
+            self.check_model()?;
+        }
         self.journal.stopped(status)?;
         self.journal.sync()
     }
@@ -323,6 +391,7 @@ impl Book {
             };
             pasts.insert(work.number, past);
         }
+        self.check_model()?;
         self.journal = Journal::write(&self.journal_path, &self.head, &self.done, &pasts)?;
         for work in &self.at_work {
             self.journal.begun(work.number)?;
@@ -339,12 +408,12 @@ impl Book {
     /// Ends the job, whose requests all have their results.
     pub fn close(&mut self) -> Result<(), Failure> {
         let system = |what: &str, error: io::Error| Failure::of_system(what, &error);
-        let synced = self.sync_results();
+        let synced = self.sync_results().and_then(|()| self.check_model());
         synced.map_err(|error| system(&self.name, error))?;
         let damaged = self.read_back();
         if let Some(number) = damaged.map_err(|error| system(&self.name, error))? {
             // The journal knows what the results have to be, and stays.
-            self.keep().map_err(|error| system(&self.name, error))?;
+            self.sync().map_err(|error| system(&self.name, error))?;
             return Err(Failure::later(format!(
                 "{}: the result of request {} was damaged after it was made. The same command \
                  makes it again",

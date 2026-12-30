@@ -35,14 +35,12 @@ pub fn read(path: &Path, name: &str) -> Result<Option<Sum>, Failure> {
         _ => Vec::new(),
     };
     let text = String::from_utf8_lossy(&text);
-    let mut parts = text.trim_end_matches('\n').splitn(3, ' ');
-    let crc = parts.next().and_then(|part| part.parse().ok());
-    let bytes = parts.next().and_then(|part| part.parse().ok());
-    match (crc, bytes, parts.next()) {
-        (Some(crc), Some(bytes), Some(of)) => Ok((of == name).then_some(Sum { crc, bytes })),
-        // One bit is enough to make a digit something else.
-        (_, _, Some(of)) if of == name => Ok(None),
-        _ => Err(Failure::never(format!(
+    // One bit is enough to make a digit something else.
+    let is_ours = || text.trim_end_matches('\n').splitn(3, ' ').nth(2) == Some(name);
+    match Sum::read(&text) {
+        Some((sum, of)) => Ok((of == name).then_some(sum)),
+        None if is_ours() => Ok(None),
+        None => Err(Failure::never(format!(
             "{shown} is there already, and is no checksum of results"
         ))),
     }
@@ -50,7 +48,7 @@ pub fn read(path: &Path, name: &str) -> Result<Option<Sum>, Failure> {
 
 /// Says at `path` that the results called `name` have to have this checksum.
 pub fn write(path: &Path, name: &str, sum: Sum) -> Result<(), Failure> {
-    let line = format!("{} {} {name}\n", sum.crc, sum.bytes);
+    let line = sum.line(name);
     let written = files::replace(path, &mut |out| Ok(out.write_all(line.as_bytes())?));
     match written {
         Ok(_) => Ok(()),

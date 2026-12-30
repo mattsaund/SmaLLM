@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use smallm::gguf::open_files;
 use smallm::pulse;
 
 use super::embed::POOLING;
@@ -21,6 +22,7 @@ use crate::failure::{AGAIN, Failure};
 use crate::server::http::{InJob, Request};
 use crate::sha256::Sha256;
 use crate::watch::{Kind, STALL_LIMIT, WATCH, stall_limit};
+use crate::weights::{CHECK_WEIGHTS, Weights};
 use crate::{models, term};
 
 /// Seconds between two saves when the command line does not say.
@@ -32,7 +34,7 @@ const LAST_SAVE: Duration = Duration::from_secs(2);
 /// How many times a request may get nowhere when the command line does not say.
 const TRIES: usize = 3;
 
-const SPECS: [Spec; 7] = [
+const SPECS: [Spec; 8] = [
     value(
         "parallel",
         None,
@@ -56,6 +58,7 @@ const SPECS: [Spec; 7] = [
          CRC-32 and size as they were made, not as they are read back. 'cksum -a crc32b' prints \
          the same line for results that are whole",
     ),
+    CHECK_WEIGHTS,
     STALL_LIMIT,
     POOLING,
     MMPROJ,
@@ -63,7 +66,7 @@ const SPECS: [Spec; 7] = [
 
 /// Options that change how fast the answers come and not what they are. The
 /// others belong to the job.
-const HARMLESS: [&str; 13] = [
+const HARMLESS: [&str; 14] = [
     "threads",
     "threads-batch",
     "cpus",
@@ -76,6 +79,7 @@ const HARMLESS: [&str; 13] = [
     "save-every",
     "tries",
     "sum",
+    "check-weights",
     "stall-limit",
 ];
 
@@ -114,8 +118,9 @@ pub fn help() -> String {
          command goes on too:\n\n\
          \x20 0    every request has its result\n\
          \x20 1    it cannot work: a wrong option, a missing file, another job's results\n\
-         \x20 75   it failed and may work the next time: a full drive, for example, or\n\
-         \x20      nothing that moved for as long as --stall-limit says\n\
+         \x20 75   it failed and may work the next time: a full drive, for example, a\n\
+         \x20      bit that has flipped, or nothing that moved for as long as\n\
+         \x20      --stall-limit says\n\
          \x20 129  stopped by SIGHUP, with all there is saved, as with the next two\n\
          \x20 130  stopped by Ctrl+C\n\
          \x20 143  stopped by SIGTERM\n\n\
@@ -155,6 +160,11 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let model = models::resolve(name).map_err(Failure::never)?;
     let id = serve::id_of(&model);
     let loading = WATCH.begin(Kind::Loading, format!("loading {id}"));
+    // This comes before anything is read from the model.
+    let weights = match args.get("check-weights") {
+        Some(path) => Some(Weights::verify(Path::new(path))?),
+        None => None,
+    };
     let plan = Plan {
         requests: PathBuf::from(requests),
         results: PathBuf::from(results),
@@ -166,6 +176,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         save_every: Duration::from_secs_f64(save_every),
         tries: number(&args, "tries")?.unwrap_or(TRIES).max(1),
         sum: args.get("sum").map(PathBuf::from),
+        checks: weights.is_some(),
     };
     term::before_the_end(|status| {
         WATCH.stopping();
@@ -176,7 +187,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     });
 
     // Whether there is anything to do shows before the model is loaded.
-    let Some(opened) = batch::open(&plan)? else {
+    let Some(mut opened) = batch::open(&plan)? else {
         eprintln!("all requests have their results");
         return Ok(());
     };
@@ -190,6 +201,10 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let loaded = load_model(name, &args)?;
     let mut server = serve::open_model(&loaded.model, name, &args, true)?;
     server.model_id = id;
+    if let Some(weights) = weights {
+        let integrity = weights.watch(open_files())?;
+        opened.guard(Box::new(move || integrity.holds()));
+    }
     drop(loading);
     WATCH.ready();
     let embeds = server.embedder.is_some();

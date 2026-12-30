@@ -883,6 +883,32 @@ checksum of the whole file (`--sum`) is put together from those of its lines
 `batch/tests.rs` cuts both files at many places, flips bits in every line of them,
 and compares the results.
 
+### A bit that flips in the model
+
+On the CPU the weights are used where the system has the file in its cache, so a
+page with a flipped bit is there for every program until it is dropped. With
+`--check-weights` it is found by two kinds of checksum:
+
+- **CRC-32 at the start** (`cli/src/weights.rs`), against a file that the user can
+  make or check with other programs. What does not fit is dropped from the cache and
+  read again, before the model is opened. No thread uses the pages at that time, and
+  a damaged header does no harm.
+- **A sum of words while the program works** (`gguf/integrity.rs`), against what it
+  was at the start. For each eighth 64-bit word it has their sum, and the sum of what
+  that was after each one. The compiler makes vector code of it that is as fast as
+  the memory: 29 GB/s on four efficiency cores of an i7-14700K, where XXH64 has 18.
+
+A check says that a bit has flipped since the last one, and not when. So the journal
+of a job gets a mark after each check that went well, and what stands below the last
+mark does not count. The next check waits 50 times as long as the last one took. A
+save in between brings everything to the drive, for the next check to confirm.
+
+The program does not repair itself. It ends, and all that has to be done is done in
+order at the next start, which has to work after a power cut anyway. In a test two
+bits were flipped in the file cache during each of six jobs with SmolLM2 135M. All
+were found, and the results were right. Without the check all jobs ended with status
+0 and wrong answers from the first flip on, also those that began after it.
+
 ### Telling a long computation from one that hangs
 
 Every parallel loop counts, and so does each wait for a GPU (`pulse.rs`). A loop
