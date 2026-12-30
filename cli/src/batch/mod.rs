@@ -6,6 +6,7 @@
 //! | `reply.rs`   | A response of the server as a line of results.          |
 //! | `journal.rs` | What is kept beside the results while the job runs.     |
 //! | `book.rs`    | The results and the journal, kept in step.              |
+//! | `sum.rs`     | Says what the results have to be, once they are done.   |
 //! | `lock.rs`    | Keeps two programs from working on the same job.        |
 //!
 //! A job may take hours or days, and what it runs on may freeze, be stopped or
@@ -21,7 +22,7 @@
 //!   next run takes them as guesses, up to 15 at a time, and checks them
 //!   (`generate/record.rs`). So one that broke off elsewhere, such as on a GPU,
 //!   may be gone on with too.
-//! - **What is kept is in order.** See `book.rs`.
+//! - **What is kept is in order, and is checked.** See `book.rs`.
 //!
 //! A request that ends the program each time it is begun, such as one that needs
 //! more memory than there is, would keep a job from ever being done. So
@@ -35,6 +36,7 @@ mod journal;
 mod lock;
 pub mod reply;
 pub mod request;
+mod sum;
 #[cfg(test)]
 mod tests;
 
@@ -78,6 +80,8 @@ pub struct Plan {
     pub save_every: Duration,
     /// How many times in a row a request may get nowhere.
     pub tries: usize,
+    /// The file that says in the end what the results have to be.
+    pub sum: Option<PathBuf>,
 }
 
 /// Answers a request. Gives its line of results, and whether that is an answer
@@ -156,20 +160,23 @@ fn give_up(what: &str, error: &io::Error) -> ! {
 /// Opens the job of `plan`, or goes on with it. `None` if all of it is done
 /// already.
 pub fn open(plan: &Plan) -> Result<Option<Opened>, Failure> {
-    let count = {
-        let mut lines = Lines::open(&plan.requests, &plan.job)
-            .map_err(|error| Failure::of_system(&plan.requests.display().to_string(), &error))?;
-        lines
-            .count()
-            .map_err(|error| Failure::of_system("the requests", &error))?
+    let requests = || {
+        let lines = Lines::open(&plan.requests, &plan.job);
+        lines.map_err(|error| Failure::of_system(&plan.requests.display().to_string(), &error))
     };
-    let mut lines = Lines::open(&plan.requests, &plan.job)
-        .map_err(|error| Failure::of_system(&plan.requests.display().to_string(), &error))?;
-    let mut book = Book::open(&plan.results, &mut lines, &plan.job, plan.time)?;
+    let count = requests()?.count();
+    let count = count.map_err(|error| Failure::of_system("the requests", &error))?;
+    let mut lines = requests()?;
+    let mut book = Book::open(plan, &mut lines)?;
     if book.written() == count {
-        let closed = book.close();
-        closed.map_err(|error| Failure::of_system("the journal", &error))?;
+        book.close()?;
         return Ok(None);
+    }
+    book.reopen()?;
+    // Where a result in the middle has to be made again, those that have theirs
+    // are passed over.
+    if lines.so_far() != book.written() {
+        lines = requests()?;
     }
     Ok(Some(Opened { book, lines, count }))
 }
@@ -189,7 +196,7 @@ impl Opened {
 
     /// How many requests there are, and how many of them have their results.
     pub fn progress(&self) -> (usize, usize) {
-        (self.count, self.book.written())
+        (self.count, self.book.count())
     }
 
     /// Has `answer` answer what is left. `begun` is given the job first, for
@@ -247,8 +254,7 @@ impl Opened {
         });
         let _work = WATCH.begin(Kind::Request, "the end of the job".to_string());
         let mut state = job.state();
-        let closed = state.book.close();
-        closed.map_err(|error| Failure::of_system("the results", &error))?;
+        state.book.close()?;
         Ok(state.done)
     }
 }
@@ -321,6 +327,7 @@ impl State {
     fn fetch(&mut self, number: usize) -> Option<Line> {
         while self.next.back().is_none_or(|last| last.number < number) {
             match self.lines.read() {
+                Ok(Some(line)) if self.book.has(line.number) => {}
                 Ok(line) => self.next.push_back(line?),
                 Err(error) => give_up("the requests could not be read", &error),
             }

@@ -12,12 +12,14 @@
 //! | `term.rs`     | Signals, and what the terminal can show.           |
 //! | `screen.rs`   | A scrolling log with one progress bar under it.    |
 //! | `sha256.rs`   | Checks that a download arrived intact.             |
+//! | `crc32.rs`    | The checksum of a job's results.                   |
 //! | `config.rs`   | The settings file, `smallm.conf`.                  |
 
 mod args;
 mod batch;
 mod commands;
 mod config;
+mod crc32;
 mod failure;
 mod models;
 mod screen;

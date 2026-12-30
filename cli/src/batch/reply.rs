@@ -15,6 +15,16 @@ fn start_of(name: &str) -> String {
     format!("{{\"id\":\"batch_req_{name}\"")
 }
 
+/// Whether `line` begins as a result does, whatever request it is for.
+pub fn is_result(line: &[u8]) -> bool {
+    line.starts_with(b"{\"id\":\"batch_req_")
+}
+
+/// Whether `result`, which is whole, is that of the request of that name.
+pub fn starts_as(result: &str, name: &str) -> bool {
+    result.starts_with(&start_of(name))
+}
+
 /// Whether `result` is whole and the result of the request of that name.
 /// `None` for a line that is damaged.
 pub fn is_of(result: &str, name: &str) -> Option<bool> {
@@ -22,7 +32,7 @@ pub fn is_of(result: &str, name: &str) -> Option<bool> {
     // kept something from being written.
     let is_text = result.bytes().all(|byte| byte >= b' ');
     let whole = is_text && matches!(Json::parse(result), Ok(Json::Object(_)));
-    whole.then(|| result.starts_with(&start_of(name)))
+    whole.then(|| starts_as(result, name))
 }
 
 fn line(name: &str, custom_id: &Json, response: &Json, error: &Json) -> String {

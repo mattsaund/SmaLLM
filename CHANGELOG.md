@@ -9,7 +9,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   OpenAI's batch files, or a request on each line. It may be stopped, killed or
   lose its power at any time. The same command goes on in the middle of an answer,
   and the results are those of a job that ran through, to the byte. What it keeps
-  for that is a few kilobytes every five seconds.
+  for that is a few kilobytes every five seconds. A result that was damaged
+  meanwhile, by a flipped bit say, is found by its checksum and made again, and
+  `--sum FILE` says what the results have to be in the end.
 - **A server that hangs is told from one that takes long.** `/health` has a count
   that moves while anything is computed, also while a long prompt is read or a
   model loads, and turns to 503 when nothing has moved for a minute. systemd

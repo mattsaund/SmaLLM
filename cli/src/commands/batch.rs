@@ -32,7 +32,7 @@ const LAST_SAVE: Duration = Duration::from_secs(2);
 /// How many times a request may get nowhere when the command line does not say.
 const TRIES: usize = 3;
 
-const SPECS: [Spec; 6] = [
+const SPECS: [Spec; 7] = [
     value(
         "parallel",
         None,
@@ -49,6 +49,13 @@ const SPECS: [Spec; 6] = [
         "How many times in a row the program may end in the middle of a request, with nothing \
          more of its answer than before, until the request gets an error (default: 3)",
     ),
+    value(
+        "sum",
+        None,
+        "A file that says what the results have to be, once every request has its own: their \
+         CRC-32 and size as they were made, not as they are read back. 'cksum -a crc32b' prints \
+         the same line for results that are whole",
+    ),
     STALL_LIMIT,
     POOLING,
     MMPROJ,
@@ -56,7 +63,7 @@ const SPECS: [Spec; 6] = [
 
 /// Options that change how fast the answers come and not what they are. The
 /// others belong to the job.
-const HARMLESS: [&str; 12] = [
+const HARMLESS: [&str; 13] = [
     "threads",
     "threads-batch",
     "cpus",
@@ -68,6 +75,7 @@ const HARMLESS: [&str; 12] = [
     "model-draft",
     "save-every",
     "tries",
+    "sum",
     "stall-limit",
 ];
 
@@ -100,7 +108,8 @@ pub fn help() -> String {
          command then goes on where it was, in the middle of an answer too, and\n\
          the results are those of a job that was never broken off, to the byte.\n\
          The number of threads may be another one each time. Until the job is\n\
-         done, <results>.journal keeps what is not in the results yet.\n\n\
+         done, <results>.journal keeps what is not in the results yet, and a\n\
+         checksum of each result that is. One that was damaged is made again.\n\n\
          The program ends with one of these, or by a crash, after which the same\n\
          command goes on too:\n\n\
          \x20 0    every request has its result\n\
@@ -156,6 +165,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
             .unwrap_or(serve::PARALLEL),
         save_every: Duration::from_secs_f64(save_every),
         tries: number(&args, "tries")?.unwrap_or(TRIES).max(1),
+        sum: args.get("sum").map(PathBuf::from),
     };
     term::before_the_end(|status| {
         WATCH.stopping();

@@ -487,7 +487,7 @@ Answers a file of requests, a JSON object a line, into a file of results, in the
 .PP
 The urls are /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings, /v1/rerank and /v1/systemone. A request that cannot be answered gets an error for its result, and the job goes on.
 .PP
-The job may be stopped, killed or lose its power at any time. The same command then goes on where it was, in the middle of an answer too, and the results are those of a job that was never broken off, to the byte. The number of threads may be another one each time. Until the job is done, <results>.journal keeps what is not in the results yet.
+The job may be stopped, killed or lose its power at any time. The same command then goes on where it was, in the middle of an answer too, and the results are those of a job that was never broken off, to the byte. The number of threads may be another one each time. Until the job is done, <results>.journal keeps what is not in the results yet, and a checksum of each result that is. One that was damaged is made again.
 .PP
 The program ends with one of these, or by a crash, after which the same command goes on too:
 .TP
@@ -521,6 +521,9 @@ Seconds between two saves, which is the most that a break can take back (default
 .TP
 \fB\-\-tries\fR \fIvalue\fR
 How many times in a row the program may end in the middle of a request, with nothing more of its answer than before, until the request gets an error (default: 3)
+.TP
+\fB\-\-sum\fR \fIvalue\fR
+A file that says what the results have to be, once every request has its own: their CRC\-32 and size as they were made, not as they are read back. 'cksum \-a crc32b' prints the same line for results that are whole
 .TP
 \fB\-\-stall\-limit\fR \fIvalue\fR
 End the program with status 75 once nothing has moved for this many seconds, so that whatever started it can start it again (default: never)

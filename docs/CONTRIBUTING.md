@@ -423,8 +423,10 @@ SmaLLM/
 │       │   ├── reply.rs     a response of the server as a line of results
 │       │   ├── book.rs      the results and the journal, kept in step
 │       │   ├── journal.rs   what is kept beside the results while a job runs
+│       │   ├── sum.rs       says what the results have to be, once they are done
 │       │   ├── lock.rs      keeps two programs from working on the same job
 │       │   └── tests.rs     jobs broken off at every kind of moment
+│       ├── crc32.rs         the checksum of a job's results
 │       ├── watch/           tells whether the work gets anywhere
 │       │   ├── mod.rs       the pieces of work, and who is stuck
 │       │   └── notify.rs    messages to systemd, or whatever else watches

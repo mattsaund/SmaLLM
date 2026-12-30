@@ -869,9 +869,19 @@ The result is the same to the byte, because of three more rules:
   model and the settings.
 - **The files on the drive always fit together.** Results are written in order, so
   the file is at any time the beginning of what it will be. What is not in it yet is
-  in a journal, whose lines have checksums, and which ends at the first damaged one.
+  in a journal. Each line of that has a checksum and stands for itself, so a damaged
+  one costs what it says and no more.
 
-`batch/tests.rs` cuts both files at many places and compares the results.
+A bit may flip in all the hours that a job takes, and an answer with another letter
+in it looks as good as before. So a result gets a CRC-32 as soon as it is made, and
+the journal keeps those of the results in the file until the job is done. The file is
+held against them when a job goes on and before it ends. A result that does not fit
+is made again, and the good ones after it wait in the journal until then. The
+checksum of the whole file (`--sum`) is put together from those of its lines
+(`crc32.rs`), so nothing that was read back is in it.
+
+`batch/tests.rs` cuts both files at many places, flips bits in every line of them,
+and compares the results.
 
 ### Telling a long computation from one that hangs
 

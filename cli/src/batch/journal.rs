@@ -5,16 +5,18 @@
 //!
 //! | Entry                                            | What it says                             |
 //! |--------------------------------------------------|------------------------------------------|
-//! | `{"job": J, "time": T}`                          | The first line: which job this is, and when it began. |
+//! | `{"job": J, "time": T}`                          | The first two lines, both the same: which job this is, and when it began. |
 //! | `{"begun": N}`                                   | Work on request N begins.                |
 //! | `{"request": N, "answer": A, "from": F, "tokens": [...]}` | The tokens of answer A from place F on. |
 //! | `{"result": N, "line": L}`                       | The result of request N, which waits for those before it. |
+//! | `{"done": N, "crc": C, "bytes": B}`              | The result of request N went into the file. This is the checksum of its line there. |
 //! | `{"stopped": S}`                                 | The program ended as it was asked to, with status S. |
 //! | `{"tried": N, "times": K}`                       | Request N was begun K times in a row and got nowhere. |
 //!
 //! Requests are counted from zero. A break leaves the last lines torn or
-//! missing. What comes after a line that is not whole says nothing, and is cut
-//! off.
+//! missing, and a bit may flip in any of them. A line that is not whole says
+//! nothing. The others go on counting, as each of them stands for itself. That
+//! is why the first line is there twice.
 //!
 //! The journal is written anew each time the program starts, and when it has
 //! grown too long, with what still counts.
@@ -28,6 +30,7 @@ use smallm::files;
 use smallm::json::Json;
 
 use super::request::digest;
+use crate::crc32::Sum;
 
 /// The longest journal, unless what counts in it is longer.
 const LONGEST: u64 = 4 << 20;
@@ -53,6 +56,16 @@ pub struct Head {
     pub time: u64,
 }
 
+/// All that a journal says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notes {
+    pub head: Head,
+    /// The checksums of the results that went into the file.
+    pub done: BTreeMap<usize, Sum>,
+    /// What there is of other requests, and of some of those as well.
+    pub pasts: BTreeMap<usize, Past>,
+}
+
 pub struct Journal {
     file: File,
     /// Its size, and the size from which on it is written anew.
@@ -66,6 +79,14 @@ pub struct Journal {
 fn line(entry: &Json) -> String {
     let text = entry.to_text();
     format!("{} {text}\n", digest(&[text.as_bytes()]))
+}
+
+/// The entry that a journal begins with.
+fn first_of(head: &Head) -> Json {
+    Json::object([
+        ("job", Json::string(&head.job)),
+        ("time", Json::Number(head.time as f64)),
+    ])
 }
 
 fn number(value: usize) -> Json {
@@ -83,27 +104,33 @@ fn tokens(request: usize, answer: usize, from: usize, tokens: &[u32]) -> Json {
     ])
 }
 
-/// What the journal in `text` says, as far as it is whole. `None` if not even
-/// its first line is.
-fn read(text: &[u8]) -> Option<(Head, BTreeMap<usize, Past>)> {
-    let mut entries = text
+/// What the lines of the journal in `text` say that are whole. `None` if none
+/// of them says which job it is.
+fn read(text: &[u8]) -> Option<Notes> {
+    let entries = text
         .split_inclusive(|&byte| byte == b'\n')
-        .map_while(|line| {
+        .filter_map(|line| {
             let line = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
             let (sum, text) = line.split_once(' ')?;
             (sum == digest(&[text.as_bytes()])).then(|| Json::parse(text).ok())?
         });
-    let first = entries.next()?;
-    let head = Head {
-        job: first.get("job")?.as_str()?.to_string(),
-        time: first.get("time")?.as_usize()? as u64,
-    };
+    let mut head = None;
+    let mut done = BTreeMap::new();
     let mut pasts: BTreeMap<usize, Past> = BTreeMap::new();
     // Those that were begun by a run of the program.
     let mut begun: Vec<usize> = Vec::new();
     for entry in entries {
         let of = |name: &str| entry.get(name).and_then(Json::as_usize);
-        if let Some(request) = of("begun") {
+        if let (Some(job), Some(time)) = (entry.get("job").and_then(Json::as_str), of("time")) {
+            head = Some(Head {
+                job: job.to_string(),
+                time: time as u64,
+            });
+        } else if let (Some(request), Some(crc), Some(bytes)) = (of("done"), of("crc"), of("bytes"))
+        {
+            let (crc, bytes) = (crc as u32, bytes as u64);
+            done.insert(request, Sum { crc, bytes });
+        } else if let Some(request) = of("begun") {
             pasts.entry(request).or_default().tries += 1;
             begun.push(request);
         } else if let (Some(request), Some(times)) = (of("tried"), of("times")) {
@@ -115,11 +142,15 @@ fn read(text: &[u8]) -> Option<(Head, BTreeMap<usize, Past>)> {
             if past.answers.len() <= answer {
                 past.answers.resize(answer + 1, Vec::new());
             }
-            let tokens = entry.get("tokens").and_then(Json::as_array)?;
-            let tokens = tokens.iter().filter_map(Json::as_usize);
+            let tokens = entry.get("tokens").and_then(Json::as_array);
+            let tokens = tokens.into_iter().flatten().filter_map(Json::as_usize);
             let written = &mut past.answers[answer];
-            written.truncate(from);
-            written.extend(tokens.map(|token| token as u32));
+            // Where the tokens before these were lost, the answer goes on from
+            // what there is of it.
+            if from <= written.len() {
+                written.truncate(from);
+                written.extend(tokens.map(|token| token as u32));
+            }
             past.tries = 0;
         } else if let (Some(request), Some(Json::String(line))) = (of("result"), entry.get("line"))
         {
@@ -134,12 +165,13 @@ fn read(text: &[u8]) -> Option<(Head, BTreeMap<usize, Past>)> {
             }
         }
     }
-    Some((head, pasts))
+    let head = head?;
+    Some(Notes { head, done, pasts })
 }
 
 impl Journal {
     /// What the journal at `path` says. `None` when there is none.
-    pub fn past(path: &Path) -> io::Result<Option<(Head, BTreeMap<usize, Past>)>> {
+    pub fn past(path: &Path) -> io::Result<Option<Notes>> {
         match std::fs::read(path) {
             Ok(text) => Ok(read(&text)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -147,15 +179,19 @@ impl Journal {
         }
     }
 
-    /// Writes a new journal at `path` which says `head` and `pasts`, in the
-    /// place of one that may be there.
-    pub fn write(path: &Path, head: &Head, pasts: &BTreeMap<usize, Past>) -> io::Result<Journal> {
+    /// Writes a new journal at `path` which says `head`, that the first requests
+    /// are `done`, and `pasts`, in the place of one that may be there.
+    pub fn write(
+        path: &Path,
+        head: &Head,
+        done: &[Sum],
+        pasts: &BTreeMap<usize, Past>,
+    ) -> io::Result<Journal> {
         let size = files::replace(path, &mut |out| {
-            let first = Json::object([
-                ("job", Json::string(&head.job)),
-                ("time", Json::Number(head.time as f64)),
-            ]);
-            out.write_all(line(&first).as_bytes())?;
+            out.write_all(line(&first_of(head)).repeat(2).as_bytes())?;
+            for (request, &sum) in done.iter().enumerate() {
+                out.write_all(line(&in_file(request, sum)).as_bytes())?;
+            }
             for (&request, past) in pasts {
                 if let Some(result) = &past.result {
                     out.write_all(line(&waiting(request, result)).as_bytes())?;
@@ -220,6 +256,12 @@ impl Journal {
         self.add(&waiting(request, result))
     }
 
+    /// Says that the result of `request` is in the file, as a line with this
+    /// checksum.
+    pub fn done(&mut self, request: usize, sum: Sum) -> io::Result<()> {
+        self.add(&in_file(request, sum))
+    }
+
     /// Says that the program ends as it was asked to.
     pub fn stopped(&mut self, status: u8) -> io::Result<()> {
         self.add(&Json::object([("stopped", number(usize::from(status)))]))
@@ -235,6 +277,14 @@ impl Journal {
     }
 }
 
+fn in_file(request: usize, sum: Sum) -> Json {
+    Json::object([
+        ("done", number(request)),
+        ("crc", Json::Number(f64::from(sum.crc))),
+        ("bytes", Json::Number(sum.bytes as f64)),
+    ])
+}
+
 fn waiting(request: usize, result: &str) -> Json {
     Json::object([("result", number(request)), ("line", Json::string(result))])
 }
@@ -244,7 +294,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_journal_is_read_as_far_as_it_is_whole() {
+    fn the_lines_of_a_journal_that_are_whole_count() {
         let folder = std::env::temp_dir().join(format!("smallm-journal-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("job");
@@ -253,15 +303,19 @@ mod tests {
             time: 1_798_000_000,
         };
         assert_eq!(Journal::past(&path).unwrap(), None);
-        let mut journal = Journal::write(&path, &head, &BTreeMap::new()).unwrap();
+        let sums = [Sum::of(b"one\n"), Sum::of(b"another\n")];
+        let mut journal = Journal::write(&path, &head, &sums[..1], &BTreeMap::new()).unwrap();
+        journal.done(1, sums[1]).unwrap();
         journal.begun(3).unwrap();
         journal.begun(4).unwrap();
         journal.wrote(3, 1, 0, &[7, 8, 9]).unwrap();
         journal.wrote(3, 1, 2, &[5]).unwrap();
         journal.result(5, "{\"id\":\"\u{e9}\\n\"}").unwrap();
         journal.sync().unwrap();
-        let (again, pasts) = Journal::past(&path).unwrap().unwrap();
-        assert_eq!(again, head);
+        let notes = Journal::past(&path).unwrap().unwrap();
+        assert_eq!(notes.head, head);
+        assert_eq!(notes.done, BTreeMap::from([(0, sums[0]), (1, sums[1])]));
+        let pasts = notes.pasts;
         let answers = vec![Vec::new(), vec![7, 8, 5]];
         assert_eq!(pasts[&3].answers, answers);
         assert_eq!((pasts[&3].tries, pasts[&4].tries), (0, 1));
@@ -270,12 +324,13 @@ mod tests {
 
         // Written anew, it says the same. A run that is stopped before a
         // request got anywhere does not count against it.
-        let mut journal = Journal::write(&path, &head, &pasts).unwrap();
-        assert_eq!(Journal::past(&path).unwrap().unwrap().1, pasts);
+        let mut journal = Journal::write(&path, &head, &sums, &pasts).unwrap();
+        let read_pasts = || Journal::past(&path).unwrap().unwrap().pasts;
+        assert_eq!(read_pasts(), pasts);
         journal.begun(4).unwrap();
-        assert_eq!(Journal::past(&path).unwrap().unwrap().1[&4].tries, 2);
+        assert_eq!(read_pasts()[&4].tries, 2);
         journal.stopped(143).unwrap();
-        assert_eq!(Journal::past(&path).unwrap().unwrap().1, pasts);
+        assert_eq!(read_pasts(), pasts);
 
         // Wherever it breaks off, what is before that counts.
         let whole = std::fs::read(&path).unwrap();
@@ -292,10 +347,27 @@ mod tests {
             let kept = lines.checked_sub(1).map(|last| ends[last]).unwrap_or(0);
             assert_eq!(read_so_far, read(&whole[..kept]));
         }
-        // One flipped bit ends it as well.
-        let mut flipped = whole.clone();
-        flipped[ends[1] + 30] ^= 4;
-        assert_eq!(read(&flipped), read(&whole[..ends[1]]));
+        // A flipped bit costs the line that it is in, and no other. Which job
+        // it is stands there twice.
+        let lines: Vec<&[u8]> = whole.split_inclusive(|&byte| byte == b'\n').collect();
+        for (number, line) in lines.iter().enumerate() {
+            let mut flipped = lines.concat();
+            let from: usize = lines[..number].iter().map(|line| line.len()).sum();
+            flipped[from + line.len() / 2] ^= 4;
+            let others = [&lines[..number], &lines[number + 1..]].concat().concat();
+            assert_eq!(read(&flipped), read(&others), "line {number}");
+            assert_eq!(read(&flipped).unwrap().head, head);
+        }
+        // Tokens that come after some that were lost are of no use.
+        let tokens_from = |from| line(&tokens(7, 0, from, &[from as u32; 2]));
+        let text = [
+            &line(&first_of(&head))[..],
+            &tokens_from(0),
+            &tokens_from(4),
+        ]
+        .concat();
+        let notes = read(text.as_bytes()).unwrap();
+        assert_eq!(notes.pasts[&7].answers, [vec![0, 0]]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

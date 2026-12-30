@@ -1,5 +1,6 @@
 //! Jobs whose answers are made up, broken off at every kind of moment.
 
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::time::Duration;
 use super::book::journal_of;
 use super::request::Line;
 use super::{Done, Plan, open, reply};
+use crate::crc32::Sum;
 use crate::failure::Failure;
 use crate::server::http::InJob;
 use smallm::json::Json;
@@ -42,6 +44,7 @@ impl Folder {
             parallel: 3,
             save_every: Duration::from_millis(3),
             tries: 3,
+            sum: None,
         }
     }
 }
@@ -148,10 +151,12 @@ fn a_job_gives_a_result_for_each_request() {
         "{fewer:?}"
     );
     // A file that is no file of results is left alone.
-    std::fs::write(&plan.results, "my notes\n").unwrap();
-    let notes = run(&plan, &slowly).unwrap_err();
-    assert!(!notes.again && notes.message.contains("no file of results"));
-    assert_eq!(read(&plan.results), b"my notes\n");
+    for text in ["my notes\n", "my notes"] {
+        std::fs::write(&plan.results, text).unwrap();
+        let notes = run(&plan, &slowly).unwrap_err();
+        assert!(!notes.again && notes.message.contains("no file of results"));
+        assert_eq!(read(&plan.results), text.as_bytes());
+    }
 }
 
 /// What the drive had at some moment of a job: its results and its journal.
@@ -211,6 +216,206 @@ fn a_job_goes_on_from_any_moment() {
         std::fs::write(&plan.results, &results).unwrap();
         run(&plan, &|_| {}).unwrap();
         assert_eq!(read(&plan.results), whole);
+    }
+}
+
+/// Flips the lowest bit of the first digit after `from`, so that a line of JSON
+/// goes on being one.
+fn flip_digit(bytes: &mut [u8], from: usize) {
+    let digit = bytes[from..].iter().position(u8::is_ascii_digit).unwrap();
+    bytes[from + digit] ^= 1;
+}
+
+/// Where each line of `bytes` begins.
+fn starts(bytes: &[u8]) -> Vec<usize> {
+    let lines = bytes.split_inclusive(|&byte| byte == b'\n');
+    lines
+        .scan(0, |at, line| {
+            *at += line.len();
+            Some(*at - line.len())
+        })
+        .collect()
+}
+
+#[test]
+fn a_damaged_result_is_made_again_and_no_other() {
+    let folder = Folder::new("flipped");
+    let plan = folder.plan(60, "a");
+    let journal = journal_of(&plan.results);
+    // What the drive has in the middle of the job.
+    let middle: Mutex<Option<Moment>> = Mutex::new(None);
+    let look = |line: &Line| {
+        slowly(line);
+        let mut middle = middle.lock().unwrap();
+        if line.number >= 40 && middle.is_none() {
+            // The results first, so that the journal knows all of them.
+            let results = read(&plan.results);
+            *middle = Some((results, std::fs::read(&journal).ok()));
+        }
+    };
+    run(&plan, &look).unwrap();
+    let whole = read(&plan.results);
+    let (results, kept) = middle.into_inner().unwrap().unwrap();
+    let kept = kept.unwrap();
+    let lines = starts(&results);
+    assert!(lines.len() > 25, "{} results", lines.len());
+
+    // Which requests are answered when the job goes on from there.
+    let answered = |results: &[u8], kept: &[u8]| {
+        std::fs::write(&plan.results, results).unwrap();
+        std::fs::write(&journal, kept).unwrap();
+        let numbers = Mutex::new(Vec::new());
+        let answer = |line: &Line, job: &Arc<InJob>| {
+            numbers.lock().unwrap().push(line.number);
+            answer(line, job, &|_| {})
+        };
+        let opened = open(&plan).unwrap().unwrap();
+        opened.run(&plan, |_| {}, &answer).unwrap();
+        assert!(read(&plan.results) == whole && !journal.exists());
+        let mut numbers = numbers.into_inner().unwrap();
+        numbers.sort();
+        numbers
+    };
+    let left = answered(&results, &kept);
+    assert!(left.iter().all(|&number| number >= lines.len()), "{left:?}");
+
+    // One letter of an answer is another one, or the name of its request, how
+    // the line begins, or its end. One that had waited for others may be in the
+    // journal still.
+    let mut computed = 0;
+    for (number, &from) in lines.iter().enumerate() {
+        let end = lines.get(number + 1).map_or(results.len(), |&next| next) - 1;
+        let places = [(end - 40, 1), (from + 18, 1), (from, 32), (end, 4)];
+        let (at, bit) = places[number % 4];
+        let mut damaged = results.clone();
+        damaged[at] ^= bit;
+        let numbers = answered(&damaged, &kept);
+        let others: Vec<usize> = numbers.iter().copied().filter(|&n| n != number).collect();
+        assert_eq!(others, left, "request {number}");
+        computed += numbers.len() - others.len();
+    }
+    assert!(computed > lines.len() / 3, "{computed} made again");
+    // Two of them, one right after the other, and the last ones are gone.
+    let mut damaged = results.clone();
+    flip_digit(&mut damaged, lines[4] + 60);
+    flip_digit(&mut damaged, lines[5] + 60);
+    damaged.truncate(lines[20] + 9);
+    let numbers = answered(&damaged, &kept);
+    let gone = |&number: &usize| number == 4 || number == 5 || number >= 20;
+    assert!(numbers.iter().all(gone), "{numbers:?}");
+
+    // A flipped bit in the journal costs one result at most.
+    for (number, from) in starts(&kept).into_iter().enumerate() {
+        let mut damaged = kept.clone();
+        damaged[from + 25] ^= 2;
+        let numbers = answered(&results, &damaged);
+        assert!(
+            numbers.len() <= left.len() + 1,
+            "line {number}: {numbers:?}"
+        );
+    }
+}
+
+#[test]
+fn a_result_that_is_damaged_during_the_job_does_not_stay() {
+    let folder = Folder::new("meanwhile");
+    let plan = folder.plan(40, "a");
+    let damage = |line: &Line| {
+        slowly(line);
+        if line.number == 30 {
+            let mut results = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&plan.results)
+                .unwrap();
+            // In the time of the first result, which was made long before.
+            let at = String::from_utf8(read(&plan.results)).unwrap();
+            let at = at.find("\"seed\":").unwrap() + 7;
+            results.seek(SeekFrom::Start(at as u64)).unwrap();
+            results.write_all(b"0").unwrap();
+        }
+    };
+    let failure = run(&plan, &damage).unwrap_err();
+    assert!(
+        failure.again && failure.message.contains("request 1 was damaged"),
+        "{failure:?}"
+    );
+    let done = run(&plan, &slowly).unwrap().unwrap();
+    assert_eq!(done.answered, 1);
+    let results = read(&plan.results);
+    std::fs::remove_file(&plan.results).unwrap();
+    run(&plan, &slowly).unwrap();
+    assert!(results == read(&plan.results));
+}
+
+#[test]
+fn the_checksum_is_that_of_what_was_made() {
+    let folder = Folder::new("sum");
+    let sum = folder.0.join("results.sum");
+    let with = |plan: Plan| Plan {
+        sum: Some(sum.clone()),
+        ..plan
+    };
+    let plan = with(folder.plan(20, "a"));
+    let line = |results: &[u8]| {
+        let Sum { crc, bytes } = Sum::of(results);
+        format!("{crc} {bytes} {}\n", plan.results.display())
+    };
+    run(&plan, &slowly).unwrap();
+    let whole = read(&plan.results);
+    let said = || std::fs::read_to_string(&sum).unwrap();
+    assert_eq!(said(), line(&whole));
+    assert_eq!(run(&plan, &slowly).unwrap(), None);
+    assert_eq!(said(), line(&whole));
+
+    // It is not there while there is something left to do.
+    let more = with(folder.plan(30, "a"));
+    let gone = |_: &Line| assert!(!sum.exists());
+    let done = run(&more, &gone).unwrap().unwrap();
+    assert_eq!(done.answered, 10);
+    let longer = read(&plan.results);
+    assert!(longer.starts_with(&whole) && said() == line(&longer));
+
+    // Results that are not what it says are made again, all of them, since
+    // nobody knows which ones are good.
+    for place in [80, longer.len() / 2] {
+        let mut damaged = longer.clone();
+        flip_digit(&mut damaged, place);
+        std::fs::write(&plan.results, &damaged).unwrap();
+        let done = run(&more, &slowly).unwrap().unwrap();
+        assert_eq!(done.answered, 30);
+        assert!(read(&plan.results) == longer && said() == line(&longer));
+    }
+    // If it is damaged itself, or about other results, it says nothing.
+    let of_others = line(&whole).replace("results.jsonl", "others.jsonl");
+    for damaged in [line(&longer).replacen(' ', "x ", 1), of_others] {
+        std::fs::write(&sum, damaged).unwrap();
+        assert_eq!(run(&more, &slowly).unwrap(), None);
+        assert_eq!(said(), line(&longer));
+    }
+
+    // A file that is something else is left alone.
+    std::fs::write(&sum, "my notes\n").unwrap();
+    let notes = run(&more, &slowly).unwrap_err();
+    assert!(!notes.again && notes.message.contains("no checksum"));
+    assert_eq!(said(), "my notes\n");
+    // So are the files of the job itself, whatever they are called.
+    let folder_again = folder.0.join("..").join(folder.0.file_name().unwrap());
+    for name in ["results.jsonl", "requests.jsonl", "results.jsonl.journal"] {
+        for results in [Some(&longer), None] {
+            match results {
+                Some(results) => std::fs::write(&plan.results, results).unwrap(),
+                None => std::fs::remove_file(&plan.results).unwrap(),
+            }
+            let same = Plan {
+                sum: Some(folder_again.join(name)),
+                ..folder.plan(31, "a")
+            };
+            let requests = read(&same.requests);
+            let failure = run(&same, &slowly).unwrap_err();
+            assert!(!failure.again, "{name}: {failure:?}");
+            assert!(read(&plan.results) == *results.unwrap_or(&Vec::new()));
+            assert!(read(&same.requests) == requests);
+        }
     }
 }
 

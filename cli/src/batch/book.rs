@@ -8,19 +8,25 @@
 //! What is written reaches the drive with [`Book::keep`], the results first. So
 //! a power cut takes back what came after the last time, and what is left fits
 //! together.
+//!
+//! A bit may flip in memory or on the drive, and an answer with another letter in
+//! it looks as good as before. So each result has a checksum from the moment it
+//! is made, which the journal keeps until the job is done. Each is held against
+//! its own when a job goes on, and once more before it ends. A result that is
+//! damaged is made again. Good ones after it wait in the journal until then.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use smallm::files;
+use smallm::{files, pulse};
 
-use super::journal::{Head, Journal, Past};
-use super::lock;
-use super::reply;
-use super::request::Lines;
+use super::journal::{Head, Journal, Notes, Past};
+use super::request::{Line, Lines};
+use super::{Plan, lock, reply, sum};
+use crate::crc32::Sum;
 use crate::failure::Failure;
 use crate::server::http::InJob;
 
@@ -32,17 +38,41 @@ struct AtWork {
     tries: usize,
 }
 
+/// A result as a line of the file, its end included, and the checksum that it
+/// had when it was made.
+struct Made {
+    line: String,
+    sum: Sum,
+}
+
+impl Made {
+    fn new(mut result: String) -> Made {
+        result.push('\n');
+        let sum = Sum::of(result.as_bytes());
+        Made { line: result, sum }
+    }
+
+    /// The result without the end of the line, as the journal has it.
+    fn result(&self) -> &str {
+        &self.line[..self.line.len() - 1]
+    }
+}
+
 pub struct Book {
     results: File,
-    /// How many requests have their results in the file.
-    written: usize,
+    /// The name of that file, as it was given.
+    name: String,
+    /// The checksums of the results in the file, those of the first requests.
+    done: Vec<Sum>,
     /// Whether all of the file is on the drive.
     synced: bool,
+    /// The file that says in the end what the results have to be.
+    sum: Option<PathBuf>,
     journal: Journal,
     journal_path: PathBuf,
     head: Head,
     /// Results that wait for those of requests before them.
-    waiting: BTreeMap<usize, String>,
+    waiting: BTreeMap<usize, Made>,
     at_work: Vec<AtWork>,
     /// What earlier runs left of requests that are still to be begun.
     pasts: BTreeMap<usize, Past>,
@@ -56,58 +86,86 @@ pub fn journal_of(results: &Path) -> PathBuf {
 }
 
 impl Book {
-    /// Opens the results at `path`, or begins them. `lines` are the requests of
-    /// the job named `job`. They are read as far as there are results of them.
-    /// A new job began at `time`.
-    pub fn open(path: &Path, lines: &mut Lines, job: &str, time: u64) -> Result<Book, Failure> {
-        let shown = path.display();
-        let system = |error: io::Error| Failure::of_system(&format!("{shown}"), &error);
+    /// Opens the results of the job that `plan` is, or begins them. `lines` are
+    /// its requests. They are read as far as there are results of them.
+    pub fn open(plan: &Plan, lines: &mut Lines) -> Result<Book, Failure> {
+        let name = plan.results.display().to_string();
+        let system = |error: io::Error| Failure::of_system(&name, &error);
+        // What the last run said that the results are, if there was one that
+        // got to its end.
+        let said = match &plan.sum {
+            Some(path) => sum::read(path, &name)?,
+            None => None,
+        };
         let mut results = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)
+            .open(&plan.results)
             .map_err(system)?;
         if !lock::take(&results) {
             return Err(Failure::later(format!(
-                "{shown} is in use: another program works on this job"
+                "{name} is in use: another program works on this job"
             )));
         }
-        let (written, len) = check(&results, lines, &shown.to_string())?;
-        // A line that a break left torn is written again.
+
+        let journal_path = journal_of(&plan.results);
+        let journal_error =
+            |error: io::Error| Failure::of_system(&journal_path.display().to_string(), &error);
+        let notes = Journal::past(&journal_path).map_err(journal_error)?;
+        if notes
+            .as_ref()
+            .is_some_and(|notes| notes.head.job != plan.job)
+        {
+            return Err(Failure::never(format!(
+                "{} is from a job with another model or other settings. Use those again, name \
+                 another file for the results, or delete it",
+                journal_path.display()
+            )));
+        }
+        let Found { done, later } = match &notes {
+            Some(notes) => check(&results, lines, notes, &name)?,
+            None => look_over(&results, lines, said, &name)?,
+        };
+        let Notes {
+            head, mut pasts, ..
+        } = notes.unwrap_or_else(|| Notes {
+            head: Head {
+                job: plan.job.clone(),
+                time: plan.time,
+            },
+            ..Notes::default()
+        });
+        for (number, result) in later {
+            pasts.entry(number).or_default().result = Some(result);
+        }
+        pasts.retain(|&number, _| number >= done.len());
+        // Results that come after a damaged one are in the journal before they
+        // go from the file. What a break left torn goes as well.
+        let journal = Journal::write(&journal_path, &head, &done, &pasts).map_err(journal_error)?;
+        // All of them are there by now, whatever they are called.
+        let ours = [&plan.results, &plan.requests, &journal_path];
+        let sum_is_ours = |path: &PathBuf| ours.iter().any(|ours| is_same(path, ours));
+        if plan.sum.as_ref().is_some_and(sum_is_ours) {
+            let message = "--sum needs a file of its own";
+            return Err(Failure::never(message.to_string()));
+        }
+        let len = done.iter().map(|sum| sum.bytes).sum();
         if results.metadata().map_err(system)?.len() != len {
             results.set_len(len).map_err(system)?;
         }
         results.seek(SeekFrom::Start(len)).map_err(system)?;
-
-        let journal_path = journal_of(path);
-        let journal_error =
-            |error: io::Error| Failure::of_system(&journal_path.display().to_string(), &error);
-        let (head, mut pasts) = match Journal::past(&journal_path).map_err(journal_error)? {
-            Some((head, _)) if head.job != job => {
-                return Err(Failure::never(format!(
-                    "{} is from a job with another model or other settings. Use those again, name \
-                     another file for the results, or delete it",
-                    journal_path.display()
-                )));
-            }
-            Some(past) => past,
-            None => {
-                let job = job.to_string();
-                (Head { job, time }, BTreeMap::new())
-            }
-        };
-        pasts.retain(|&number, _| number >= written);
-        let journal = Journal::write(&journal_path, &head, &pasts).map_err(journal_error)?;
         let mut waiting = BTreeMap::new();
         for (&number, past) in &mut pasts {
-            waiting.extend(past.result.take().map(|result| (number, result)));
+            waiting.extend(past.result.take().map(|result| (number, Made::new(result))));
         }
         let mut book = Book {
             results,
-            written,
+            name: name.clone(),
+            done,
             synced: false,
+            sum: plan.sum.clone(),
             journal,
             journal_path: journal_path.clone(),
             head,
@@ -124,14 +182,19 @@ impl Book {
         self.head.time
     }
 
-    /// How many requests have their results in the file.
+    /// How many requests have their results in the file, which are the first.
     pub fn written(&self) -> usize {
-        self.written
+        self.done.len()
+    }
+
+    /// How many have a result, in the file or waiting for others before it.
+    pub fn count(&self) -> usize {
+        self.done.len() + self.waiting.len()
     }
 
     /// Whether request `number` has its result.
     pub fn has(&self, number: usize) -> bool {
-        number < self.written || self.waiting.contains_key(&number)
+        number < self.written() || self.waiting.contains_key(&number)
     }
 
     /// How many times in a row work on request `number` was begun by runs that
@@ -163,12 +226,13 @@ impl Book {
 
     /// Takes the result of request `number`, a line without its end.
     pub fn finish(&mut self, number: usize, result: String) -> io::Result<()> {
+        let made = Made::new(result);
         self.at_work.retain(|work| work.number != number);
         self.pasts.remove(&number);
-        if number != self.written {
-            self.journal.result(number, &result)?;
+        if number != self.written() {
+            self.journal.result(number, made.result())?;
         }
-        self.waiting.insert(number, result);
+        self.waiting.insert(number, made);
         self.catch_up()?;
         match self.journal.is_long() {
             true => self.shorten(),
@@ -178,11 +242,13 @@ impl Book {
 
     /// Writes the results that wait for no other.
     fn catch_up(&mut self) -> io::Result<()> {
-        while let Some(mut result) = self.waiting.remove(&self.written) {
-            result.push('\n');
-            self.results.write_all(result.as_bytes())?;
-            self.written += 1;
+        while let Some(made) = self.waiting.remove(&self.written()) {
+            self.results.write_all(made.line.as_bytes())?;
             self.synced = false;
+            // A program that ends right here makes this result again, from the
+            // tokens that it has of it.
+            self.journal.done(self.written(), made.sum)?;
+            self.done.push(made.sum);
         }
         Ok(())
     }
@@ -238,8 +304,9 @@ impl Book {
         // It lets go of requests whose results must be safe before that.
         self.sync_results()?;
         let mut pasts = self.pasts.clone();
-        for (&number, result) in &self.waiting {
-            pasts.entry(number).or_default().result = Some(result.clone());
+        for (&number, made) in &self.waiting {
+            let result = made.result().to_string();
+            pasts.entry(number).or_default().result = Some(result);
         }
         for work in &self.at_work {
             let records = work.job.records();
@@ -256,69 +323,204 @@ impl Book {
             };
             pasts.insert(work.number, past);
         }
-        self.journal = Journal::write(&self.journal_path, &self.head, &pasts)?;
+        self.journal = Journal::write(&self.journal_path, &self.head, &self.done, &pasts)?;
         for work in &self.at_work {
             self.journal.begun(work.number)?;
         }
         Ok(())
     }
 
+    /// Takes back what the last run said that the results are, before they
+    /// change.
+    pub fn reopen(&self) -> Result<(), Failure> {
+        self.sum.as_deref().map_or(Ok(()), sum::withdraw)
+    }
+
     /// Ends the job, whose requests all have their results.
-    pub fn close(&mut self) -> io::Result<()> {
-        self.sync_results()?;
-        std::fs::remove_file(&self.journal_path)?;
-        files::sync_folder_of(&self.journal_path)
+    pub fn close(&mut self) -> Result<(), Failure> {
+        let system = |what: &str, error: io::Error| Failure::of_system(what, &error);
+        let synced = self.sync_results();
+        synced.map_err(|error| system(&self.name, error))?;
+        let damaged = self.read_back();
+        if let Some(number) = damaged.map_err(|error| system(&self.name, error))? {
+            // The journal knows what the results have to be, and stays.
+            self.keep().map_err(|error| system(&self.name, error))?;
+            return Err(Failure::later(format!(
+                "{}: the result of request {} was damaged after it was made. The same command \
+                 makes it again",
+                self.name,
+                number + 1
+            )));
+        }
+        if let Some(path) = &self.sum {
+            let all = self.done.iter().copied().fold(Sum::default(), Sum::then);
+            sum::write(path, &self.name, all)?;
+        }
+        std::fs::remove_file(&self.journal_path)
+            .and_then(|()| files::sync_folder_of(&self.journal_path))
+            .map_err(|error| system(&self.journal_path.display().to_string(), error))
+    }
+
+    /// Holds the results in the file against their checksums. Gives the first
+    /// request whose result is not what it was, if there is one.
+    fn read_back(&mut self) -> io::Result<Option<usize>> {
+        self.results.seek(SeekFrom::Start(0))?;
+        let mut input = BufReader::new(&self.results);
+        let mut line = Vec::new();
+        for (number, sum) in self.done.iter().enumerate() {
+            pulse::beat();
+            line.clear();
+            (&mut input).take(sum.bytes).read_to_end(&mut line)?;
+            if Sum::of(&line) != *sum {
+                return Ok(Some(number));
+            }
+        }
+        Ok(None)
     }
 }
 
-/// Goes through the results in `file`, which `shown` names, along with the
-/// requests they are for. Returns how many there are, and how long the file is
-/// with them. What comes after the last whole one does not count.
-fn check(file: &File, lines: &mut Lines, shown: &str) -> Result<(usize, u64), Failure> {
+/// The results in a file that count.
+#[derive(Default)]
+struct Found {
+    /// The checksums of the first ones.
+    done: Vec<Sum>,
+    /// Others, after one that does not count, by their requests.
+    later: Vec<(usize, String)>,
+}
+
+/// Goes through the results in `file`, which `name` is the name of, along with
+/// the requests they are for. `notes` are those of the job, which is not done.
+/// A result counts if it has the checksum that they say. The notes of the last
+/// ones may not have got to the drive, and those are made again as well.
+fn check(file: &File, lines: &mut Lines, notes: &Notes, name: &str) -> Result<Found, Failure> {
+    let system = |error: io::Error| Failure::of_system(name, &error);
     let mut input = BufReader::new(file);
-    let (mut written, mut len) = (0, 0);
-    loop {
-        let mut result = Vec::new();
-        let read = input.read_until(b'\n', &mut result);
-        read.map_err(|error| Failure::of_system(shown, &error))?;
-        let whole = result.strip_suffix(b"\n");
-        let Some(whole) = whole.and_then(|line| std::str::from_utf8(line).ok()) else {
+    let mut found = Found::default();
+    // Whether this is the line of this request for certain. After one that is
+    // damaged and whose length is not known it may be another one.
+    let mut in_step = true;
+    for number in 0.. {
+        pulse::beat();
+        let known = notes.done.get(&number);
+        let mut line = Vec::new();
+        let read = match known {
+            // What was damaged may be the end of the line.
+            Some(sum) => (&mut input).take(sum.bytes).read_to_end(&mut line),
+            None => input.read_until(b'\n', &mut line),
+        };
+        read.map_err(system)?;
+        if line.is_empty() {
             break;
-        };
-        // The first line tells a file of results from any other.
-        let is_result = whole.starts_with("{\"id\":\"batch_req_");
-        if written == 0 && !is_result {
-            return Err(Failure::never(format!(
-                "{shown} is there already, and is no file of results"
-            )));
         }
-        let line = lines
-            .read()
-            .map_err(|error| Failure::of_system("the requests", &error))?;
-        let Some(line) = line else {
-            return Err(Failure::never(format!(
-                "{shown} has more results than there are requests"
-            )));
-        };
-        match reply::is_of(whole, &line.name) {
-            Some(true) => {}
-            Some(false) => {
-                return Err(Failure::never(format!(
-                    "line {} of {shown} is not the result of request {}: it is from other \
-                     requests, another model or other settings. Use those again, name another \
-                     file, or delete it",
-                    written + 1,
-                    line.number + 1
-                )));
+        let counts = known.is_some_and(|sum| *sum == Sum::of(&line));
+        let Some(request) = next_of(lines)? else {
+            // Something that got there after the last result is cut off.
+            match counts {
+                true => return Err(too_many(name)),
+                false => break,
             }
-            // It is damaged, and what comes after it is made again as well.
-            None => {
-                lines.put_back(line);
-                break;
+        };
+        let text = String::from_utf8(line).unwrap_or_default();
+        let result = text.strip_suffix('\n').unwrap_or_default();
+        let is_of = match known {
+            _ if counts => Some(reply::starts_as(result, &request.name)),
+            // Its name may be what was damaged.
+            Some(_) => None,
+            None => reply::is_of(result, &request.name).filter(|_| in_step),
+        };
+        if is_of == Some(false) {
+            return Err(of_others(name, number));
+        }
+        match counts {
+            true if found.done.len() == number => found.done.extend(known),
+            true => found.later.push((number, result.to_string())),
+            false => {
+                let torn = known.is_none_or(|sum| sum.bytes != text.len() as u64);
+                if in_step && !torn {
+                    eprintln!("request {}: its result was damaged", number + 1);
+                }
+                in_step &= !torn || is_of.is_some();
             }
         }
-        written += 1;
-        len += result.len() as u64;
     }
-    Ok((written, len))
+    Ok(found)
+}
+
+/// The same for a job without notes: one that was done, and may have more
+/// requests now. Its results count up to one that is damaged so that it shows.
+/// `said` is what the last run said that all of them are.
+fn look_over(
+    file: &File,
+    lines: &mut Lines,
+    said: Option<Sum>,
+    name: &str,
+) -> Result<Found, Failure> {
+    let system = |error: io::Error| Failure::of_system(name, &error);
+    let mut input = BufReader::new(file);
+    let mut found = Found::default();
+    let mut all = Sum::default();
+    let mut line = Vec::new();
+    // A line of another job is no reason to stop before the end shows whether
+    // that is damage.
+    let mut wrong = None;
+    loop {
+        pulse::beat();
+        line.clear();
+        input.read_until(b'\n', &mut line).map_err(system)?;
+        if line.is_empty() {
+            break;
+        }
+        let number = found.done.len();
+        // The first line tells a file of results from any other.
+        if all.bytes == 0 && !reply::is_result(&line) {
+            return Err(Failure::never(format!(
+                "{name} is there already, and is no file of results"
+            )));
+        }
+        let sum = Sum::of(&line);
+        all = all.then(sum);
+        if wrong.is_some() {
+            continue;
+        }
+        let whole = line.strip_suffix(b"\n");
+        let whole = whole.and_then(|line| std::str::from_utf8(line).ok());
+        let Some(request) = next_of(lines)? else {
+            wrong = Some(Err(too_many(name)));
+            continue;
+        };
+        match whole.and_then(|line| reply::is_of(line, &request.name)) {
+            Some(true) => found.done.push(sum),
+            Some(false) => wrong = Some(Err(of_others(name, number))),
+            // It is damaged, and what comes after it is made again as well.
+            None => wrong = Some(Ok(())),
+        }
+    }
+    if said.is_some_and(|said| said != all) {
+        eprintln!("{name} is not what it was when the job was done, and is made again");
+        return Ok(Found::default());
+    }
+    wrong.unwrap_or(Ok(())).map(|()| found)
+}
+
+/// Whether two paths lead to the same file.
+fn is_same(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The next request.
+fn next_of(lines: &mut Lines) -> Result<Option<Line>, Failure> {
+    let line = lines.read();
+    line.map_err(|error| Failure::of_system("the requests", &error))
+}
+
+fn too_many(name: &str) -> Failure {
+    Failure::never(format!("{name} has more results than there are requests"))
+}
+
+fn of_others(name: &str, number: usize) -> Failure {
+    Failure::never(format!(
+        "line {line} of {name} is not the result of request {line}: it is from other requests, \
+         another model or other settings. Use those again, name another file, or delete it",
+        line = number + 1
+    ))
 }

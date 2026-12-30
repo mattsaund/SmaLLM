@@ -638,7 +638,7 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] Fewer threads when a program gets fewer cores while it runs, or when `threads::limit` says so, with the same
       results to the bit.
 - [x] Jobs from a file that go on after a crash or a power cut, in the middle of an answer too, with the same results to
-      the byte (`smallm batch`).
+      the byte (`smallm batch`). Results that were damaged meanwhile are made again.
 - [x] A count that moves while anything is computed, in `/health`, `/metrics` and systemd's messages, so that a watcher
       can tell a server that hangs from one that takes long. `--stall-limit` ends it.
 - [ ] A built-in web page.

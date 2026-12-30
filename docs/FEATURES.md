@@ -529,6 +529,16 @@ few kilobytes, so a power cut takes back no more than that. SIGTERM and Ctrl+C
 save what there is and end the program within milliseconds, plus what the drive
 takes.
 
+**A damaged result does not stay.** Each result has a checksum from the moment
+it is made, and `results.jsonl.journal` keeps it until the job is done. All
+results are held against theirs when a job goes on, and once more before it ends.
+So a bit that flips in memory or on the drive during a job of hours is found, and
+only the result that it is in is made again. With `--sum results.sum` the program
+says in the end what the results have to be: their CRC-32 and size as they were
+made, not as they are read back. While they are still that, `cksum -a crc32b
+results.jsonl` prints the same line. If they are not, the same command makes them
+again.
+
 An answer depends on its request, the model and the settings, and on nothing
 else: a request without a `seed` gets one made from these. So the number of
 threads and of requests at once may be another one each time. Another device, or
@@ -547,7 +557,7 @@ The status that the program ends with says what to do next:
 |---|---|
 | 0 | Every request has its result |
 | 1 | It cannot work like this: a wrong option, a missing file, the results of another job |
-| 75 | It failed and may work the next time: a full drive, for example, or nothing that moved for as long as `--stall-limit` says |
+| 75 | It failed and may work the next time: a full drive, for example, a result that was damaged after it was made, or nothing that moved for as long as `--stall-limit` says |
 | 129, 130, 143 | It was stopped by SIGHUP, Ctrl+C or SIGTERM, with everything saved |
 | Any other, or a signal | A crash. The same command goes on |
 

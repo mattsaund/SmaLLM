@@ -57,8 +57,6 @@ pub struct Lines {
     /// What the names are made with: which job this is.
     job: String,
     next: usize,
-    /// A line that was put back.
-    back: Option<Line>,
 }
 
 impl Lines {
@@ -68,7 +66,6 @@ impl Lines {
             input: BufReader::new(File::open(path)?),
             job: job.to_string(),
             next: 0,
-            back: None,
         })
     }
 
@@ -100,9 +97,6 @@ impl Lines {
 
     /// The next line, or `None` after the last one.
     pub fn read(&mut self) -> io::Result<Option<Line>> {
-        if let Some(line) = self.back.take() {
-            return Ok(Some(line));
-        }
         let Some(text) = self.text()? else {
             return Ok(None);
         };
@@ -113,9 +107,9 @@ impl Lines {
         Ok(Some(Line { number, name, text }))
     }
 
-    /// Puts the last line back, to be read again.
-    pub fn put_back(&mut self, line: Line) {
-        self.back = Some(line);
+    /// How many were read.
+    pub fn so_far(&self) -> usize {
+        self.next
     }
 }
 
