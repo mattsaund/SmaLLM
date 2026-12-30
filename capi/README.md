@@ -135,7 +135,8 @@ made of. Use them to drive generation yourself.
   worker threads, so one session already uses every core it is given. For
   several conversations at once, make the others with
   `smallm_session_sibling`: they share those threads, and what they generate
-  at the same time is computed together.
+  at the same time is computed together. `smallm_limit_threads` has everything
+  run on fewer threads, for less heat or power. It may be called at any time.
 - **Speed.** Generation guesses what is likely to follow from what the context
   holds already, and checks it. Some models can guess more, such as Qwen3.5 in
   files with its block for multi-token prediction. `smallm_session_use_predictor`

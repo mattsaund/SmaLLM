@@ -2627,6 +2627,53 @@ fn blocks_longer_than_an_activation_group_take_both_routes() {
 }
 
 #[test]
+fn threads_that_come_and_go_do_not_change_the_result() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rng = Rng(41);
+    let mut specs: Vec<TinyModel> = ["llama", "gemma3", "deepseek2", "rwkv6", "lfm2"]
+        .iter()
+        .map(|arch| TinyModel::new(arch, TensorType::Q4K))
+        .collect();
+    specs.extend(mamba_models(TensorType::Q8_0));
+    let jobs: Vec<_> = specs
+        .iter()
+        .map(|spec| (load(spec), random_tokens(&mut rng, 90)))
+        .collect();
+    // A prompt in batches, and then tokens one by one.
+    let compute = |(model, tokens): &(Arc<Model>, Vec<u32>)| {
+        let mut session = session(model, 4, 32, None);
+        let mut all = Vec::new();
+        session.eval(&tokens[..80]).unwrap();
+        all.extend_from_slice(session.logits());
+        for token in &tokens[80..] {
+            session.eval(&[*token]).unwrap();
+            all.extend_from_slice(session.logits());
+        }
+        all
+    };
+    let expected: Vec<Vec<f32>> = jobs.iter().map(compute).collect();
+    let done = AtomicBool::new(false);
+    let computed: Vec<Vec<f32>> = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for threads in (0..5).cycle() {
+                crate::threads::limit(threads);
+                std::thread::yield_now();
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        let computed = jobs.iter().map(compute).collect();
+        done.store(true, Ordering::Relaxed);
+        computed
+    });
+    crate::threads::limit(0);
+    for ((spec, computed), expected) in specs.iter().zip(&computed).zip(&expected) {
+        assert!(computed == expected, "{}", spec.arch);
+    }
+}
+
+#[test]
 fn batching_and_threads_do_not_change_the_result() {
     for ty in [TensorType::F32, TensorType::Q8_0, TensorType::Q4K] {
         let model = load(&TinyModel::new("llama", ty));

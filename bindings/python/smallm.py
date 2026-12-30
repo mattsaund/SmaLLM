@@ -28,7 +28,7 @@ import json
 import os
 import sys
 
-__all__ = ["Embedder", "Model", "Session", "SmallmError", "version"]
+__all__ = ["Embedder", "Model", "Session", "SmallmError", "limit_threads", "version"]
 
 
 class SmallmError(RuntimeError):
@@ -128,6 +128,7 @@ def _load_library():
     c_void, c_char, c_int, c_size = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_size_t
     signatures = {
         "smallm_version": ([], c_char),
+        "smallm_limit_threads": ([ctypes.c_size_t], None),
         "smallm_last_error": ([], c_char),
         "smallm_model_load": ([c_char], c_void),
         "smallm_model_load_adapter": ([c_void, c_char, ctypes.c_float], c_int),
@@ -191,6 +192,13 @@ _lib = _load_library()
 
 def _last_error():
     return (_lib.smallm_last_error() or b"unknown error").decode("utf-8", "replace")
+
+
+def limit_threads(threads):
+    """Computes on at most this many threads from now on, or on all if it is 0.
+
+    Any thread may call it at any time, also while others generate."""
+    _lib.smallm_limit_threads(threads)
 
 
 def version():

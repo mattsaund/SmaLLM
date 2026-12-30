@@ -611,3 +611,16 @@ X_STEP=17
 `WATCHDOG=1` is only there while all is well. `READY=1` comes once the model is
 loaded, `STOPPING=1` when a job was asked to stop, and `STATUS=` has a line for
 people whenever that changes.
+
+**The load may be lowered while it computes**, for a supply that gets weak or a
+board that gets hot. On Linux and Android no more threads take part than there are
+cores for them. So it is enough to take cores away, or to switch some off:
+
+```sh
+taskset -apc 0-1 PID                                   # two cores for a program
+echo 0 | sudo tee /sys/devices/system/cpu/cpu3/online  # one less for all
+```
+
+The answers stay the same to the bit, and the threads come back with the cores. In
+programs of your own `smallm::threads::limit` does it on every system, and
+`smallm_limit_threads` in C.

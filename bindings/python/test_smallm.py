@@ -49,6 +49,11 @@ def check(model_path):
     assert session.generate(text, max_tokens=24, temperature=0) == first
     print("generate:", repr(first))
 
+    # Fewer threads write the same.
+    smallm.limit_threads(1)
+    assert session.generate(text, max_tokens=24, temperature=0) == first
+    smallm.limit_threads(0)
+
     # A model that has a block of its own to guess with writes the same.
     ahead = model.session(n_ctx=512, threads=2)
     print("prediction block:", ahead.use_predictor())

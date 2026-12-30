@@ -673,6 +673,11 @@ cost of starting a loop matters more than anything else in the pool:
 - The steps around the matrices run in parallel too once a batch is large:
   rounding the activations to 8 bits, and the gate of the feed-forward
   network. Left serial, they were a fifth of the time on eight threads.
+- No more threads take part than there are cores for them, which may change
+  while the program runs. The pool asks the system once in 256 loops, a short
+  call for each thread, and those that are too many sleep. Two threads on one
+  core would wait for each other in every loop. A loop is cut as before, so the
+  results do not follow from who takes part.
 
 Generation and prompt reading get separate pools of threads, because
 they are limited by different things. Generating one token reads every

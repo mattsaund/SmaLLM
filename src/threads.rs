@@ -8,6 +8,14 @@
 //! Work is handed out in chunks claimed from a shared counter. A fast core
 //! simply claims more chunks than a slow one, which suits CPUs that mix
 //! performance and efficiency cores.
+//!
+//! A pool never runs on more threads than there are cores for it. Cores may be
+//! taken away while a program runs: a board switches some off to save power, or a
+//! container gets fewer. Threads that share a core then wait for each other in
+//! every loop, which is many times slower than having fewer threads. So the pool
+//! looks now and then at the cores that its threads may use, and leaves out the
+//! threads that are too many. [`limit`] does the same by hand. How a loop is split
+//! does not follow from that, so the results stay the same to the bit.
 
 use std::cell::UnsafeCell;
 use std::ops::Range;
@@ -20,6 +28,27 @@ use crate::pulse;
 
 /// How long an idle worker spins before it goes to sleep.
 const SPIN_TIME: Duration = Duration::from_micros(200);
+
+/// Loops between two looks at the cores there are. A token of a small model takes
+/// about as many.
+const LOOK_EVERY: u32 = 256;
+
+/// The value of [`Shared::change`] that ends the workers.
+const STOP: usize = usize::MAX;
+
+/// Threads that any loop may run on.
+static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Has every loop of this process run on `threads` threads at most from now on, or
+/// on as many as its pool has if that is zero.
+///
+/// It is for less heat, or for a supply that gets weak. Any thread may call it at
+/// any time, and the loop that begins next follows it, in the middle of a token
+/// too. What is computed stays the same to the bit.
+pub fn limit(threads: usize) {
+    let limit = if threads == 0 { usize::MAX } else { threads };
+    LIMIT.store(limit, Ordering::Relaxed);
+}
 
 /// A loop body: called with a chunk index and the slot of the thread that
 /// runs it.
@@ -41,10 +70,15 @@ struct Shared {
     epoch: AtomicUsize,
     /// The next chunk index to claim.
     next: AtomicUsize,
-    /// Workers that have not finished the current job.
+    /// Workers that have not finished the current job, or have not seen the
+    /// current change.
     pending: AtomicUsize,
-    /// Set when the pool is dropped.
-    stop: AtomicBool,
+    /// Threads that take part in jobs, the caller among them. It only changes
+    /// together with `change`.
+    active: AtomicUsize,
+    /// Advances by one when `active` changes, which every worker takes note of
+    /// before the next job. [`STOP`] when the pool is dropped.
+    change: AtomicUsize,
     /// Set when a worker panicked. The pool refuses further jobs.
     poisoned: AtomicBool,
 }
@@ -60,7 +94,17 @@ pub struct ThreadPool {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
     /// Serializes `run`, so the pool can be shared between sessions.
-    busy: Mutex<()>,
+    busy: Mutex<Crew>,
+}
+
+/// Who works, which only the thread that runs a loop knows.
+struct Crew {
+    /// Loops until the next look at the cores.
+    until_look: u32,
+    /// How many cores there were at the last one.
+    cores: usize,
+    /// Threads that take part, as the workers know it.
+    active: usize,
 }
 
 impl ThreadPool {
@@ -77,11 +121,13 @@ impl ThreadPool {
             epoch: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
-            stop: AtomicBool::new(false),
+            active: AtomicUsize::new(usize::MAX),
+            change: AtomicUsize::new(0),
             poisoned: AtomicBool::new(false),
         });
-        let workers = (1..threads.max(1))
-            .filter_map(|index| {
+        // One that the system refuses is the last, as the slots have no gaps.
+        let workers: Vec<_> = (1..threads.max(1))
+            .map_while(|index| {
                 let shared = Arc::clone(&shared);
                 thread::Builder::new()
                     .name(format!("smallm-{index}"))
@@ -89,16 +135,48 @@ impl ThreadPool {
                     .ok()
             })
             .collect();
+        let active = workers.len() + 1;
         ThreadPool {
             shared,
             workers,
-            busy: Mutex::new(()),
+            busy: Mutex::new(Crew {
+                until_look: 0,
+                cores: usize::MAX,
+                active,
+            }),
         }
     }
 
-    /// Number of threads a loop runs on, counting the caller.
+    /// Number of threads a loop runs on at most, counting the caller.
     pub fn threads(&self) -> usize {
         self.workers.len() + 1
+    }
+
+    /// The threads for the next loop.
+    fn wanted(&self, crew: &mut Crew) -> usize {
+        match crew.until_look {
+            0 => {
+                crew.until_look = LOOK_EVERY;
+                crew.cores = cores_for(&self.workers).unwrap_or(usize::MAX);
+            }
+            _ => crew.until_look -= 1,
+        }
+        let limit = LIMIT.load(Ordering::Relaxed);
+        self.threads().min(limit).min(crew.cores).max(1)
+    }
+
+    /// Has `active` threads take part from the next job on. Every worker takes
+    /// note before this returns, so that those left out look at jobs no more.
+    fn change(&self, crew: &mut Crew, active: usize) {
+        let shared = &*self.shared;
+        shared.active.store(active, Ordering::Relaxed);
+        shared.pending.store(self.workers.len(), Ordering::Relaxed);
+        shared.change.fetch_add(1, Ordering::Release);
+        for worker in &self.workers {
+            worker.thread().unpark();
+        }
+        shared.wait();
+        crew.active = active;
     }
 
     /// Calls `body(i)` once for every `i` in `0..chunks`, spread over the
@@ -119,12 +197,23 @@ impl ThreadPool {
             }
             return;
         }
-        let _busy = pulse::lock(&self.busy);
+        let mut crew = pulse::lock(&self.busy);
         let shared = &*self.shared;
         assert!(
             !shared.poisoned.load(Ordering::Relaxed),
             "a worker thread panicked"
         );
+        let active = self.wanted(&mut crew);
+        if active == 1 {
+            for index in 0..chunks {
+                body(index, 0);
+                pulse::beat_within();
+            }
+            return;
+        }
+        if active != crew.active {
+            self.change(&mut crew, active);
+        }
 
         // SAFETY: no worker is inside a job: the previous `run` waited for
         // all of them. The lifetime of `body` is erased here and restored by
@@ -134,10 +223,11 @@ impl ThreadPool {
             let body = std::mem::transmute::<&Body<'_>, *const Body<'static>>(body);
             *shared.job.get() = Job { body, chunks };
         }
+        let workers = &self.workers[..active - 1];
         shared.next.store(0, Ordering::Relaxed);
-        shared.pending.store(self.workers.len(), Ordering::Relaxed);
+        shared.pending.store(workers.len(), Ordering::Relaxed);
         shared.epoch.fetch_add(1, Ordering::Release);
-        for worker in &self.workers {
+        for worker in workers {
             worker.thread().unpark();
         }
 
@@ -145,15 +235,7 @@ impl ThreadPool {
         struct WaitForWorkers<'a>(&'a Shared);
         impl Drop for WaitForWorkers<'_> {
             fn drop(&mut self) {
-                let mut spins = 0u32;
-                while self.0.pending.load(Ordering::Acquire) != 0 {
-                    spins += 1;
-                    if spins % 1024 == 0 {
-                        thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
-                }
+                self.0.wait();
             }
         }
         let wait = WaitForWorkers(shared);
@@ -176,9 +258,24 @@ impl ThreadPool {
     }
 }
 
+impl Shared {
+    /// Waits until every worker that takes part is done.
+    fn wait(&self) {
+        let mut spins = 0u32;
+        while self.pending.load(Ordering::Acquire) != 0 {
+            spins += 1;
+            if spins % 1024 == 0 {
+                thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.change.store(STOP, Ordering::Release);
         for worker in self.workers.drain(..) {
             worker.thread().unpark();
             let _ = worker.join();
@@ -203,19 +300,31 @@ fn claim_chunks(shared: &Shared, chunks: usize, body: &Body<'_>, slot: usize) {
 
 /// The loop of one worker thread: wait for a job, help with it, repeat.
 fn worker(shared: &Shared, slot: usize) {
-    let mut seen = 0;
+    let (mut seen, mut changes) = (0, 0);
+    // Whether it takes part in jobs. If not, it sleeps until that changes.
+    let mut active = true;
     loop {
         // Wait for the epoch to advance. Spin first, then sleep.
         let mut idle_since: Option<Instant> = None;
         let mut spins = 0u32;
         loop {
             let epoch = shared.epoch.load(Ordering::Acquire);
-            if epoch != seen {
+            if active && epoch != seen {
                 seen = epoch;
                 break;
             }
-            if shared.stop.load(Ordering::Acquire) {
-                return;
+            let change = shared.change.load(Ordering::Acquire);
+            if change != changes {
+                if change == STOP {
+                    return;
+                }
+                // Whoever made the change waits for this, so no job begins
+                // meanwhile, and the last one is over.
+                changes = change;
+                active = slot < shared.active.load(Ordering::Relaxed);
+                seen = shared.epoch.load(Ordering::Relaxed);
+                shared.pending.fetch_sub(1, Ordering::Release);
+                continue;
             }
             spins += 1;
             if spins % 64 != 0 {
@@ -408,16 +517,68 @@ fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
     Some(cpus)
 }
 
+/// A bit for each CPU. The kernel reads it as words of the C `unsigned long`,
+/// which is `usize` on every Linux target. 1024 CPUs is the C library's size.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type CpuMask = [usize; 1024 / WORD];
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const WORD: usize = usize::BITS as usize;
+
+/// How many CPUs there are for this thread and `workers` together. One that is
+/// switched off does not count, nor one that they were all kept from. `None` if
+/// the system does not say.
+///
+/// All of the threads are asked, since a program may keep the one that calls on a
+/// CPU of its own and leave the rest to the others.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cores_for(workers: &[JoinHandle<()>]) -> Option<usize> {
+    use std::os::unix::thread::{JoinHandleExt, RawPthread};
+    unsafe extern "C" {
+        fn sched_getaffinity(pid: i32, size: usize, mask: *mut usize) -> i32;
+        #[cfg(target_os = "linux")]
+        fn pthread_getaffinity_np(thread: RawPthread, size: usize, mask: *mut usize) -> i32;
+        // The other one is new there.
+        #[cfg(target_os = "android")]
+        fn pthread_gettid_np(thread: RawPthread) -> i32;
+    }
+    let (mut all, mut mask) = (CpuMask::default(), CpuMask::default());
+    let size = std::mem::size_of::<CpuMask>();
+    let mut add = |ask: &dyn Fn(*mut usize) -> i32| {
+        mask.fill(0);
+        let failed = ask(mask.as_mut_ptr()) < 0;
+        all.iter_mut().zip(&mask).for_each(|(all, one)| *all |= one);
+        !failed
+    };
+    // SAFETY: the mask is a writable buffer of the size given, and process id 0
+    // names the calling thread.
+    let mut known = add(&|mask| unsafe { sched_getaffinity(0, size, mask) });
+    for worker in workers {
+        let thread = worker.as_pthread_t();
+        // SAFETY: the same, and a thread that was not joined yet has its handle.
+        #[cfg(target_os = "linux")]
+        let ask = |mask| -unsafe { pthread_getaffinity_np(thread, size, mask) };
+        #[cfg(target_os = "android")]
+        let ask = |mask| unsafe { sched_getaffinity(pthread_gettid_np(thread), size, mask) };
+        known &= add(&ask);
+    }
+    let cores = all.iter().map(|word| word.count_ones() as usize).sum();
+    (known && cores > 0).then_some(cores)
+}
+
+/// Other systems are not asked.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn cores_for(_workers: &[JoinHandle<()>]) -> Option<usize> {
+    None
+}
+
 /// Keeps this thread, and the threads it starts from now on, on the CPUs in
 /// `list`, written as the kernel writes CPU lists: `6-7` or `0,2,4-5`. Call
 /// it before a session is made, and the default thread counts follow those
 /// CPUs. On a board with fast and slow clusters, this picks one.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn run_on_cpus(list: &str) -> crate::Result<()> {
-    // The kernel reads the mask as words of the C `unsigned long`, which is
-    // `usize` on every Linux target. 1024 CPUs is the C library's size.
-    const BITS: usize = usize::BITS as usize;
-    let mut mask = [0usize; 1024 / BITS];
+    let mut mask = CpuMask::default();
     let cpus = parse_cpu_list(list)
         .filter(|cpus| !cpus.is_empty())
         .ok_or_else(|| {
@@ -426,10 +587,10 @@ pub fn run_on_cpus(list: &str) -> crate::Result<()> {
             ))
         })?;
     for cpu in cpus {
-        let word = mask.get_mut(cpu / BITS).ok_or_else(|| {
+        let word = mask.get_mut(cpu / WORD).ok_or_else(|| {
             crate::Error::invalid(format!("CPU {cpu} is beyond the 1024 that can be chosen"))
         })?;
-        *word |= 1 << (cpu % BITS);
+        *word |= 1 << (cpu % WORD);
     }
     unsafe extern "C" {
         fn sched_setaffinity(pid: i32, size: usize, mask: *const usize) -> i32;
@@ -838,6 +999,126 @@ mod tests {
             caller.join().unwrap();
         }
         assert_eq!(total.load(Ordering::Relaxed), 4 * 500 * 15);
+    }
+
+    /// How many threads of `pool` a loop gets that waits for `wanted` of them to
+    /// come, as long as `patience` lasts.
+    fn come(pool: &ThreadPool, wanted: usize, patience: Duration) -> usize {
+        let here = AtomicUsize::new(0);
+        let slots: Vec<AtomicBool> = (0..pool.threads())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        pool.run_slotted(wanted, &|_, slot| {
+            slots[slot].store(true, Ordering::Relaxed);
+            here.fetch_add(1, Ordering::Relaxed);
+            let began = Instant::now();
+            while here.load(Ordering::Relaxed) < wanted && began.elapsed() < patience {
+                thread::yield_now();
+            }
+        });
+        let used = slots.iter().filter(|slot| slot.load(Ordering::Relaxed));
+        // The slots have no gaps.
+        let used = used.count();
+        assert!(
+            slots[..used]
+                .iter()
+                .all(|slot| slot.load(Ordering::Relaxed))
+        );
+        used
+    }
+
+    /// Long enough for threads that come, on a busy machine too, and for those
+    /// that do not.
+    const LONG: Duration = Duration::from_secs(20);
+    const SHORT: Duration = Duration::from_millis(5);
+
+    /// Held by the tests that count threads, as the limit is for all of them.
+    static COUNTING: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn fewer_threads_take_part_when_a_limit_says_so() {
+        let _alone = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = ThreadPool::new(4);
+        // The machine may have fewer cores than that.
+        let all = cores_for(&pool.workers).map_or(4, |cores| cores.min(4));
+        for limit in [3, 1, 2, 0, 1, 4, 100, 2, 3] {
+            super::limit(limit);
+            let wanted = if limit == 0 { all } else { limit.min(all) };
+            assert_eq!(come(&pool, wanted, LONG), wanted, "limit {limit}");
+            assert!(come(&pool, wanted + 1, SHORT) <= wanted, "limit {limit}");
+            // Loops go on as before.
+            let sum = AtomicUsize::new(0);
+            for _ in 0..300 {
+                pool.run(9, &|index| {
+                    sum.fetch_add(index, Ordering::Relaxed);
+                });
+            }
+            assert_eq!(sum.load(Ordering::Relaxed), 300 * 36);
+            assert_eq!(pool.threads(), 4);
+        }
+        // Workers that were left out end with the pool.
+        super::limit(2);
+        pool.run(8, &|_| {});
+        drop(pool);
+        super::limit(0);
+    }
+
+    #[test]
+    fn limits_that_change_all_the_time_lose_no_loop() {
+        let _alone = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = &ThreadPool::new(4);
+        let (done, total) = (&AtomicBool::new(false), &AtomicU64::new(0));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for threads in (0..5).cycle() {
+                    limit(threads);
+                    thread::yield_now();
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            });
+            for round in 0..2_000u64 {
+                pool.run(5, &|index| {
+                    total.fetch_add(round + index as u64, Ordering::Relaxed);
+                });
+                // Those that are left out fall asleep now and then.
+                if round % 400 == 0 {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        limit(0);
+        let expected: u64 = (0..2_000u64).map(|round| 5 * round + 10).sum();
+        assert_eq!(total.load(Ordering::Relaxed), expected);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_pool_has_no_more_threads_than_cores() {
+        let _alone = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        // Two of the CPUs that there are, which are not always the first ones.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let mut lines = status.lines();
+        let list = lines.find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+        let cpus = parse_cpu_list(list.unwrap()).unwrap();
+        let [first, second, ..] = cpus[..] else {
+            return;
+        };
+        thread::spawn(move || {
+            let free = ThreadPool::new(4);
+            run_on_cpus(&format!("{first},{second}")).unwrap();
+            // The threads that it starts from now on stay there as well.
+            let held = ThreadPool::new(4);
+            assert_eq!(cores_for(&held.workers), Some(2));
+            assert_eq!(come(&held, 2, LONG), 2);
+            assert!(come(&held, 4, SHORT) <= 2);
+            // The workers of the other pool may still go everywhere.
+            assert_eq!(cores_for(&free.workers), Some(cpus.len()));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

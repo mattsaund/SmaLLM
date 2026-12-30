@@ -634,6 +634,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       downloading or making models.
 - [x] Sampling options on `serve`, as defaults for requests.
 - [x] Metrics for Prometheus (`/metrics`).
+- [x] Fewer threads when a program gets fewer cores while it runs, or when `threads::limit` says so, with the same
+      results to the bit.
 - [x] Jobs from a file that go on after a crash or a power cut, in the middle of an answer too, with the same results to
       the byte (`smallm batch`).
 - [x] A count that moves while anything is computed, in `/health`, `/metrics` and systemd's messages, so that a watcher

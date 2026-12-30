@@ -158,6 +158,17 @@ size_t smallm_gpu_count(void);
 size_t smallm_gpu_name(uint32_t number, char *buffer, size_t size);
 
 /*
+ * Has everything in this process compute on at most so many threads from now
+ * on, or on as many as each session was made with if it is 0. For less heat, or
+ * a supply that gets weak. Any thread may call it at any time, also while others
+ * generate, and it takes effect within a token. The answers stay the same.
+ *
+ * On Linux and Android fewer threads take part on their own when the process
+ * gets fewer cores.
+ */
+void smallm_limit_threads(size_t threads);
+
+/*
  * The message of the last failure on this thread. Valid until the next
  * call into the library from the same thread.
  */

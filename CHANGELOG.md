@@ -18,6 +18,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   is, and `/metrics` has the same numbers.
 - **`smallm serve` and `smallm batch` end with status 75** when it may help to
   start them again, as with a port that is taken, and with 1 when it cannot.
+- **Threads follow the cores.** When a program gets fewer cores while it runs, by
+  `taskset`, a container or a core that is switched off, fewer threads take part.
+  Those that shared a core waited for each other in every loop. In the library
+  `threads::limit` lowers the load by hand, and `smallm_limit_threads` in C.
 - **Saved contexts survive a power cut.** The new file takes the old one's place
   once all of it is on the drive, in the server, the chat and the C API. A
   checksum tells a file that was damaged there. Files from before are read as

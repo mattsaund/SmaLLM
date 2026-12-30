@@ -227,6 +227,14 @@ pub extern "C" fn smallm_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
+/// Has everything in this process compute on at most `threads` threads from now
+/// on, or on as many as each session was made with if it is zero. Any thread may
+/// call it at any time.
+#[unsafe(no_mangle)]
+pub extern "C" fn smallm_limit_threads(threads: usize) {
+    smallm::threads::limit(threads);
+}
+
 /// How many GPUs there are that models can run on.
 #[unsafe(no_mangle)]
 pub extern "C" fn smallm_gpu_count() -> usize {
