@@ -1235,7 +1235,7 @@ fn differing(names: &[&[char]], spelling: Option<Spelling>) -> Node {
     if spelling.is_some() && !heads.contains(&'\\') {
         other.push(rule("escape"));
     }
-    let any = spelling.map_or_else(|| Node::Class(letters), Spelling::any);
+    let any = spelling.map_or(Node::Class(letters), Spelling::any);
     let mut choices = vec![Node::Sequence(vec![
         Node::Choice(other),
         repeat(any, 0, None),
