@@ -6,6 +6,8 @@
 //! | `commands/`   | One file per command.                              |
 //! | `server/`     | The HTTP API behind `smallm serve`.                |
 //! | `batch/`      | The jobs of `smallm batch`.                        |
+//! | `watch/`      | Knows whether the work of those two gets anywhere. |
+//! | `failure.rs`  | Whether it helps to start a command again.         |
 //! | `models.rs`   | Finds downloaded models.                           |
 //! | `term.rs`     | Signals, and what the terminal can show.           |
 //! | `screen.rs`   | A scrolling log with one progress bar under it.    |
@@ -16,11 +18,13 @@ mod args;
 mod batch;
 mod commands;
 mod config;
+mod failure;
 mod models;
 mod screen;
 mod server;
 mod sha256;
 mod term;
+mod watch;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -96,15 +100,20 @@ pub fn main() -> ExitCode {
         ("list" | "ls", true) => show(commands::pull::list_help()),
         ("rm" | "remove", true) => show(commands::pull::rm_help()),
         ("run", false) => commands::run::main(rest),
-        ("serve", false) => commands::serve::main(rest),
-        ("batch", false) => match commands::batch::main(rest) {
-            // Whoever started it can tell whether to try again.
-            Err(failure) if failure.again => {
-                eprintln!("smallm: {}", failure.message);
-                return ExitCode::from(batch::AGAIN);
+        ("serve" | "batch", false) => {
+            let result = match command.as_str() {
+                "serve" => commands::serve::main(rest),
+                _ => commands::batch::main(rest),
+            };
+            match result {
+                // Whatever started it can tell whether to try again.
+                Err(failure) if failure.again => {
+                    eprintln!("smallm: {}", failure.message);
+                    return ExitCode::from(failure::AGAIN);
+                }
+                result => result.map_err(|failure| failure.message),
             }
-            result => result.map_err(|failure| failure.message),
-        },
+        }
         ("pull", false) => commands::pull::pull(rest),
         ("list" | "ls", false) => commands::pull::list(rest),
         ("rm" | "remove", false) => commands::pull::remove(rest),

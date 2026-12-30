@@ -547,6 +547,67 @@ The status that the program ends with says what to do next:
 |---|---|
 | 0 | Every request has its result |
 | 1 | It cannot work like this: a wrong option, a missing file, the results of another job |
-| 75 | It failed and may work the next time: a full drive, for example |
+| 75 | It failed and may work the next time: a full drive, for example, or nothing that moved for as long as `--stall-limit` says |
 | 129, 130, 143 | It was stopped by SIGHUP, Ctrl+C or SIGTERM, with everything saved |
 | Any other, or a signal | A crash. The same command goes on |
+
+## Under a watcher
+
+A program that hangs looks like one that takes long: it is there, and no answer
+comes. `smallm serve` and `smallm batch` tell whoever watches them which it is:
+systemd, the health check of a container, or a program of your own.
+
+**A count moves while anything is computed**, also within one token, while a long
+prompt is read and while a model loads. It stands still as soon as a request gets
+nowhere, even if others go on. `/health` shows it, and answers at any time:
+
+```json
+{"status": "ok", "phase": "writing", "count": 48213, "step": 17, "still": 0}
+```
+
+| Field | Meaning |
+|---|---|
+| `phase` | `loading`, `prompt`, `writing`, `waiting` for a client that reads slowly, or `idle` |
+| `count` | Looked at once a second. In `waiting` and `idle` it may stand still, and all is well |
+| `step` | Requests that are done, or the results of a job |
+| `still` | For how many seconds a request has not moved although it was its turn |
+
+After 60 seconds without progress the answer is 503 with the status `stuck`. That
+comes at once when a thread of the engine or the GPU is lost, since nothing works
+after that. `/metrics` has the same numbers. `/slots` shows how far each request
+is: the tokens of its prompt that are read, and those it has written.
+
+**With `--stall-limit SECONDS` the program ends by itself** when nothing has moved
+for that long, with status 75. Status 1 means that it cannot work like this,
+because of a wrong option or a missing file, so there is no use in starting it
+again.
+
+**systemd** restarts a server that hangs, or that ended, with a unit like this:
+
+```ini
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/smallm serve /srv/models/model.gguf
+WatchdogSec=30
+Restart=always
+RestartPreventExitStatus=1
+```
+
+For a job it is `smallm batch` and `Restart=on-failure`. The server counts as
+started once the model is loaded, however long that takes while it goes on.
+
+**Any other program can watch the same way.** It makes a datagram socket and gives
+its path in `NOTIFY_SOCKET`, or a name after `@` for one without a file. Once a
+second, or four times within `WATCHDOG_USEC` if that is shorter, a message of a
+few lines comes:
+
+```
+WATCHDOG=1
+X_COUNT=48213
+X_PHASE=writing
+X_STEP=17
+```
+
+`WATCHDOG=1` is only there while all is well. `READY=1` comes once the model is
+loaded, `STOPPING=1` when a job was asked to stop, and `STATUS=` has a line for
+people whenever that changes.

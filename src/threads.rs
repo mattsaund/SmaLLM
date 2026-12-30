@@ -115,13 +115,11 @@ impl ThreadPool {
         if chunks <= 1 || self.workers.is_empty() {
             for index in 0..chunks {
                 body(index, 0);
+                pulse::beat_within();
             }
             return;
         }
-        let _busy = self
-            .busy
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _busy = pulse::lock(&self.busy);
         let shared = &*self.shared;
         assert!(
             !shared.poisoned.load(Ordering::Relaxed),
@@ -196,6 +194,10 @@ fn claim_chunks(shared: &Shared, chunks: usize, body: &Body<'_>, slot: usize) {
             break;
         }
         body(index, slot);
+        // The thread that called is the one that carries a pulse.
+        if slot == 0 {
+            pulse::beat_within();
+        }
     }
 }
 
@@ -236,6 +238,7 @@ fn worker(shared: &Shared, slot: usize) {
             fn drop(&mut self) {
                 if thread::panicking() {
                     self.0.poisoned.store(true, Ordering::Relaxed);
+                    pulse::breaks();
                 }
                 self.0.pending.fetch_sub(1, Ordering::Release);
             }

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use smallm::pulse;
+
 use super::embed::POOLING;
 use super::sound::MMPROJ;
 use super::{
@@ -14,18 +16,23 @@ use super::{
 };
 use crate::args::{self, Args, Spec, value};
 use crate::batch::request::{Line, Wanted, digest};
-use crate::batch::{self, Failure, Job, Plan, reply};
+use crate::batch::{self, Job, Plan, reply};
+use crate::failure::{AGAIN, Failure};
 use crate::server::http::{InJob, Request};
 use crate::sha256::Sha256;
+use crate::watch::{Kind, STALL_LIMIT, WATCH, stall_limit};
 use crate::{models, term};
 
 /// Seconds between two saves when the command line does not say.
 const SAVE_EVERY: f64 = 5.0;
 
+/// How long the last save may take once something hangs.
+const LAST_SAVE: Duration = Duration::from_secs(2);
+
 /// How many times a request may get nowhere when the command line does not say.
 const TRIES: usize = 3;
 
-const SPECS: [Spec; 5] = [
+const SPECS: [Spec; 6] = [
     value(
         "parallel",
         None,
@@ -42,6 +49,7 @@ const SPECS: [Spec; 5] = [
         "How many times in a row the program may end in the middle of a request, with nothing \
          more of its answer than before, until the request gets an error (default: 3)",
     ),
+    STALL_LIMIT,
     POOLING,
     MMPROJ,
 ];
@@ -97,10 +105,13 @@ pub fn help() -> String {
          command goes on too:\n\n\
          \x20 0    every request has its result\n\
          \x20 1    it cannot work: a wrong option, a missing file, another job's results\n\
-         \x20 75   it failed and may work the next time: a full drive, for example\n\
+         \x20 75   it failed and may work the next time: a full drive, for example, or\n\
+         \x20      nothing that moved for as long as --stall-limit says\n\
          \x20 129  stopped by SIGHUP, with all there is saved, as with the next two\n\
          \x20 130  stopped by Ctrl+C\n\
          \x20 143  stopped by SIGTERM\n\n\
+         Once a second it tells systemd, or whatever else has the socket in\n\
+         NOTIFY_SOCKET, how far it is and whether anything moves.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
@@ -119,6 +130,14 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     if let Some(extra) = args.positional(3) {
         return Err(Failure::never(format!("unexpected argument '{extra}'")));
     }
+    WATCH.start(stall_limit(&args).map_err(Failure::never)?, || {
+        // Something hangs. What there is can be saved unless that is it.
+        if let Some(job) = JOB.get() {
+            std::thread::spawn(|| job.end(AGAIN));
+            std::thread::sleep(LAST_SAVE);
+        }
+        term::leave(AGAIN)
+    });
     let save_every: f64 = number(&args, "save-every")?.unwrap_or(SAVE_EVERY);
     if !(0.01..=86400.0).contains(&save_every) {
         let message = "--save-every is 0.01 to 86400 seconds";
@@ -126,6 +145,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     }
     let model = models::resolve(name).map_err(Failure::never)?;
     let id = serve::id_of(&model);
+    let loading = WATCH.begin(Kind::Loading, format!("loading {id}"));
     let plan = Plan {
         requests: PathBuf::from(requests),
         results: PathBuf::from(results),
@@ -137,9 +157,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         save_every: Duration::from_secs_f64(save_every),
         tries: number(&args, "tries")?.unwrap_or(TRIES).max(1),
     };
-    term::before_the_end(|status| match JOB.get() {
-        Some(job) => job.stop(status),
-        None => term::leave(status),
+    term::before_the_end(|status| {
+        WATCH.stopping();
+        match JOB.get() {
+            Some(job) => job.stop(status),
+            None => term::leave(status),
+        }
     });
 
     // Whether there is anything to do shows before the model is loaded.
@@ -157,6 +180,8 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let loaded = load_model(name, &args)?;
     let mut server = serve::open_model(&loaded.model, name, &args, true)?;
     server.model_id = id;
+    drop(loading);
+    WATCH.ready();
     let embeds = server.embedder.is_some();
 
     let answer = |line: &Line, job: &Arc<InJob>| {
@@ -257,6 +282,7 @@ fn fingerprint(path: &Path) -> io::Result<String> {
         file.seek(SeekFrom::Start(from))?;
         file.read_exact(&mut bytes)?;
         hash.update(&bytes);
+        pulse::beat();
         Ok(())
     };
     read(0, len.min(SMALL))?;

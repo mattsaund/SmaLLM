@@ -23,6 +23,7 @@
 
 use super::{Image, Limits};
 use crate::error::{Error, Result};
+use crate::pulse;
 
 /// Where each of the 64 frequencies in zigzag order goes in a block, row
 /// after row. The extra entries catch runs that go past the end, as
@@ -648,7 +649,8 @@ impl<'a> Decoder<'a> {
             0 => usize::MAX,
             interval => interval,
         };
-        for unit in &units {
+        for (index, unit) in units.iter().enumerate() {
+            pulse::beat_at(index, 1024);
             for &(which, x, y) in unit {
                 self.block(scan, bits, which, x, y)?;
             }
@@ -740,6 +742,7 @@ impl<'a> Decoder<'a> {
             let quant = &self.quant[component.tq];
             let blocks = component.stride / 8;
             for y in 0..component.height.div_ceil(8) {
+                pulse::beat_at(y, 8);
                 for x in 0..component.width.div_ceil(8) {
                     let at = (y * blocks + x) * 64;
                     let mut block = [0i16; 64];
@@ -772,6 +775,7 @@ impl<'a> Decoder<'a> {
         let mut lines: Vec<Vec<u8>> = vec![Vec::new(); count];
         let mut row = vec![0u8; width * 3];
         for y in 0..height {
+            pulse::beat_at(y, 64);
             for (sampler, line) in samplers.iter_mut().zip(&mut lines) {
                 *line = sampler.next_row();
             }

@@ -8,6 +8,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use smallm::json::Json;
+use smallm::pulse;
 use smallm::request::from_base64;
 
 use super::super::api::Server;
@@ -171,6 +172,7 @@ impl Mail {
     }
 
     fn wait<'g>(&self, waiting: MutexGuard<'g, Waiting>) -> MutexGuard<'g, Waiting> {
+        let _client = pulse::outside();
         self.changed
             .wait(waiting)
             .unwrap_or_else(|poisoned| poisoned.into_inner())

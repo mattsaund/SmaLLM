@@ -333,6 +333,8 @@ seconds (llama.cpp 1.3 and 2.3).
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |
 | Web UI, metrics | Metrics (`/metrics`) | Both | Desktop app |
+| Jobs from a file that go on after a crash or a power cut, with the same results | Yes (`smallm batch`) | No | No |
+| Tells a program that hangs from one that takes long | Yes (`/health`, systemd's messages, `--stall-limit`) | `/health` says that it runs | No |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
 | Convert and quantize | No | Yes, with importance matrices | Quantize on create |
 | Perplexity and evaluation | Perplexity, KL divergence, HellaSwag, WinoGrande, multiple choice | The same | No |

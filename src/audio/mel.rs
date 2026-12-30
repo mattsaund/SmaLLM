@@ -20,6 +20,7 @@
 use std::f64::consts::PI;
 
 use super::fft::{Complex, RealFft};
+use crate::pulse;
 
 /// Samples a second that the spectrogram is made of.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -183,6 +184,7 @@ impl LogMel {
             }
             let mut logs = vec![0.0f32; frames * self.bands];
             for index in 0..frames {
+                pulse::beat_at(index, 64);
                 let start = index * HOP;
                 for (j, value) in frame.iter_mut().enumerate() {
                     *value = padded.get(start + j).copied().unwrap_or(0.0) * self.window[j];

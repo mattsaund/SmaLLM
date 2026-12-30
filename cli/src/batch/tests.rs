@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use super::book::journal_of;
 use super::request::Line;
-use super::{Done, Failure, Plan, open, reply};
+use super::{Done, Plan, open, reply};
+use crate::failure::Failure;
 use crate::server::http::InJob;
 use smallm::json::Json;
 
@@ -267,19 +268,4 @@ fn two_programs_do_not_work_on_one_job() {
     );
     drop(first);
     assert!(open(&plan).unwrap().is_some());
-}
-
-#[test]
-fn an_error_says_whether_to_try_again() {
-    let missing = std::fs::read("/there/is/no/such/file").unwrap_err();
-    let failure = Failure::from(format!("model.gguf: {missing}"));
-    assert!(!failure.again, "{failure:?}");
-    let message = "--device: there is no GPU '9'".to_string();
-    assert!(!Failure::from(message).again);
-    // A full drive, on systems that number their errors like Linux.
-    if cfg!(target_os = "linux") {
-        let full = std::io::Error::from_raw_os_error(28);
-        assert!(Failure::from(format!("results: {full}")).again);
-        assert!(Failure::of_system("results", &full).again);
-    }
 }

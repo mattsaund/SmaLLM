@@ -20,6 +20,7 @@ use smallm::generate::{Finish, Options};
 use smallm::json::Json;
 use smallm::media::Kind as MediaKind;
 use smallm::model::Pooling;
+use smallm::pulse;
 use smallm::request::{Job, Kind, inputs};
 
 use super::api::{Asked, Server, parse_body, run, send_error, send_json, together};
@@ -109,7 +110,7 @@ impl Server {
     ) -> smallm::Result<Json> {
         let Asked { job, tokens } = asked;
         let tokenizer = self.model.tokenizer();
-        let out = || out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let out = || pulse::lock(out);
         let options = asked.options(index % job.count);
         let slot = context.index;
         let (mut text, mut ids) = (String::new(), Vec::new());

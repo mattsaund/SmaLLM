@@ -68,6 +68,7 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 use crate::generate::Finish;
 use crate::model::{Model, Session, Vocoder};
+use crate::pulse;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 
@@ -175,6 +176,7 @@ impl<'a> Reporter<'a> {
     fn tell(&mut self, tokens: usize, samples: &[f32]) -> bool {
         let new = samples.get(self.heard..).unwrap_or_default();
         self.heard = self.heard.max(samples.len());
+        pulse::has_written(tokens.saturating_sub(self.tokens));
         self.tokens = tokens;
         (self.listen)(Progress {
             tokens,
@@ -393,6 +395,7 @@ impl Speech {
         let shared = shared.take_while(|(have, want)| have == want).count();
         session.truncate(shared.min(prompt.len() - 1));
         let reused = session.tokens().len();
+        pulse::reads(prompt.len(), reused);
         session.start_prompt();
         session.eval(&prompt[reused..])?;
         session.start_answer();
@@ -420,6 +423,7 @@ impl Speech {
             }
             after_line = token == self.line;
             generated += 1;
+            pulse::has_written(1);
             if ends {
                 break Finish::End;
             }

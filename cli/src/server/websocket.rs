@@ -14,6 +14,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use smallm::pulse;
 use smallm::request::from_base64;
 
 use super::http::{self, Rejection, Request};
@@ -192,13 +193,11 @@ impl<W: Write> Sender<W> {
             }
         }
         bytes.extend_from_slice(payload);
-        let mut out = self
-            .out
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = pulse::lock(&self.out);
         if !self.is_open() {
             return false;
         }
+        let _slow = pulse::outside();
         let sent = out.write_all(&bytes).and_then(|()| out.flush()).is_ok();
         // A write that failed may have left half of a frame behind.
         if !sent || kind == CLOSE {

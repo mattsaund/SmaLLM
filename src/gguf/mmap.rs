@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::error::Result;
+use crate::pulse;
 
 /// Files that are mapped together start at multiples of this, which is what
 /// Windows maps at and a multiple of every page size in use.
@@ -130,20 +131,37 @@ impl Mapping {
     /// file is larger than the process may lock (`ulimit -l` on Linux), and
     /// for anyone but root on DragonFly BSD, illumos and Solaris. Windows lets
     /// a process lock as much as it may hold at least, so that is raised first.
+    ///
+    /// This is done a piece at a time, so that who watches sees it go on. When
+    /// it fails, nothing stays locked.
     #[cfg(unix)]
     pub fn lock(&self) -> std::io::Result<()> {
-        if self.len == 0 {
-            return Ok(());
-        }
-        for file in &self.files {
+        for (index, piece) in self.pieces().enumerate() {
             // SAFETY: the range is this mapping's own, which stays valid for
             // as long as `self` does. Locking only changes how pages are
             // kept.
-            if unsafe { sys::mlock(self.ptr.add(file.start).cast(), file.len()) } != 0 {
-                return Err(std::io::Error::last_os_error());
+            if unsafe { sys::mlock(self.ptr.add(piece.start).cast(), piece.len()) } != 0 {
+                let error = std::io::Error::last_os_error();
+                for piece in self.pieces().take(index) {
+                    // SAFETY: as above.
+                    unsafe { sys::munlock(self.ptr.add(piece.start).cast(), piece.len()) };
+                }
+                return Err(error);
             }
+            pulse::beat();
         }
         Ok(())
+    }
+
+    /// The files in pieces that a slow drive reads in less than a second. Each
+    /// begins with a page.
+    #[cfg(any(unix, windows))]
+    fn pieces(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        const PIECE: usize = 16 * 1024 * 1024;
+        self.files.iter().flat_map(|file| {
+            let starts = file.clone().step_by(PIECE);
+            starts.map(|start| start..(start + PIECE).min(file.end))
+        })
     }
 
     /// Reads every page of the file into memory and keeps it there, as above.
@@ -174,10 +192,11 @@ impl Mapping {
                 most + more,
             ))?;
         }
-        for file in &self.files {
+        for piece in self.pieces() {
             // SAFETY: the range is this mapping's own, which stays valid for as
             // long as `self` does. Locking only changes how pages are kept.
-            failed(unsafe { sys::VirtualLock(self.ptr.add(file.start).cast(), file.len()) })?;
+            failed(unsafe { sys::VirtualLock(self.ptr.add(piece.start).cast(), piece.len()) })?;
+            pulse::beat();
         }
         Ok(())
     }
@@ -464,6 +483,7 @@ mod sys {
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
         pub fn mlock(addr: *const c_void, len: usize) -> c_int;
+        pub fn munlock(addr: *const c_void, len: usize) -> c_int;
         pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     }
 }

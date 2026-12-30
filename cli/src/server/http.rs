@@ -231,7 +231,10 @@ impl Client for TcpStream {
         }
         let gone = match self.peek(&mut [0]) {
             Ok(read) => read == 0,
-            Err(error) => error.kind() != io::ErrorKind::WouldBlock,
+            Err(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ),
         };
         let _ = self.set_nonblocking(false);
         gone

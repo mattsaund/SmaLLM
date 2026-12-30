@@ -14,6 +14,8 @@
 
 use std::f64::consts::PI;
 
+use crate::pulse;
+
 /// How the old samples around a new one are weighed: by a sinc under a window.
 struct Filter {
     /// The cutoff, as a share of the lower of the two highest frequencies.
@@ -180,6 +182,7 @@ impl Resampler {
         // The last new sample whose old ones are all here.
         let mut out = Vec::new();
         while self.place(self.made).0 + 1 + self.half <= old {
+            pulse::beat_at(out.len(), 4096);
             out.push(self.sample(self.made));
             self.made += 1;
         }

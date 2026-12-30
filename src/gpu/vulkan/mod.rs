@@ -34,7 +34,11 @@ fn check(what: &str, status: ffi::Status) -> Result<()> {
         0.. => return Ok(()),
         -1 => "out of memory",
         -2 => "out of GPU memory",
-        -4 => "the GPU stopped working",
+        -4 => {
+            // The device stays lost.
+            pulse::breaks();
+            "the GPU stopped working"
+        }
         -9 => "no driver that fits",
         code => return Err(Error::invalid(format!("Vulkan: {what}: error {code}"))),
     };

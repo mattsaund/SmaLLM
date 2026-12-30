@@ -2,7 +2,7 @@
 //!
 //! | Method | Path           | Purpose                            |
 //! |--------|----------------|------------------------------------|
-//! | GET    | `/health`      | Liveness check.                    |
+//! | GET    | `/health`      | Whether the work gets anywhere, see `watch/`. |
 //! | GET    | `/v1/models`   | Names the models.                  |
 //! | GET    | `/metrics`     | What the loaded ones did.          |
 //! | GET    | `/v1/realtime` | A conversation over a WebSocket, see `realtime/`. |
@@ -12,16 +12,18 @@
 //! With one model, every request is for it, whatever name it gives. With
 //! several, a request's `model` says which. Weights are read in place, so
 //! loading takes milliseconds, and a loaded model costs what its contexts
-//! hold. The one that rested longest makes room for another.
+//! hold. The one that rested longest makes room for another. Models are loaded
+//! one after another, and the list of them stays free for others meanwhile.
 
-use std::io::{BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use smallm::json::Json;
+use smallm::pulse;
 
 use super::api::{Server, send_error, send_json};
 use super::form;
@@ -30,6 +32,7 @@ use super::ollama;
 use super::realtime;
 use super::websocket;
 use crate::models;
+use crate::watch::{Kind, WATCH, Working};
 
 /// Connections served at once. More than this are turned away, which keeps
 /// a flood of requests from exhausting threads.
@@ -38,8 +41,10 @@ const MAX_CONNECTIONS: usize = 32;
 /// How long a client may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a client of a WebSocket may take to read what it is sent.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a client may read nothing of what it is sent. One that never goes
+/// on would keep a context for good. A conversation in real time has less.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(600);
+const LIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The protocol of the realtime API, and what an API key follows in the name of
 /// another. OpenAI's client for browsers names them, since a page cannot send
@@ -63,7 +68,10 @@ struct Entry {
 
 /// Every model of a server.
 pub struct Hub {
+    /// Nobody holds these for longer than a look takes.
     entries: Mutex<Vec<Entry>>,
+    /// Whose turn it is to load a model.
+    loading: Mutex<()>,
     /// Whether there is one model only.
     single: bool,
     open: Open,
@@ -72,6 +80,28 @@ pub struct Hub {
     /// When set, requests must carry it as a bearer token.
     api_key: Option<String>,
     connections: AtomicUsize,
+    /// Requests so far, which numbers them.
+    requests: AtomicUsize,
+}
+
+/// A client that may be slow to read what it is sent.
+struct Slow(TcpStream);
+
+impl Write for Slow {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _slow = pulse::outside();
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Client for Slow {
+    fn gone(&self) -> bool {
+        self.0.gone()
+    }
 }
 
 impl Hub {
@@ -92,21 +122,26 @@ impl Hub {
         });
         Hub {
             entries: Mutex::new(entries.collect()),
+            loading: Mutex::new(()),
             single,
             open,
             most,
             api_key,
             connections: AtomicUsize::new(0),
+            requests: AtomicUsize::new(0),
         }
+    }
+
+    fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The model that a request wants, loaded. A part of a name is enough if
     /// it singles one out, and without a name there has to be one only.
     pub fn model(&self, wanted: Option<&str>) -> Result<Arc<Server>, String> {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = self.entries();
         let ids: Vec<&str> = entries.iter().map(|entry| &entry.id[..]).collect();
         let Some(index) = choose(&ids, wanted) else {
             let what = match wanted {
@@ -120,7 +155,15 @@ impl Hub {
         if let Some(server) = &entries[index].server {
             return Ok(Arc::clone(server));
         }
+        drop(entries);
+        let _turn = pulse::lock(&self.loading);
+        // Whoever had the turn before may have wanted the same one.
+        let mut entries = self.entries();
+        if let Some(server) = &entries[index].server {
+            return Ok(Arc::clone(server));
+        }
         // Room for it first. A model that answers a request stays.
+        let mut unloaded = Vec::new();
         while entries.iter().filter(|e| e.server.is_some()).count() >= self.most {
             let idle = entries
                 .iter_mut()
@@ -128,17 +171,32 @@ impl Hub {
             match idle.min_by_key(|entry| entry.used) {
                 Some(entry) => {
                     eprintln!("unloading {}", entry.id);
-                    entry.server = None;
+                    unloaded.extend(entry.server.take());
                 }
                 None => break,
             }
         }
-        let entry = &mut entries[index];
-        let mut server = (self.open)(&entry.name)?;
-        server.model_id = entry.id.clone();
+        let (name, id) = (entries[index].name.clone(), entries[index].id.clone());
+        drop(entries);
+        // What the others need goes on without the list being held, as this
+        // may take a while.
+        drop(unloaded);
+        let mut server = {
+            let _waits = pulse::wait();
+            let _loads = WATCH.begin(Kind::Loading, format!("loading {id}"));
+            (self.open)(&name)?
+        };
+        server.model_id = id;
         let server = Arc::new(server);
-        entry.server = Some(Arc::clone(&server));
+        self.entries()[index].server = Some(Arc::clone(&server));
         Ok(server)
+    }
+
+    /// Has a request for a model watched for as long as the result lives.
+    fn watched(&self, request: &Request) -> Working<'static> {
+        let number = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
+        let name = format!("request {number} ({})", request.path);
+        WATCH.begin(Kind::Request, name)
     }
 
     /// Accepts connections until the process ends.
@@ -155,8 +213,8 @@ impl Hub {
             let spawned = std::thread::Builder::new()
                 .name("smallm-http".to_string())
                 .spawn(move || {
-                    hub.connection(stream);
-                    hub.connections.fetch_sub(1, Ordering::Relaxed);
+                    let connection = Connection(hub);
+                    connection.0.connection(stream);
                 });
             if spawned.is_err() {
                 self.connections.fetch_sub(1, Ordering::Relaxed);
@@ -167,18 +225,25 @@ impl Hub {
     /// Serves the one request of a connection.
     fn connection(&self, stream: TcpStream) {
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let _ = stream.set_nodelay(true);
-        let Ok(mut writer) = stream.try_clone() else {
+        let Ok(writer) = stream.try_clone() else {
             return;
         };
+        let mut writer = Slow(writer);
         let mut reader = BufReader::new(stream);
         let outcome = match Request::read(&mut reader) {
             Ok(Some(request)) if websocket::is_wanted(&request) => {
-                self.upgrade(&request, reader, writer)
+                self.upgrade(&request, reader, writer.0)
             }
             Ok(Some(request)) => self.route(&request, &mut writer),
             Ok(None) => Ok(()),
-            Err(rejection) => send_error(&mut writer, rejection.status, rejection.message),
+            Err(rejection) => {
+                let sent = send_error(&mut writer, rejection.status, rejection.message);
+                let _ = writer.0.shutdown(Shutdown::Write);
+                hear_out(reader);
+                sent
+            }
         };
         // A failed write means the client left. There is nobody to tell.
         let _ = outcome;
@@ -209,6 +274,7 @@ impl Hub {
         if !matches!(&request.path[..], "/v1/realtime" | "/realtime") {
             return send_error(out, 404, "WebSockets are for /v1/realtime");
         }
+        let _work = self.watched(request);
         let server = match self.model(request.query_value("model")) {
             Ok(server) => server,
             Err(message) => return send_error(out, 404, &message),
@@ -217,7 +283,7 @@ impl Hub {
             Ok(head) => head,
             Err(rejection) => return send_error(out, rejection.status, rejection.message),
         };
-        out.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        out.set_write_timeout(Some(LIVE_WRITE_TIMEOUT))?;
         out.write_all(head.as_bytes())?;
         realtime::serve(&server, request, reader, stream);
         Ok(())
@@ -235,7 +301,8 @@ impl Hub {
         }
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/health" | "/v1/health") => {
-                send_json(out, 200, &Json::object([("status", Json::string("ok"))]))
+                let (status, health) = WATCH.health();
+                send_json(out, status, &health)
             }
             ("GET", "/v1/models" | "/models") => send_json(out, 200, &self.list()),
             ("GET", "/metrics") => http::respond(
@@ -260,10 +327,19 @@ impl Hub {
                 "/health" | "/v1/health" | "/v1/models" | "/models" | "/metrics" | "/"
                 | "/api/version" | "/api/tags" | "/api/ps",
             ) => send_error(out, 405, "method not allowed"),
-            _ => match self.model(self.wanted(request).as_deref()) {
-                Ok(server) => server.route(request, out),
-                Err(message) => send_error(out, 404, &message),
-            },
+            _ => {
+                // Others only ask how things are, which takes no time.
+                let works = request.method == "POST";
+                let _work = works.then(|| self.watched(request));
+                let answered = match self.model(self.wanted(request).as_deref()) {
+                    Ok(server) => server.route(request, out),
+                    Err(message) => send_error(out, 404, &message),
+                };
+                if works {
+                    WATCH.done();
+                }
+                answered
+            }
         }
     }
 
@@ -285,12 +361,9 @@ impl Hub {
 
     /// What the loaded models did, as Prometheus reads it.
     fn metrics(&self) -> String {
-        let entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out = String::new();
-        for server in entries.iter().filter_map(|entry| entry.server.as_ref()) {
+        WATCH.metrics(&mut out);
+        for server in self.entries().iter().filter_map(|e| e.server.as_ref()) {
             server.metrics(&mut out);
         }
         out
@@ -298,10 +371,7 @@ impl Hub {
 
     /// The models in Ollama's shape, or only those that are loaded.
     fn tags(&self, loaded: bool) -> Json {
-        let entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = self.entries();
         let entries = entries.iter().filter(|e| !loaded || e.server.is_some());
         let models = entries.map(|entry| {
             let path = Path::new(&entry.name);
@@ -315,10 +385,7 @@ impl Hub {
 
     /// The models, and which of them are loaded.
     fn list(&self) -> Json {
-        let entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = self.entries();
         let models = entries.iter().map(|entry| {
             let status = match entry.server {
                 Some(_) => "loaded",
@@ -344,6 +411,27 @@ impl Hub {
             ("object", Json::string("list")),
             ("data", Json::Array(models.collect())),
         ])
+    }
+}
+
+/// Reads what a client still sends that was refused, for a moment. A connection
+/// that is closed with something unread is reset, which can take the answer
+/// away before the client has read it.
+fn hear_out(mut reader: BufReader<TcpStream>) {
+    const MOMENT: Duration = Duration::from_secs(2);
+    let _ = reader.get_ref().set_read_timeout(Some(MOMENT));
+    let began = Instant::now();
+    let mut heard = vec![0; 1 << 16];
+    while began.elapsed() < MOMENT && reader.read(&mut heard).is_ok_and(|count| count > 0) {}
+}
+
+/// A connection that is served. It counts no more once this is gone, also when
+/// answering it panicked.
+struct Connection(Arc<Hub>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -467,6 +555,65 @@ mod tests {
                 line.status
             );
         }
+    }
+
+    #[test]
+    fn others_are_answered_while_a_model_loads() {
+        use std::sync::mpsc;
+        let (loads, began) = mpsc::channel();
+        let (go_on, may) = mpsc::channel::<()>();
+        // Loading takes until the test says so.
+        let (loads, may) = (Mutex::new(loads), Mutex::new(may));
+        let open = Box::new(move |name: &str| {
+            loads.lock().unwrap().send(name.to_string()).unwrap();
+            may.lock().unwrap().recv().unwrap();
+            Err(format!("{name} is broken"))
+        });
+        let names = ["a", "b"].map(|name| (name.to_string(), name.to_string()));
+        let hub = &Hub::new(names.to_vec(), open, 2, None);
+        std::thread::scope(|scope| {
+            let load = |name: &'static str| {
+                scope.spawn(move || {
+                    let body = format!("{{\"model\":\"{name}\"}}");
+                    ask(hub, "POST", "/v1/completions", &body).0
+                })
+            };
+            let first = load("a");
+            assert_eq!(began.recv().unwrap(), "a");
+            let second = load("b");
+            for path in ["/health", "/metrics", "/v1/models", "/api/tags", "/"] {
+                assert_eq!(ask(hub, "GET", path, "").0, 200, "{path}");
+            }
+            // One after another.
+            assert!(began.recv_timeout(Duration::from_millis(50)).is_err());
+            go_on.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), 404);
+            assert_eq!(began.recv().unwrap(), "b");
+            go_on.send(()).unwrap();
+            assert_eq!(second.join().unwrap(), 404);
+        });
+    }
+
+    #[test]
+    fn a_request_that_is_too_large_is_told_so() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = Hub::new(Vec::new(), Box::new(|_| Err(String::new())), 1, None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| hub.connection(listener.accept().unwrap().0));
+            let mut client = TcpStream::connect(address).unwrap();
+            let length = http::MAX_BODY + 1;
+            let head = format!("POST /v1/completions HTTP/1.1\r\ncontent-length: {length}\r\n\r\n");
+            client.write_all(head.as_bytes()).unwrap();
+            // It sends all of it before it reads, as most clients do.
+            let piece = vec![b' '; 1 << 20];
+            for _ in 0..length / piece.len() {
+                client.write_all(&piece).unwrap();
+            }
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+        });
     }
 
     #[test]

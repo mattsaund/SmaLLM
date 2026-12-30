@@ -14,6 +14,7 @@
 use super::inflate::inflate_zlib;
 use super::{Image, Limits};
 use crate::error::{Error, Result};
+use crate::pulse;
 
 /// What every PNG file begins with.
 pub(super) const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
@@ -185,6 +186,7 @@ pub(super) fn decode(data: &[u8], limits: &Limits) -> Result<Image> {
 fn unfilter(rows: &mut [u8], row_bytes: usize, step: usize) -> Result<()> {
     let stride = 1 + row_bytes;
     for y in 0..rows.len() / stride {
+        pulse::beat_at(y, 64);
         let (done, rest) = rows.split_at_mut(y * stride);
         let above = match y {
             0 => None,

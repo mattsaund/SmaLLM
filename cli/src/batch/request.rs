@@ -13,6 +13,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 use smallm::json::Json;
+use smallm::pulse;
 
 use crate::sha256::Sha256;
 
@@ -82,6 +83,8 @@ impl Lines {
 
     /// The text of the next line that has any.
     fn text(&mut self) -> io::Result<Option<Vec<u8>>> {
+        // A long file is gone through more than once before the work begins.
+        pulse::beat();
         let mut text = Vec::new();
         while self.input.read_until(b'\n', &mut text)? > 0 {
             // Editors on Windows begin a file with a mark.

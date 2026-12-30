@@ -23,12 +23,14 @@ use super::{
     describe, load_model, overflow_options, sampler_config, session_config,
 };
 use crate::args::{self, Args, Spec, switch, value};
-use crate::models;
+use crate::failure::{AGAIN, Failure};
 use crate::server::api::Server;
 use crate::server::hub::Hub;
 use crate::server::pool::Pool;
 use crate::server::realtime::Listening;
 use crate::server::speech::{Speaking, Talker};
+use crate::watch::{STALL_LIMIT, WATCH, stall_limit};
+use crate::{models, term};
 
 /// Requests answered at once when the command line does not say.
 pub const PARALLEL: usize = 4;
@@ -36,7 +38,7 @@ pub const PARALLEL: usize = 4;
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 14] = [
+const SPECS: [Spec; 15] = [
     value(
         "host",
         None,
@@ -65,6 +67,7 @@ const SPECS: [Spec; 14] = [
         "Have the model read what is after a gap in code before what is ahead of it, \
          as some models prefer",
     ),
+    STALL_LIMIT,
     POOLING,
     MMPROJ,
     VOICE,
@@ -105,13 +108,19 @@ pub fn help() -> String {
          transcripts at /v1/realtime?intent=transcription.\n\
          The sampling options set the defaults for requests that do not give\n\
          their own.\n\n\
+         /health tells whether the work gets anywhere, with a count that moves\n\
+         several times a second meanwhile. The same goes to systemd, or whatever\n\
+         else has the socket in NOTIFY_SOCKET, once a second. The program ends\n\
+         with status 1 when it cannot work, and with 75 when it may help to\n\
+         start it again.\n\n\
          Options:\n{}",
         args::describe(&specs())
     )
 }
 
-pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
+pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let args = Args::parse(raw, &specs())?;
+    WATCH.start(stall_limit(&args)?, || term::leave(AGAIN));
     let host = args.get("host").unwrap_or("127.0.0.1");
     let port: u16 = args.number("port")?.unwrap_or(8080);
     let api_key = args.get("api-key").map(str::to_string);
@@ -135,18 +144,18 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         list.push((path.to_string_lossy().into_owned(), id));
     }
     if list.is_empty() {
-        return Err("no models are downloaded. Usage: smallm serve <model>".to_string());
+        let message = "no models are downloaded. Usage: smallm serve <model>";
+        return Err(Failure::never(message.to_string()));
     }
     for option in ["lora", "control-vector", "model-draft", "mmproj", "voice"] {
         if list.len() > 1 && args.given(option) {
-            return Err(format!(
-                "--{option} is for one model, and there are several"
-            ));
+            let message = format!("--{option} is for one model, and there are several");
+            return Err(Failure::never(message));
         }
     }
 
     let listener = TcpListener::bind((host, port))
-        .map_err(|error| format!("cannot listen on {host}:{port}: {error}"))?;
+        .map_err(|error| Failure::of_system(&format!("cannot listen on {host}:{port}"), &error))?;
     let address = listener
         .local_addr()
         .map_or_else(|_| format!("{host}:{port}"), |address| address.to_string());
@@ -165,6 +174,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         eprintln!("{count} models, loaded when a request wants them, {most} at a time");
     }
     eprintln!("listening on http://{address}");
+    WATCH.ready();
 
     Arc::new(hub).run(listener);
     Ok(())

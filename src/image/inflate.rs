@@ -15,6 +15,7 @@
 //! past what the image needs.
 
 use crate::error::{Error, Result};
+use crate::pulse;
 
 /// Bits that the table of a code is indexed by.
 const FAST_BITS: u32 = 10;
@@ -259,6 +260,8 @@ pub(super) fn inflate_zlib(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 fn inflate(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<()> {
     let mut bits = Bits::new(data);
     loop {
+        // A block is some ten thousand bytes in most files.
+        pulse::beat_within();
         let last = bits.take(1)? == 1;
         match bits.take(2)? {
             0 => {

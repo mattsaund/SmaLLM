@@ -18,9 +18,10 @@ use std::sync::Arc;
 use smallm::files;
 
 use super::journal::{Head, Journal, Past};
+use super::lock;
 use super::reply;
 use super::request::Lines;
-use super::{Failure, lock};
+use crate::failure::Failure;
 use crate::server::http::InJob;
 
 /// A request that someone works on.

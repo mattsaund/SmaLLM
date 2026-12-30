@@ -104,6 +104,7 @@ SmaLLM/
 │   ├── threads.rs           the thread pool
 │   ├── pulse.rs             a count that moves while anything is computed, for watchers
 │   ├── files.rs             files that a power cut leaves whole
+│   ├── checksum.rs          XXH64, which tells a saved context that was damaged
 │   ├── image/               PNG and JPEG files to pixels, as stb_image makes them
 │   │   ├── mod.rs           the Image type, size limits, turning by EXIF
 │   │   ├── png.rs           chunks, filters, palettes, interlacing
@@ -424,6 +425,10 @@ SmaLLM/
 │       │   ├── journal.rs   what is kept beside the results while a job runs
 │       │   ├── lock.rs      keeps two programs from working on the same job
 │       │   └── tests.rs     jobs broken off at every kind of moment
+│       ├── watch/           tells whether the work gets anywhere
+│       │   ├── mod.rs       the pieces of work, and who is stuck
+│       │   └── notify.rs    messages to systemd, or whatever else watches
+│       ├── failure.rs       whether it helps to start a command again
 │       ├── server/          the HTTP API
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── websocket.rs WebSockets, for the realtime API
@@ -455,6 +460,7 @@ SmaLLM/
 │       ├── sha256.rs        checks downloads against Hugging Face
 │       └── term.rs          Ctrl+C and other signals, colors and the terminal width
 ├── program/                 the program's main, a crate compiled for speed
+│   └── tests/watched.rs     the program as whoever starts it sees it: killed, watched
 ├── text/                    what works on text, as a crate compiled for size
 │   └── src/
 │       ├── lib.rs           the module list

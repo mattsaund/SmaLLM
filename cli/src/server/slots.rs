@@ -2,32 +2,51 @@
 //! shape llama.cpp's server gave them.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
-use std::path::{Path, PathBuf};
+use std::io::BufReader;
+use std::path::Path;
 use std::time::Instant;
 
 use smallm::Session;
+use smallm::files;
 use smallm::json::Json;
 
 use super::api::{Server, send_error, send_json};
 use super::http::{Client, Request};
 
 impl Server {
-    /// Handles `GET /slots`: what each slot holds, and whether it is busy.
+    /// Handles `GET /slots`: what each slot holds, or how far the request is
+    /// that it is busy with.
     pub(super) fn slots(&self, out: &mut impl Client) -> std::io::Result<()> {
         let Some(pool) = &self.pool else {
             return send_json(out, 200, &Json::Array(Vec::new()));
         };
         let count = |n: usize| Json::Number(n as f64);
-        let mut slots = pool.each(|session| {
-            let mut slot = vec![("n_ctx".to_string(), count(pool.n_ctx()))];
-            if let Some(session) = session {
-                slot.push(("n_tokens".to_string(), count(session.tokens().len())));
-                slot.push(("n_bytes".to_string(), count(session.cache_bytes())));
+        let mut slots = pool.each(|slot| {
+            let mut members = vec![("n_ctx", count(pool.n_ctx()))];
+            let busy = Json::Bool(slot.is_err());
+            match slot {
+                Ok(session) => members.extend([
+                    ("n_tokens", count(session.tokens().len())),
+                    ("n_bytes", count(session.cache_bytes())),
+                ]),
+                Err(tokens) => {
+                    let next = Json::object([
+                        ("has_next_token", Json::Bool(true)),
+                        ("n_decoded", count(tokens.written)),
+                    ]);
+                    members.extend([
+                        ("n_prompt_tokens", count(tokens.prompt)),
+                        ("n_prompt_tokens_processed", count(tokens.read)),
+                        ("n_prompt_tokens_cache", count(tokens.held)),
+                        ("next_token", Json::Array(vec![next])),
+                    ]);
+                }
             }
-            let busy = Json::Bool(session.is_none());
-            slot.push(("is_processing".to_string(), busy));
-            slot
+            members.push(("is_processing", busy));
+            let members = members.into_iter();
+            members
+                .map(|(name, value)| (name.to_string(), value))
+                .collect::<Vec<_>>()
         });
         for (index, slot) in slots.iter_mut().enumerate() {
             slot.insert(0, ("id".to_string(), count(index)));
@@ -125,20 +144,9 @@ fn is_plain(name: &str) -> bool {
 }
 
 /// Saves the context, and returns the size of the file. It takes the old
-/// one's place once it is whole.
+/// one's place once all of it is on the drive.
 fn save(session: &Session, path: &Path) -> smallm::Result<u64> {
-    let partial = PathBuf::from(format!("{}.part", path.display()));
-    let write = || -> smallm::Result<u64> {
-        let mut out = BufWriter::new(File::create(&partial)?);
-        session.save(&mut out, b"")?;
-        let file = out.into_inner().map_err(|error| error.into_error())?;
-        let size = file.metadata()?.len();
-        std::fs::rename(&partial, path)?;
-        Ok(size)
-    };
-    write().inspect_err(|_| {
-        let _ = std::fs::remove_file(&partial);
-    })
+    files::replace(path, &mut |mut out| session.save(&mut out, b""))
 }
 
 /// Loads a context, and returns the size of the file.

@@ -8,6 +8,12 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use crate::pulse;
+
+/// Steps between two signs that merging goes on. A long text without a break is
+/// one word to some models.
+const SIGN: usize = 4096;
+
 /// Marks the end of the symbol chain.
 const NONE: usize = usize::MAX;
 
@@ -70,10 +76,14 @@ pub(super) fn merge(
             }
         };
     for right in 1..symbols.len() {
+        pulse::beat_at(right, SIGN);
         consider(&symbols, &mut queue, right - 1, right);
     }
 
+    let mut steps = 0;
     while let Some((_, Reverse(left), right, size)) = queue.pop() {
+        steps += 1;
+        pulse::beat_at(steps, SIGN);
         let (l, r) = (symbols[left], symbols[right]);
         // A queued pair is stale once either side has merged elsewhere:
         // symbols only ever grow or vanish, so the combined size differs.

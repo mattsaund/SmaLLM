@@ -45,15 +45,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use smallm::json::Json;
+use smallm::pulse;
 
+use crate::failure::{AGAIN, Failure};
 use crate::server::http::InJob;
 use crate::term;
+use crate::watch::{Kind, WATCH, Working};
 use book::Book;
 use request::{Line, Lines, digest};
-
-/// The status of a program that failed and may do better the next time:
-/// `EX_TEMPFAIL` of `sysexits.h`.
-pub const AGAIN: u8 = 75;
 
 /// How many requests may be done before one that others wait for.
 const AHEAD: usize = 256;
@@ -63,65 +62,6 @@ const DOUBT: Duration = Duration::from_millis(100);
 
 /// How often the terminal is told how far the job is, at most.
 const TOLD_EVERY: Duration = Duration::from_secs(10);
-
-/// Why a job is not done.
-#[derive(Debug)]
-pub struct Failure {
-    pub message: String,
-    /// Whether it may work the next time without any change.
-    pub again: bool,
-}
-
-impl Failure {
-    /// One that stays until someone changes something.
-    pub fn never(message: String) -> Failure {
-        Failure {
-            message,
-            again: false,
-        }
-    }
-
-    pub fn later(message: String) -> Failure {
-        Failure {
-            message,
-            again: true,
-        }
-    }
-
-    /// What the system said about `what`.
-    pub fn of_system(what: &str, error: &io::Error) -> Failure {
-        use io::ErrorKind::{
-            InvalidInput, IsADirectory, NotADirectory, NotFound, PermissionDenied,
-        };
-        let stays = [
-            InvalidInput,
-            IsADirectory,
-            NotADirectory,
-            NotFound,
-            PermissionDenied,
-        ];
-        Failure {
-            message: format!("{what}: {error}"),
-            again: !stays.contains(&error.kind()),
-        }
-    }
-}
-
-impl From<String> for Failure {
-    /// Errors that come as text name what the system said, if it did, and end
-    /// with its number.
-    fn from(message: String) -> Failure {
-        let number = message.rsplit_once("(os error ").and_then(|(_, rest)| {
-            let digits = rest.split(')').next()?;
-            digits.parse().ok()
-        });
-        let again = number.is_some_and(|number| {
-            let error = io::Error::from_raw_os_error(number);
-            Failure::of_system("", &error).again
-        });
-        Failure { message, again }
-    }
-}
 
 /// What a job is and how it runs.
 pub struct Plan {
@@ -186,12 +126,21 @@ impl Job {
         term::leave(status)
     }
 
+    /// Saves all there is, before the program ends with `status` since
+    /// something in it hangs. The next run is to know what was worked on then.
+    pub fn end(&self, status: u8) -> ! {
+        if let Err(error) = self.state().book.keep() {
+            give_up("the job could not be saved", &error);
+        }
+        term::leave(status)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
-        let state = self.state.lock();
-        state.unwrap_or_else(|poisoned| poisoned.into_inner())
+        pulse::lock(&self.state)
     }
 
     fn wait<'s>(&self, state: MutexGuard<'s, State>, most: Duration) -> MutexGuard<'s, State> {
+        let _waits = pulse::wait();
         let waited = self.changed.wait_timeout(state, most);
         waited.unwrap_or_else(|poisoned| poisoned.into_inner()).0
     }
@@ -252,6 +201,7 @@ impl Opened {
         answer: &Answer<'_>,
     ) -> Result<Done, Failure> {
         let doubtful = self.book.doubtful();
+        WATCH.has_done(self.book.written() as u64);
         let job = Arc::new(Job {
             state: Mutex::new(State {
                 book: self.book,
@@ -272,24 +222,30 @@ impl Opened {
         std::thread::scope(|scope| {
             scope.spawn(|| save(&job, plan.save_every));
             let _over = Over(&job);
+            // Each thread is watched for as long as it works on the job, also
+            // while it only saves something. A drive may hang as well.
+            let begin = || WATCH.begin(Kind::Request, "the job".to_string());
             // Those that got nowhere, each alone.
             for number in doubtful {
+                let work = begin();
                 // The state is let go of before the work begins.
                 let line = job.state().fetch(number);
                 if let Some(line) = line {
-                    work_on(&job, plan, line, answer);
+                    work_on(&job, plan, line, answer, &work);
                 }
             }
             std::thread::scope(|scope| {
                 for _ in 0..plan.parallel.max(1) {
                     scope.spawn(|| {
+                        let work = begin();
                         while let Some(line) = next(&job) {
-                            work_on(&job, plan, line, answer);
+                            work_on(&job, plan, line, answer, &work);
                         }
                     });
                 }
             });
         });
+        let _work = WATCH.begin(Kind::Request, "the end of the job".to_string());
         let mut state = job.state();
         let closed = state.book.close();
         closed.map_err(|error| Failure::of_system("the results", &error))?;
@@ -374,9 +330,11 @@ impl State {
     }
 }
 
-/// Has `answer` answer the request in `line`, and takes its result.
-fn work_on(job: &Job, plan: &Plan, line: Line, answer: &Answer<'_>) {
+/// Has `answer` answer the request in `line`, and takes its result. `work` is
+/// what this thread is watched as.
+fn work_on(job: &Job, plan: &Plan, line: Line, answer: &Answer<'_>, work: &Working<'_>) {
     let number = line.number;
+    work.goes_on_with(format!("request {}", number + 1));
     let begin = || -> io::Result<Option<Arc<InJob>>> {
         let mut state = job.state();
         if state.book.tries(number) >= plan.tries.max(1) {
@@ -409,6 +367,7 @@ fn work_on(job: &Job, plan: &Plan, line: Line, answer: &Answer<'_>) {
         give_up("the results could not be written", &error);
     }
     state.done.answered += 1;
+    WATCH.has_done(state.book.written() as u64);
     if !fine {
         state.done.errors += 1;
         eprintln!("request {}: an error, see its result", number + 1);

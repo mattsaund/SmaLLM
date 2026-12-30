@@ -480,6 +480,10 @@ pub fn load_model(name: &str, args: &Args) -> Result<Loaded, String> {
                 true => " The limit is 'ulimit -l'. Raise it, or set LimitMEMLOCK= for a service.",
                 false => "",
             };
+            // Its number would say that it may work the next time. It will not
+            // before the limit is another one.
+            let error = error.to_string();
+            let error = error.split(" (os error").next().unwrap_or_default();
             format!("--mlock: could not keep the model's {size} in memory: {error}.{help}")
         })?;
         eprintln!("locked the model's {size} in memory");

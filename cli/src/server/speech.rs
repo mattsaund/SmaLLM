@@ -27,6 +27,7 @@ use smallm::Error;
 use smallm::audio::wav;
 use smallm::json::Json;
 use smallm::model::Vocoder;
+use smallm::pulse;
 use smallm::request::from_base64;
 use smallm::speech::{Options, Progress, Speech, Spoken, Voice};
 
@@ -113,7 +114,7 @@ impl Speaking {
     fn sound(&self) -> (u32, u16) {
         match &self.talker {
             Talker::OuteTts { vocoder, .. } => {
-                let vocoder = vocoder.lock().unwrap_or_else(|p| p.into_inner());
+                let vocoder = pulse::lock(vocoder);
                 (vocoder.sample_rate(), 1)
             }
             Talker::Voice(voice) => (voice.rate(), voice.channels()),
@@ -470,7 +471,7 @@ impl Server {
                     listen(Progress { tokens, samples })
                 })?;
                 drop(session);
-                let mut vocoder = vocoder.lock().unwrap_or_else(|p| p.into_inner());
+                let mut vocoder = pulse::lock(vocoder);
                 let spoken = speech.wave(&mut vocoder, written)?;
                 listen(Progress {
                     tokens: spoken.written.codes.len(),

@@ -16,6 +16,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use smallm::model::{Applied, Scales, Start};
+use smallm::pulse::{self, Pulse, Tokens};
 use smallm::{Model, Session};
 
 /// A new conversation goes on from the start of another for at least this
@@ -33,6 +34,8 @@ struct Slot {
     start: Option<Start>,
     /// When it was used last, counted in requests.
     used: u64,
+    /// The work that uses it, and the tokens that work had dealt with before.
+    work: Option<(Arc<Pulse>, Tokens)>,
 }
 
 /// The contexts of a server.
@@ -61,6 +64,7 @@ impl Pool {
             session: Some(session),
             start: None,
             used: 0,
+            work: None,
         });
         Pool {
             slots: Mutex::new(slots.collect()),
@@ -173,15 +177,23 @@ impl Pool {
         }
     }
 
-    /// What `look` sees in each context, `None` for one that is in use.
-    pub fn each<T>(&self, look: impl Fn(Option<&Session>) -> T) -> Vec<T> {
-        self.slots()
-            .iter()
-            .map(|slot| look(slot.session.as_ref()))
-            .collect()
+    /// What `look` sees in each context. One that is in use shows the tokens
+    /// that its request has dealt with instead.
+    pub fn each<T>(&self, look: impl Fn(Result<&Session, Tokens>) -> T) -> Vec<T> {
+        let slots = self.slots();
+        let each = slots.iter().map(|slot| {
+            look(slot.session.as_ref().ok_or_else(|| {
+                let work = slot.work.as_ref();
+                work.map_or(Tokens::default(), |(pulse, before)| {
+                    pulse.tokens().since(*before)
+                })
+            }))
+        });
+        each.collect()
     }
 
     fn wait<'a>(&self, slots: MutexGuard<'a, Vec<Slot>>) -> MutexGuard<'a, Vec<Slot>> {
+        let _waits = pulse::wait();
         self.freed
             .wait(slots)
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -194,6 +206,7 @@ impl Pool {
         let mut slots = self.slots();
         slots[index].session = session;
         slots[index].start = start;
+        slots[index].work = None;
         drop(slots);
         self.freed.notify_all();
     }
@@ -201,6 +214,7 @@ impl Pool {
     fn give(&self, slots: &mut [Slot], index: usize, scales: &Scales) -> Taken<'_> {
         let newest = slots.iter().map(|slot| slot.used).max().unwrap_or(0);
         slots[index].used = newest + 1;
+        slots[index].work = work();
         let mut session = slots[index].session.take();
         if let Some(session) = &mut session {
             let set = session.set_adapters(scales);
@@ -212,6 +226,13 @@ impl Pool {
             session,
         }
     }
+}
+
+/// The work of this thread, and how far it is.
+fn work() -> Option<(Arc<Pulse>, Tokens)> {
+    let pulse = Pulse::current()?;
+    let tokens = pulse.tokens();
+    Some((pulse, tokens))
 }
 
 /// Lets the context at `index`, which was taken, go on from the start of
@@ -286,6 +307,13 @@ pub struct Taken<'a> {
     pool: &'a Pool,
     pub index: usize,
     session: Option<Session>,
+}
+
+impl Taken<'_> {
+    /// Says that this thread uses the context, which another one took.
+    pub fn hand_over(&self) {
+        self.pool.slots()[self.index].work = work();
+    }
 }
 
 impl Deref for Taken<'_> {

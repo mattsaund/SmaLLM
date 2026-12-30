@@ -41,6 +41,7 @@ use smallm::generate::{self, Choice, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
 use smallm::media::{Attachment, Kind as MediaKind, Projector};
 use smallm::model::{Embedder, Pooling, Prompt, normalize};
+use smallm::pulse;
 use smallm::request::{self, Input, Job, Kind, SentCalls};
 use smallm::{Model, SamplerConfig, Session};
 
@@ -49,6 +50,7 @@ use super::pool::{Pool, Taken};
 use super::realtime::Listening;
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 use super::speech::{Format as SpeechFormat, Speaking};
+use crate::watch::WATCH;
 
 /// What the answers of a model took together.
 #[derive(Default)]
@@ -315,8 +317,7 @@ impl Server {
     /// The embedder of an embedding or reranking model, once no other request
     /// has it.
     pub(super) fn held_embedder(&self) -> Option<MutexGuard<'_, Embedder>> {
-        let embedder = self.embedder.as_ref()?.lock();
-        Some(embedder.unwrap_or_else(|poison| poison.into_inner()))
+        Some(pulse::lock(self.embedder.as_ref()?))
     }
 
     /// The tokens of a text to embed, with those that the model wants around
@@ -413,7 +414,7 @@ impl Server {
             Ok(body) => body,
             Err(message) => return send_error(out, 400, &message),
         };
-        let mut decider = decider.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut decider = pulse::lock(decider);
         let decisions = match decider.answer(&body) {
             Ok(decisions) => decisions,
             Err(error) => {
@@ -964,12 +965,25 @@ impl Server {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push((index, result));
         };
-        let work = &work;
+        let (work, helper) = (&work, &WATCH.helper());
         std::thread::scope(|scope| {
-            for mut other in others {
-                scope.spawn(move || work(&mut other));
-            }
+            let others: Vec<_> = others
+                .into_iter()
+                .map(|mut other| {
+                    scope.spawn(move || {
+                        let _helps = helper.begin();
+                        other.hand_over();
+                        work(&mut other);
+                    })
+                })
+                .collect();
             work(&mut session);
+            let _waits = pulse::wait();
+            for other in others {
+                if let Err(panic) = other.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
         });
         drop(session);
         let mut done = done
@@ -991,7 +1005,7 @@ impl Server {
         out: &Mutex<&mut impl Client>,
     ) -> smallm::Result<(Answer, Stats)> {
         let Asked { job, tokens } = asked;
-        let out = || out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let out = || pulse::lock(out);
         let mut options = asked.options(index % job.count);
         options.record = envelope.job.map(|job| job.record(index));
         let mut answer = begun.clone();
@@ -1093,12 +1107,18 @@ pub(super) fn together<T: Sync, R: Send>(
             }
         }
     };
-    let turns = &turns;
+    let (turns, helper) = (&turns, WATCH.helper());
     let mut done = std::thread::scope(|scope| {
         let others: Vec<_> = (1..items.len().min(at_once))
-            .map(|_| scope.spawn(turns))
+            .map(|_| {
+                scope.spawn(|| {
+                    let _helps = helper.begin();
+                    turns()
+                })
+            })
             .collect();
         let mut done = turns();
+        let _waits = pulse::wait();
         for other in others {
             match other.join() {
                 Ok(more) => done.extend(more),
@@ -1121,7 +1141,7 @@ fn begin(
     envelope: &Envelope<'_>,
     out: &Mutex<&mut impl Client>,
 ) -> std::io::Result<()> {
-    let mut out = out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut out = pulse::lock(out);
     for index in first..first + job.count {
         if job.is_chat() {
             let role = envelope.chunk(index, Some("assistant"), Some(""), None, None);

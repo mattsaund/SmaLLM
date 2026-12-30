@@ -19,6 +19,7 @@
 
 use crate::error::{Error, Result};
 use crate::image::Image;
+use crate::pulse;
 
 /// The filter of a resize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,6 +361,7 @@ fn across(
     let weights = Weights::new(in_width, width, filter, torch);
     let mut out = vec![0u8; width * height * 3];
     for y in 0..height {
+        pulse::beat_at(y, 32);
         let row = &pixels[y * in_width * 3..(y + 1) * in_width * 3];
         for x in 0..width {
             let (first, count) = (weights.first[x], weights.count[x]);
@@ -398,6 +400,7 @@ fn down(
     let mut out = vec![0u8; row_len * height];
     let mut sums = vec![0i32; row_len];
     for (y, out_row) in out.chunks_mut(row_len).enumerate() {
+        pulse::beat_at(y, 32);
         let (first, count) = (weights.first[y], weights.count[y]);
         let k = &weights.weights[y * weights.width..];
         sums.fill(1 << (PRECISION - 1));

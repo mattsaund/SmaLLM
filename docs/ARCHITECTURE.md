@@ -868,6 +868,26 @@ The result is the same to the byte, because of three more rules:
 
 `batch/tests.rs` cuts both files at many places and compares the results.
 
+### Telling a long computation from one that hangs
+
+Every parallel loop counts, and so does each wait for a GPU (`pulse.rs`). A loop
+over the rows of a long prompt can take a second on a slow board, so the thread
+that began it counts each share of it that it takes as well. What is long and runs
+on one thread has signs of its own: merging the tokens of a long text, decoding and
+resizing an image, locking a model in memory, saving a context.
+
+A thread carries the pulse of the request it works for, and that is what counts.
+So each request can be told from the others. One that waits says for what: its
+turn, or a client. `cli/src/watch/` looks at all of them once a second. All is
+well once each request that is due has moved since the last time that all was.
+Requests that wait for their turn are not due while others go on. When all of them
+wait, each for the others, they are stuck.
+
+The thread that looks does none of the work, so it would go on in a program that
+hangs. It only says that all is well after it saw the work move. It counts its own
+looks and not the time, so a program that was stopped for an hour is not taken for
+one that hung for an hour.
+
 ### Several conversations at once
 
 Sessions can share what runs the model, its threads and buffers
