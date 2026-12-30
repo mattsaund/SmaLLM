@@ -31,6 +31,8 @@ mod streams;
 mod support;
 
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::Model;
 use super::config::Config;
@@ -42,13 +44,73 @@ use crate::error::{Error, Result};
 use crate::gpu::{self, DeviceChoice, Feature};
 pub use cache::DeviceCache;
 pub use plan::Share;
+use record::FEW;
 use runner::{Goal, Input, Rows, Runner};
+
+/// How many rows a batch of guesses may have without waiting for shaders.
+///
+/// A GPU has other shaders for each number of rows up to [`FEW`]. A driver takes up
+/// to a second to compile a set of them the first time, and a guess wins a few
+/// milliseconds. So an answer goes on with fewer guesses, or without, until they
+/// are there.
+pub struct Ready {
+    /// Bit `n` stands for batches of `n` rows. One row can always run.
+    there: AtomicU32,
+    /// Rows that a batch would have had. Zero for none.
+    wanted: AtomicUsize,
+    /// The most rows that there can be shaders for.
+    limit: AtomicUsize,
+}
+
+impl Ready {
+    fn new() -> Ready {
+        Ready {
+            there: AtomicU32::new(1 << 1),
+            wanted: AtomicUsize::new(0),
+            limit: AtomicUsize::new(FEW),
+        }
+    }
+
+    /// The most rows that a batch can have now, up to `rows`. What is missing for
+    /// `rows` is made from the next batch on.
+    pub fn most(&self, rows: usize) -> usize {
+        let rows = rows.min(self.limit.load(Ordering::Relaxed));
+        let there = self.there.load(Ordering::Relaxed);
+        if there >> rows & 1 == 1 {
+            return rows;
+        }
+        self.wanted.store(rows, Ordering::Relaxed);
+        (there & ((1 << rows) - 1)).ilog2() as usize
+    }
+
+    /// The rows that something is missing for.
+    fn wanted(&self) -> Option<usize> {
+        let rows = self.wanted.load(Ordering::Relaxed);
+        (rows > 0).then_some(rows)
+    }
+
+    /// Takes note of whether batches of `rows` rows can run now. After an error
+    /// there are none of so many any more.
+    fn settle(&self, rows: usize, ready: Result<bool>) {
+        match ready {
+            Ok(false) => return,
+            Ok(true) => _ = self.there.fetch_or(1 << rows, Ordering::Relaxed),
+            Err(_) => _ = self.limit.fetch_min(rows - 1, Ordering::Relaxed),
+        }
+        // Another number may be wanted by now.
+        let relaxed = Ordering::Relaxed;
+        let _ = self.wanted.compare_exchange(rows, 0, relaxed, relaxed);
+    }
+}
 
 /// The GPUs that run the last layers of a model and its output, in the order
 /// of their layers.
 pub struct Devices {
     runners: Vec<Runner>,
     first_layer: usize,
+    ready: Arc<Ready>,
+    /// The rows that shaders are being made for.
+    making: Option<usize>,
 }
 
 impl Devices {
@@ -117,7 +179,31 @@ impl Devices {
         Ok(Some(Devices {
             runners,
             first_layer,
+            ready: Arc::new(Ready::new()),
+            making: None,
         }))
+    }
+
+    /// What says how many rows a batch of guesses may have.
+    pub fn ready(&self) -> Arc<Ready> {
+        Arc::clone(&self.ready)
+    }
+
+    /// Has the shaders made that a batch of guesses would have needed, and says so
+    /// once they are there.
+    fn make_ready(&mut self) {
+        // What was begun comes first, whatever is wanted by now.
+        let Some(rows) = self.making.or_else(|| self.ready.wanted()) else {
+            return;
+        };
+        let last = self.runners.len() - 1;
+        // All of them are asked, so that each one begins.
+        let each = self.runners.iter().enumerate();
+        let ready = each.map(|(at, runner)| runner.is_ready(rows, at == last));
+        let ready = ready.reduce(|one, other| Ok(one? & other?));
+        let ready = ready.unwrap_or(Ok(true));
+        self.making = matches!(ready, Ok(false)).then_some(rows);
+        self.ready.settle(rows, ready);
     }
 
     /// The first layer that runs on a GPU. All that follow do.
@@ -201,7 +287,9 @@ impl Devices {
             Want::Logits(each) => Goal::Each(None, each),
             Want::Some(rows, each) => Goal::Each(Some(rows), each),
         };
-        runner.forward(&mut rows, (input, per_layer), rope, goal)
+        runner.forward(&mut rows, (input, per_layer), rope, goal)?;
+        self.make_ready();
+        Ok(())
     }
 }
 

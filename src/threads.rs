@@ -387,6 +387,14 @@ pub fn default_batch_threads() -> usize {
     core_counts().map_or(logical, |cores| cores.all.clamp(1, logical))
 }
 
+/// Threads for work beside the loops, such as making shaders: one for each CPU
+/// that this process may use, but no more than `most`, nor than [`limit`] allows.
+#[cfg_attr(any(target_env = "musl", not(any(unix, windows))), allow(dead_code))]
+pub(crate) fn helpers(most: usize) -> usize {
+    let allowed = LIMIT.load(Ordering::Relaxed);
+    logical_cpus().min(most).min(allowed).max(1)
+}
+
 fn logical_cpus() -> usize {
     thread::available_parallelism()
         .map(|n| n.get())

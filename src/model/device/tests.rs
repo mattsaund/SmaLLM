@@ -5,7 +5,11 @@
 mod hybrids;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use super::record::FEW;
+use super::{Devices, Ready};
+use crate::error::Error;
 use crate::gguf::Gguf;
 use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
 use crate::kernels;
@@ -64,6 +68,72 @@ impl Tiny {
 
 /// The models with parts of their own that run on GPUs.
 const UNUSUAL: [&str; 2] = ["plamo2", "minimax-01"];
+
+#[test]
+fn a_guess_takes_the_rows_that_have_their_shaders() {
+    let ready = Ready::new();
+    assert_eq!((ready.most(1), ready.wanted()), (1, None));
+    assert_eq!((ready.most(5), ready.wanted()), (1, Some(5)));
+    ready.settle(5, Ok(false));
+    assert_eq!((ready.most(1), ready.wanted()), (1, Some(5)));
+    ready.settle(5, Ok(true));
+    assert_eq!((ready.most(5), ready.wanted()), (5, None));
+    // Fewer rows have shaders of their own.
+    assert_eq!((ready.most(4), ready.wanted()), (1, Some(4)));
+    assert_eq!((ready.most(FEW), ready.wanted()), (5, Some(FEW)));
+    // What arrives leaves alone what is wanted since.
+    assert_eq!((ready.most(3), ready.wanted()), (1, Some(3)));
+    ready.settle(4, Ok(true));
+    assert_eq!((ready.most(4), ready.wanted()), (4, Some(3)));
+    assert_eq!((ready.most(FEW), ready.wanted()), (5, Some(FEW)));
+    // Where there can be none, batches stay smaller.
+    ready.settle(FEW, Err(Error::invalid("no shader")));
+    assert_eq!((ready.most(FEW), ready.wanted()), (5, Some(FEW - 1)));
+    ready.settle(FEW - 1, Ok(true));
+    assert_eq!((ready.most(FEW), ready.wanted()), (FEW - 1, None));
+}
+
+/// A batch of guesses that may run waits for no shader, and its logits are those
+/// of single tokens.
+#[test]
+#[ignore = "needs a GPU"]
+fn batches_of_guesses_do_not_wait_for_shaders() {
+    let Some(info) = device() else { return };
+    for arch in ["llama", "qwen3moe", "lfm2", "gemma3n"] {
+        let bytes = TinyModel::new(arch, TensorType::Q4K).build();
+        let model = Arc::new(Model::from_gguf(Gguf::from_bytes(bytes).unwrap()).unwrap());
+        let mut session = session(&model, 64, Some(info.clone()));
+        let waited = |session: &Session| {
+            let look = |devices: &Devices| devices.runners[0].waited_for();
+            session.on_devices(look).expect("a GPU")
+        };
+        session.eval(&[1, 2, 3, 4, 5]).unwrap();
+        let mut rng = Rng(5);
+        let mut next = || 3 + (rng.next() % 30) as u32;
+        for rows in 2..=FEW.min(session.max_rows()) {
+            let kept = session.tokens().len();
+            let begun = Instant::now();
+            while session.ready_rows(rows) < rows {
+                let waits = begun.elapsed();
+                assert!(waits < Duration::from_secs(60), "{arch}, {rows} rows");
+                session.eval(&[next()]).unwrap();
+                session.truncate(kept);
+            }
+            let before = waited(&session);
+            let tokens: Vec<u32> = (0..rows).map(|_| next()).collect();
+            session.eval_rows(&tokens).unwrap();
+            assert_eq!(waited(&session), before, "{arch}, {rows} rows");
+            let together: Vec<Vec<f32>> = (0..rows)
+                .map(|row| session.row_logits(row).to_vec())
+                .collect();
+            session.truncate(kept);
+            for (token, together) in tokens.iter().zip(&together) {
+                session.eval(&[*token]).unwrap();
+                assert!(session.logits() == together, "{arch}, {rows} rows");
+            }
+        }
+    }
+}
 
 /// Small models of every architecture, in variants.
 fn models() -> Vec<(String, Tiny)> {

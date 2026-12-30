@@ -1124,6 +1124,12 @@ where the rows stand, the rotary tables and the tokens.
   takes depends on the card: two kept an RTX 5060 Ti busier, four an RTX
   3060, by up to 30 percent. So the first steps of one row take turns in
   each, and the faster stays.
+- **Nothing waits for a guess's shaders.** The driver compiles a shader for each
+  format of weights and each number of rows up to eight. The first time takes it
+  40 to 150 ms for each, and it may forget them again. So several threads make those
+  that a program needs. A batch of guesses would wait for a second to win a few
+  milliseconds. Its shaders are made beside the steps that run, and until they are
+  there, guesses are cut to a number of rows that has some.
 - **A prompt is arithmetic.** Matrix units multiply tiles of 16 by 16 half
   floats, whose layout all the shaders of a prompt share. Of the last layer,
   only the wanted rows are computed, as a few rows are.

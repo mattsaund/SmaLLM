@@ -228,7 +228,10 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] An 8- or 4-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
 - [ ] Guessing ahead that pays on GPUs. A batch of guesses takes about as long there as its tokens one by one: Llama 3.2
       1B copies a list at 358 tokens a second on an RTX 5060 Ti with 376 of 420 guesses right, and at 365 without.
-      The logits of every guessed row are read back whole, where a single row gives its best 128.
+      The logits of every guessed row are read back whole, where a single row gives its best 128. And a few rows cost
+      too much to compute: on an RTX 4070 four rows of Qwen3-VL 2B take 7.3 ms and seven 15.1 ms, where one takes
+      3.2 ms, though all of them multiply the same weights. Draft models and several conversations at once would gain
+      from this as well.
 - [ ] Prompts on Vulkan devices without matrix units, where they are computed eight rows at a time.
 - [ ] Vulkan tried on AMD's and Intel's cards and on more board GPUs. It was tested on three drivers: NVIDIA's, on
       two cards, Mesa's for CPUs, and Mesa's V3DV on the Raspberry Pi 5. Its GPU computes right but generates about

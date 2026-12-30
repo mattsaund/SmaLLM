@@ -26,11 +26,12 @@
 //! A batch of steps has at most as many rows as compute, to the last bit,
 //! what single tokens do. So an answer does not depend on what else runs.
 
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::context::Context;
 use super::cost::Cost;
+use super::device::{Devices, Ready};
 use super::forward::{Part, Want, Worker};
 use crate::pulse;
 
@@ -141,6 +142,8 @@ pub(super) struct Shared {
     changed: Condvar,
     /// What steps and draft models took so far, whichever session they were of.
     cost: Mutex<Cost>,
+    /// How many rows a batch may have before a GPU has to make shaders for it.
+    ready: Option<Arc<Ready>>,
     /// Rows of a batch of steps at most.
     rows: usize,
     /// Whether it may have those of several conversations.
@@ -151,6 +154,7 @@ pub(super) struct Shared {
 impl Shared {
     pub fn new(worker: Worker, n_vocab: usize) -> Shared {
         let (rows, together) = (worker.step_rows(), worker.batches_parts());
+        let ready = worker.devices().map(Devices::ready);
         Shared {
             worker: Mutex::new(worker),
             queue: Mutex::new(Queue {
@@ -171,6 +175,7 @@ impl Shared {
             }),
             changed: Condvar::new(),
             cost: Mutex::new(Cost::new()),
+            ready,
             rows,
             together,
             n_vocab,
@@ -216,6 +221,12 @@ impl Shared {
     /// Rows of a batch of steps at most.
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// How many of `rows` rows with guesses can run without a wait for shaders. At
+    /// least one, and all on the CPU.
+    pub fn ready_rows(&self, rows: usize) -> usize {
+        self.ready.as_ref().map_or(rows, |ready| ready.most(rows))
     }
 
     /// The rows of a batch that each of the sessions that generate may use.

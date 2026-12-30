@@ -78,6 +78,13 @@ impl Tuning {
         })
     }
 
+    /// The shape that comes next, when the turn that is about to end is the first.
+    /// It has never run then.
+    fn next_new(&self) -> Option<u32> {
+        let ends = self.turns == 0 && self.steps + 1 == TUNING_STEPS;
+        ends.then_some(self.shapes[1])
+    }
+
     /// Takes a step's time. The shape to record programs with from now on,
     /// when it changes, and whether that is the end of the timing.
     fn took(&mut self, took: Duration) -> Option<(u32, bool)> {
@@ -448,7 +455,19 @@ impl Runner {
 
     /// Times a step of one row for [`Tuning`]. When the shape changes,
     /// programs are recorded again.
-    fn tune(&mut self, took: Duration) {
+    fn tune(&mut self, shape: &Shape, took: Duration) {
+        // The first turn goes on until there are shaders for the second. If there
+        // cannot be any, that is the end of it.
+        if let Some(next) = self.tuning.as_ref().and_then(Tuning::next_new) {
+            let now = std::mem::replace(&mut self.rows_alone, next);
+            let there = self.can_run(shape);
+            self.rows_alone = now;
+            match there {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(_) => self.tuning = None,
+            }
+        }
         let Some(tuning) = &mut self.tuning else {
             return;
         };
@@ -563,7 +582,7 @@ impl Runner {
             start.elapsed()
         };
         if count == 1 {
-            self.tune(took);
+            self.tune(&shape, took);
         }
         self.rows = count;
         let n_vocab = self.model.config.n_vocab;
@@ -811,6 +830,45 @@ impl Runner {
         }
     }
 
+    /// Whether a batch of `rows` tokens of one conversation can run without waiting
+    /// for shaders, with the logits of `all` rows or for the next layers. If not,
+    /// they are made while other batches run. An error says that they cannot be.
+    pub fn is_ready(&self, rows: usize, all: bool) -> Result<bool> {
+        self.can_run(&Shape {
+            rows,
+            single: rows == 1,
+            whole: true,
+            layers: true,
+            given: false,
+            deepstack: false,
+            wanted: match all {
+                true => Wanted::Logits(0..rows),
+                false => Wanted::Through,
+            },
+        })
+    }
+
+    /// Whether the device has all shaders that batches of `shape` need. If not, it
+    /// makes them while other batches run.
+    fn can_run(&self, shape: &Shape) -> Result<bool> {
+        let mut device = lock(&self.device);
+        if device.is_preparing() {
+            return Ok(false);
+        }
+        // This one never runs, so its arguments may be anywhere.
+        let arguments = Span {
+            bytes: argument_bytes(self.model.layers.len()),
+            ..Span::default()
+        };
+        device.prepare(&self.record(shape, arguments).0)
+    }
+
+    /// Shaders that batches had to wait for so far.
+    #[cfg(test)]
+    pub fn waited_for(&self) -> usize {
+        lock(&self.device).waited_for()
+    }
+
     /// The program for batches of `shape`, recorded if there is none.
     fn program(&mut self, shape: &Shape) -> Result<Compiled> {
         self.clock += 1;
@@ -828,6 +886,24 @@ impl Runner {
             }
         }
         let arguments = device.allocate(argument_bytes(self.model.layers.len()), Place::Upload)?;
+        let (program, bytes) = self.record(shape, arguments);
+        // SAFETY: the arguments were counted, and nothing reads them yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), device.mapped(&arguments), bytes.len());
+        }
+        let compiled = device.compile(&program)?;
+        let recorded = Recorded {
+            compiled,
+            arguments,
+            used: self.clock,
+        };
+        self.programs.insert(shape.clone(), recorded);
+        Ok(compiled)
+    }
+
+    /// Records the program for batches of `shape`, and what belongs in its
+    /// `arguments`.
+    fn record(&self, shape: &Shape, arguments: Span) -> (Program, Vec<u8>) {
         let mut recorder = Recorder {
             model: &self.model,
             scratch: &self.scratch,
@@ -866,19 +942,7 @@ impl Runner {
             }
         }
         recorder.pass(shape);
-        let (program, bytes) = (recorder.program, recorder.argument_bytes);
-        // SAFETY: the arguments were counted, and nothing reads them yet.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), device.mapped(&arguments), bytes.len());
-        }
-        let compiled = device.compile(&program)?;
-        let recorded = Recorded {
-            compiled,
-            arguments,
-            used: self.clock,
-        };
-        self.programs.insert(shape.clone(), recorded);
-        Ok(compiled)
+        (recorder.program, recorder.argument_bytes)
     }
 }
 

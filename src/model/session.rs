@@ -594,10 +594,23 @@ impl Session {
         self.ran
     }
 
+    /// Looks at the GPUs that run the model, for tests.
+    #[cfg(test)]
+    pub(super) fn on_devices<R>(&self, look: impl FnOnce(&Devices) -> R) -> Option<R> {
+        self.shared.worker().devices().map(look)
+    }
+
     /// Has guesses cost nothing from here on, for tests.
     #[cfg(test)]
     pub(crate) fn guess_freely(&self) {
         *self.shared.cost() = Cost::free();
+    }
+
+    /// How many of the next token and its guesses, `rows` together, can be evaluated
+    /// without a wait for a GPU's shaders. Those that are missing are made
+    /// meanwhile.
+    pub(crate) fn ready_rows(&self, rows: usize) -> usize {
+        self.shared.ready_rows(rows)
     }
 
     /// What generating takes, as this session and those that it shares with

@@ -11,13 +11,16 @@ mod memory;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::program::{CONSTANTS, Compiled, Groups, Kernel, PUSH_BYTES, Place, Program, Span, Step};
 use super::{Backend, DeviceInfo, DeviceKind, Feature};
 use crate::error::{Error, Result};
-use crate::pulse;
+use crate::{pulse, threads};
 use ffi::{bits, feature, kind};
 use memory::Memory;
 
@@ -388,6 +391,125 @@ struct Commands {
     frees: u64,
 }
 
+/// What a pipeline is made of: a kernel, and the constants that it is compiled
+/// with.
+type Key = (Kernel, [u32; CONSTANTS]);
+
+/// The most threads that make the pipelines a program waits for, and the most that
+/// make some while others run.
+const MAKERS: usize = 8;
+const MAKERS_BESIDE: usize = 4;
+
+/// Makes pipelines, on any thread.
+///
+/// The driver compiles a kernel for each set of constants. An RTX 4070's takes 40
+/// to 150 ms for one that it has not kept from an earlier start, and a program has
+/// up to two dozen of them. So several are made at once.
+#[derive(Clone, Copy)]
+struct Maker {
+    device: ffi::Device,
+    create: ffi::CreatePipelines,
+    layout: ffi::PipelineLayout,
+    /// The size of subgroups to ask for, and the flags that go with it.
+    subgroup: Option<(u32, u32)>,
+}
+
+// SAFETY: a device makes pipelines for several threads at once, and the other
+// handles are only read.
+unsafe impl Send for Maker {}
+unsafe impl Sync for Maker {}
+
+impl Maker {
+    /// Makes the pipeline of the kernel in `module` with these constants.
+    fn make(
+        &self,
+        module: ffi::ShaderModule,
+        constants: &[u32; CONSTANTS],
+    ) -> Result<ffi::Pipeline> {
+        let entries: [ffi::SpecializationMapEntry; CONSTANTS] =
+            std::array::from_fn(|id| ffi::SpecializationMapEntry {
+                id: id as u32,
+                offset: 4 * id as u32,
+                size: 4,
+            });
+        let specialization = ffi::SpecializationInfo {
+            entry_count: CONSTANTS as u32,
+            entries: entries.as_ptr(),
+            size: 4 * CONSTANTS,
+            data: constants.as_ptr().cast(),
+        };
+        let (size, flags) = self.subgroup.unwrap_or_default();
+        let subgroup = ffi::RequiredSubgroupSize {
+            kind: kind::REQUIRED_SUBGROUP_SIZE,
+            next: ptr::null(),
+            size,
+        };
+        let next = match self.subgroup {
+            Some(_) => (&raw const subgroup).cast::<c_void>(),
+            None => ptr::null(),
+        };
+        let info = ffi::ComputePipelineCreateInfo {
+            kind: kind::COMPUTE_PIPELINE_CREATE_INFO,
+            next: ptr::null(),
+            flags: 0,
+            stage: ffi::PipelineShaderStageCreateInfo {
+                kind: kind::PIPELINE_SHADER_STAGE_CREATE_INFO,
+                next,
+                flags,
+                stage: bits::SHADER_STAGE_COMPUTE,
+                module,
+                name: c"main".as_ptr(),
+                specialization: &specialization,
+            },
+            layout: self.layout,
+            base: 0,
+            base_index: -1,
+        };
+        let mut pipeline = 0;
+        // SAFETY: the module and the layout are alive, and the structures are
+        // complete and outlive the call.
+        check("a pipeline", unsafe {
+            (self.create)(self.device, 0, 1, &info, ptr::null(), &mut pipeline)
+        })?;
+        Ok(pipeline)
+    }
+}
+
+/// Pipelines that threads are making.
+struct Making {
+    made: mpsc::Receiver<(Key, Result<ffi::Pipeline>)>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Making {
+    /// Has `count` threads make pipelines, each from the module of its kernel. This
+    /// one makes them all where no other can be had.
+    fn start(maker: Maker, wanted: Vec<(Key, ffi::ShaderModule)>, count: usize) -> Making {
+        /// A compiler takes more of a stack than Rust gives a thread. What is not
+        /// used of it takes no memory.
+        const STACK: usize = 8 << 20;
+        let (send, made) = mpsc::channel();
+        let count = count.min(wanted.len());
+        let wanted = Arc::new((wanted, AtomicUsize::new(0)));
+        let make = move || {
+            let (wanted, next) = &*wanted;
+            while let Some((key, module)) = wanted.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // Whoever takes them waits for the threads as well.
+                let _ = send.send((*key, maker.make(*module, &key.1)));
+            }
+        };
+        let start = |_| {
+            let thread = thread::Builder::new().name("smallm-shaders".into());
+            thread.stack_size(STACK).spawn(make.clone()).ok()
+        };
+        let threads: Vec<_> = (0..count).filter_map(start).collect();
+        if threads.is_empty() {
+            make();
+        }
+        Making { made, threads }
+    }
+}
+
 /// An open device.
 pub struct Vulkan {
     device: ffi::Device,
@@ -396,7 +518,13 @@ pub struct Vulkan {
     description: Description,
     memory: Memory,
     layout: ffi::PipelineLayout,
-    pipelines: HashMap<(Kernel, [u32; CONSTANTS]), ffi::Pipeline>,
+    pipelines: HashMap<Key, ffi::Pipeline>,
+    /// Those that threads are making, and those that could not be made.
+    making: Option<Making>,
+    unmade: Vec<Key>,
+    /// Pipelines that programs had to wait for.
+    #[cfg(test)]
+    waited_for: usize,
     modules: HashMap<Kernel, ffi::ShaderModule>,
     pool: ffi::CommandPool,
     fence: ffi::Fence,
@@ -450,6 +578,10 @@ impl Vulkan {
             memory: Memory::new(device, types),
             layout: 0,
             pipelines: HashMap::new(),
+            making: None,
+            unmade: Vec::new(),
+            #[cfg(test)]
+            waited_for: 0,
             modules: HashMap::new(),
             pool: 0,
             fence: 0,
@@ -624,58 +756,99 @@ impl Vulkan {
             return Ok(*pipeline);
         }
         let module = self.module(kernel)?;
-        let entries: [ffi::SpecializationMapEntry; CONSTANTS] =
-            std::array::from_fn(|id| ffi::SpecializationMapEntry {
-                id: id as u32,
-                offset: 4 * id as u32,
-                size: 4,
-            });
-        let specialization = ffi::SpecializationInfo {
-            entry_count: CONSTANTS as u32,
-            entries: entries.as_ptr(),
-            size: 4 * CONSTANTS,
-            data: constants.as_ptr().cast(),
-        };
-        let subgroup = ffi::RequiredSubgroupSize {
-            kind: kind::REQUIRED_SUBGROUP_SIZE,
-            next: ptr::null(),
-            size: self.description.subgroup,
-        };
-        let (next, flags) = match self.description.required_subgroups {
-            true => (
-                (&raw const subgroup).cast::<c_void>(),
-                match self.description.full_subgroups {
-                    true => bits::REQUIRE_FULL_SUBGROUPS,
-                    false => 0,
-                },
-            ),
-            false => (ptr::null(), 0),
-        };
-        let info = ffi::ComputePipelineCreateInfo {
-            kind: kind::COMPUTE_PIPELINE_CREATE_INFO,
-            next: ptr::null(),
-            flags: 0,
-            stage: ffi::PipelineShaderStageCreateInfo {
-                kind: kind::PIPELINE_SHADER_STAGE_CREATE_INFO,
-                next,
-                flags,
-                stage: bits::SHADER_STAGE_COMPUTE,
-                module,
-                name: c"main".as_ptr(),
-                specialization: &specialization,
-            },
-            layout: self.layout,
-            base: 0,
-            base_index: -1,
-        };
-        let mut pipeline = 0;
-        // SAFETY: the module and the layout are alive, and the structures are
-        // complete and outlive the call.
-        check("a pipeline", unsafe {
-            (self.f.create_compute_pipelines)(self.device, 0, 1, &info, ptr::null(), &mut pipeline)
-        })?;
+        let pipeline = self.maker().make(module, constants)?;
         self.pipelines.insert(key, pipeline);
         Ok(pipeline)
+    }
+
+    /// What makes pipelines of this device.
+    fn maker(&self) -> Maker {
+        let flags = match self.description.full_subgroups {
+            true => bits::REQUIRE_FULL_SUBGROUPS,
+            false => 0,
+        };
+        let required = self.description.required_subgroups;
+        Maker {
+            device: self.device,
+            create: self.f.create_compute_pipelines,
+            layout: self.layout,
+            subgroup: required.then_some((self.description.subgroup, flags)),
+        }
+    }
+
+    /// The pipelines of `program` that are not there yet.
+    fn missing(&self, program: &Program) -> Vec<Key> {
+        let mut missing = Vec::new();
+        for step in &program.steps {
+            if let Step::Dispatch(dispatch) = step {
+                let key = (dispatch.kernel, dispatch.constants);
+                if !self.pipelines.contains_key(&key) && !missing.contains(&key) {
+                    missing.push(key);
+                }
+            }
+        }
+        missing
+    }
+
+    /// Has up to `threads` threads make `missing` pipelines.
+    fn start_making(&mut self, missing: Vec<Key>, threads: usize) -> Result<()> {
+        let mut wanted = Vec::with_capacity(missing.len());
+        for key in missing {
+            wanted.push((key, self.module(key.0)?));
+        }
+        self.making = Some(Making::start(self.maker(), wanted, threads));
+        Ok(())
+    }
+
+    /// Takes the pipelines that threads have made so far, or waits for `all` of
+    /// them. Returns whether there are none left to make.
+    fn take_made(&mut self, all: bool) -> bool {
+        let Some(making) = self.making.take() else {
+            return true;
+        };
+        loop {
+            let next = match all {
+                true => making.made.recv().map_err(|_| TryRecvError::Disconnected),
+                false => making.made.try_recv(),
+            };
+            match next {
+                Ok((key, Ok(pipeline))) => {
+                    // Whoever watches sees that a first start goes on.
+                    pulse::beat();
+                    self.pipelines.insert(key, pipeline);
+                }
+                Ok((key, Err(_))) => self.unmade.push(key),
+                Err(TryRecvError::Empty) => {
+                    self.making = Some(making);
+                    return false;
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        for thread in making.threads {
+            let _ = thread.join();
+        }
+        true
+    }
+
+    /// Makes the pipelines of `program` that are not there yet, several at once.
+    /// One that fails is left for `record`, which tries it again and says why.
+    fn make_missing(&mut self, program: &Program) -> Result<()> {
+        let mut missing = self.missing(program);
+        #[cfg(test)]
+        {
+            self.waited_for += missing.len();
+        }
+        if !missing.is_empty() && self.making.is_some() {
+            // Some of them may be among those that are being made.
+            self.take_made(true);
+            missing = self.missing(program);
+        }
+        if missing.len() > 1 {
+            self.start_making(missing, threads::helpers(MAKERS))?;
+            self.take_made(true);
+        }
+        Ok(())
     }
 
     fn module(&mut self, kernel: Kernel) -> Result<ffi::ShaderModule> {
@@ -1037,7 +1210,34 @@ impl Backend for Vulkan {
         self.memory.mapped(span).expect("memory that the CPU sees")
     }
 
+    fn prepare(&mut self, program: &Program) -> Result<bool> {
+        if self.is_preparing() {
+            return Ok(false);
+        }
+        let missing = self.missing(program);
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        if missing.iter().any(|key| self.unmade.contains(key)) {
+            return Err(Error::invalid("Vulkan: a pipeline that cannot be made"));
+        }
+        // Half of the CPUs, since what runs meanwhile needs some too.
+        let threads = threads::helpers(2 * MAKERS_BESIDE).div_ceil(2);
+        self.start_making(missing, threads)?;
+        Ok(false)
+    }
+
+    fn is_preparing(&mut self) -> bool {
+        !self.take_made(false)
+    }
+
+    #[cfg(test)]
+    fn waited_for(&self) -> usize {
+        self.waited_for
+    }
+
     fn compile(&mut self, program: &Program) -> Result<Compiled> {
+        self.make_missing(program)?;
         let info = ffi::CommandBufferAllocateInfo {
             kind: kind::COMMAND_BUFFER_ALLOCATE_INFO,
             next: ptr::null(),
@@ -1183,6 +1383,7 @@ impl Backend for Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
+        self.take_made(true);
         let _ = self.wait();
         // SAFETY: the device is idle, and everything made with it goes before
         // it does.

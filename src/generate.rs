@@ -980,6 +980,10 @@ fn run_loop(
                     guesses = again;
                     source = Source::Record;
                 }
+                // Guesses of a draft model have cost their time already.
+                if source != Source::Draft {
+                    guesses.truncate(session.ready_rows(1 + guesses.len()) - 1);
+                }
                 if guesses.is_empty() {
                     // Where the pick depends only on the most likely tokens, a
                     // GPU behind a slow bus sends no more. Grammars, calls of

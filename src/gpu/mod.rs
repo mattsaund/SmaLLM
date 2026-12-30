@@ -284,6 +284,26 @@ pub(crate) trait Backend: Send {
     /// Translates a program.
     fn compile(&mut self, program: &Program) -> Result<Compiled>;
 
+    /// Whether [`compile`](Self::compile) would find all shaders of `program`
+    /// ready. If not, threads make them while the device runs other programs, and
+    /// a later call finds them. An error says that one of them cannot be made.
+    /// Metal compiles its shaders when a program needs them.
+    fn prepare(&mut self, _program: &Program) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// Whether threads are still making what [`prepare`](Self::prepare) was asked
+    /// for. It makes nothing else before they are done.
+    fn is_preparing(&mut self) -> bool {
+        false
+    }
+
+    /// Shaders that programs had to wait for so far.
+    #[cfg(test)]
+    fn waited_for(&self) -> usize {
+        0
+    }
+
     /// Frees a program once the device is done with it.
     fn discard(&mut self, compiled: Compiled);
 

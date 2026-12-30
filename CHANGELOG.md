@@ -41,6 +41,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   sounds. CogVLM, DeepSeek V4 and models on Apple's GPUs keep to the CPU for that.
 - **Qwen3-VL's text models run on GPUs.** Their files were refused there, with or
   without an image.
+- **The first answers on a Vulkan GPU come faster.** A driver compiles shaders when
+  they are first needed. Several threads have them made now, and those for guesses
+  are made beside the answer, which waited up to two seconds for them. 200 tokens of
+  Qwen3-VL 2B on an RTX 4070 come at 244, 326 and 347 tokens/s with the first, second
+  and third start, where they came at 163, 64 and 101.
 - **Images and sounds in the C API and the Python binding**, from files, and from
   pixels or samples in memory, as a camera or a microphone gives them. What the
   encoder made of one may be asked about as often as you like.

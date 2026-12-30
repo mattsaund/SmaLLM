@@ -561,6 +561,16 @@ const _: () = {
     assert!(size_of::<ComputePipelineCreateInfo>() == 96);
 };
 
+/// The function that makes pipelines, which threads take along.
+pub type CreatePipelines = unsafe extern "system" fn(
+    Device,
+    PipelineCache,
+    u32,
+    *const ComputePipelineCreateInfo,
+    Allocator,
+    *mut Pipeline,
+) -> Status;
+
 /// Declares a table of functions, and how it is filled.
 macro_rules! functions {
     ($(#[$doc:meta])* $table:ident {
