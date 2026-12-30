@@ -20,10 +20,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   check. A check of 1.1 GB takes 40 milliseconds.
 - **A server that hangs is told from one that takes long.** `/health` has a count
   that moves while anything is computed, also while a long prompt is read or a
-  model loads, and turns to 503 when nothing has moved for a minute. systemd
-  hears the same, so `WatchdogSec=` restarts a server that hangs. With
-  `--stall-limit SECONDS` it ends by itself. `/slots` shows how far each request
-  is, and `/metrics` has the same numbers.
+  model comes from a slow card, and turns to 503 when nothing has moved for a
+  minute. systemd hears the same, so `WatchdogSec=` restarts a server that hangs.
+  With `--stall-limit SECONDS` it ends by itself. `/slots` shows how far each
+  request is, and `/metrics` has the same numbers.
 - **`smallm serve` and `smallm batch` end with status 75** when it may help to
   start them again, as with a port that is taken, and with 1 when it cannot.
 - **Threads follow the cores.** When a program gets fewer cores while it runs, by

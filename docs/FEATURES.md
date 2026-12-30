@@ -568,8 +568,9 @@ comes. `smallm serve` and `smallm batch` tell whoever watches them which it is:
 systemd, the health check of a container, or a program of your own.
 
 **A count moves while anything is computed**, also within one token, while a long
-prompt is read and while a model loads. It stands still as soon as a request gets
-nowhere, even if others go on. `/health` shows it, and answers at any time:
+prompt is read, and with each piece of a model that arrives from a slow drive. It
+stands still as soon as a request gets nowhere, even if others go on, or when the
+drive has died. `/health` shows it, and answers at any time:
 
 ```json
 {"status": "ok", "phase": "writing", "count": 48213, "step": 17, "still": 0}

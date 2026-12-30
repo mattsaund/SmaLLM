@@ -29,6 +29,7 @@ use std::path::Path;
 use std::sync::{Arc, Once};
 
 use crate::error::{Error, Result};
+use crate::pulse;
 use crate::tensor::{TensorType, type_name};
 use reader::Reader;
 
@@ -770,7 +771,11 @@ impl Gguf {
     }
 
     /// The bytes of a tensor. Empty when its type is not supported.
+    ///
+    /// Each call counts as progress. A model is made of its file by one after
+    /// the other, and where the drive is slow that takes long.
     pub fn tensor_data(&self, tensor: &TensorInfo) -> &[u8] {
+        pulse::beat();
         &self.map.as_slice()[tensor.offset..tensor.offset + tensor.size]
     }
 
@@ -1127,6 +1132,19 @@ mod tests {
         let w = file.tensor("blk.0.w").unwrap();
         assert_eq!(w.ty, Some(TensorType::Q8_0));
         assert_eq!(file.tensor_data(w), &[7; 34]);
+    }
+
+    /// Whoever waits for a model that is made of a file on a slow drive sees that
+    /// it gets on.
+    #[test]
+    fn each_tensor_that_is_read_counts() {
+        let file = Gguf::from_bytes(sample()).unwrap();
+        let pulse = pulse::Pulse::new();
+        let _carries = pulse::Pulse::carry(Some(Arc::clone(&pulse)));
+        for (index, tensor) in file.tensors().iter().enumerate() {
+            file.tensor_data(tensor);
+            assert_eq!(pulse.beats(), index as u64 + 1);
+        }
     }
 
     /// A model's files, with a tensor each.

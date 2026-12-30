@@ -917,6 +917,13 @@ that began it counts each share of it that it takes as well. What is long and ru
 on one thread has signs of its own: merging the tokens of a long text, decoding and
 resizing an image, locking a model in memory, saving a context.
 
+What comes from the drive counts as well, each 128 KB that are read ahead and each
+tensor that a model is made of. So a slow card is told from one that has died. No
+more than 64 such pieces are on their way at a time (`gguf/mmap.rs`). When the whole
+file was asked for at once, a thread that found a page missing waited for all of it.
+And where the card's queue was full, the thread that asked could not even be stopped,
+so a program that gave up on a dead card did not end.
+
 A thread carries the pulse of the request it works for, and that is what counts.
 So each request can be told from the others. One that waits says for what: its
 turn, or a client. `cli/src/watch/` looks at all of them once a second. All is

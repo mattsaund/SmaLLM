@@ -9,6 +9,8 @@
 //! another in a range of addresses, and an offset says where a tensor is
 //! whichever file it came from.
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::collections::VecDeque;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::Result;
-use crate::pulse;
+use crate::pulse::{self, Pulse};
 
 /// Files that are mapped together start at multiples of this, which is what
 /// Windows maps at and a multiple of every page size in use.
@@ -246,6 +248,7 @@ impl Mapping {
     /// their way at a time then. Threads that find a page missing wait for
     /// one each, which leaves a fast drive idle: a model of 0.8 GB on an
     /// NVMe drive has its first token after 0.22 seconds in place of 0.28.
+    /// What arrives counts for the work that calls this.
     ///
     /// Nothing happens where the ranges do not fit in the memory that is
     /// available, since they would push each other out.
@@ -256,13 +259,32 @@ impl Mapping {
         const PIECE: usize = 128 * 1024;
         // Less than this is there at once.
         const LEAST: usize = 1024 * 1024;
+        // This much is on its way at a time, which keeps any drive busy. With
+        // more a thread that finds a page missing would wait for all of it.
+        const PIECES: usize = 64;
+        // No system has smaller pages.
+        const PAGE: usize = 4096;
         let bytes: usize = ranges.iter().map(|range| range.len()).sum();
         let fits = || available_memory().is_some_and(|available| bytes as u64 <= available);
         if !self.is_mapped() || bytes < LEAST || !fits() {
             return;
         }
         let map = Arc::clone(self);
+        let pulse = Pulse::current();
         let read = move || {
+            // What arrives is progress of the work that waits for it. A slow
+            // drive looks like one that is dead otherwise.
+            let _carries = Pulse::carry(pulse);
+            let arrives = |piece: Range<usize>| {
+                for file in &map.files {
+                    let there = piece.start.max(file.start)..piece.end.min(file.end);
+                    for page in there.step_by(PAGE) {
+                        std::hint::black_box(map.as_slice()[page]);
+                    }
+                }
+                pulse::beat();
+            };
+            let mut on_the_way = VecDeque::with_capacity(PIECES);
             let mut from = 0;
             for range in ranges {
                 // Two ranges may share a piece.
@@ -272,15 +294,21 @@ impl Mapping {
                     if Arc::strong_count(&map) == 1 {
                         return;
                     }
+                    let piece = from..(from + PIECE).min(map.len);
                     // SAFETY: the piece is the mapping's own and begins with a
                     // page. The system may read it, and changes nothing.
                     unsafe {
                         let start = map.ptr.add(from).cast_mut().cast();
-                        sys::madvise(start, PIECE.min(map.len - from), sys::MADV_WILLNEED);
+                        sys::madvise(start, piece.len(), sys::MADV_WILLNEED);
                     }
+                    if on_the_way.len() == PIECES {
+                        on_the_way.pop_front().into_iter().for_each(arrives);
+                    }
+                    on_the_way.push_back(piece);
                     from += PIECE;
                 }
             }
+            on_the_way.into_iter().for_each(arrives);
         };
         // Without the thread the pages are read as they are used.
         let thread = std::thread::Builder::new().name("smallm-ahead".to_string());
@@ -693,6 +721,34 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(available_memory().unwrap() > 1024 * 1024);
+    }
+
+    /// Whoever waits for a slow drive sees that it is not a dead one. Nothing is
+    /// read that lies between two files, where there is no memory.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn what_was_read_ahead_counts() {
+        let name = format!("smallm-mmap-counts-{}", std::process::id());
+        let paths = [0, 1, 2].map(|part| std::env::temp_dir().join(format!("{name}-{part}")));
+        let lens = [5000, 20_000_000, 70_000];
+        for (path, len) in paths.iter().zip(lens) {
+            std::fs::write(path, vec![5; len]).unwrap();
+        }
+        let map = Arc::new(Mapping::open_all(&paths).unwrap());
+        assert!(map.is_mapped());
+        let pulse = Pulse::new();
+        {
+            let _carries = Pulse::carry(Some(Arc::clone(&pulse)));
+            map.read_ahead(std::iter::once(0..map.len()).collect());
+        }
+        while Arc::strong_count(&map) > 1 {
+            std::thread::yield_now();
+        }
+        let pieces = map.len().div_ceil(128 * 1024) as u64;
+        assert_eq!(pulse.beats(), pieces);
+        for path in &paths {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
