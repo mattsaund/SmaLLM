@@ -31,7 +31,7 @@ use super::{
 use crate::args::{self, Args, Spec, switch, value};
 use crate::term;
 
-const SPECS: [Spec; 8] = [
+const SPECS: [Spec; 9] = [
     value(
         "max-tokens",
         Some('n'),
@@ -42,6 +42,11 @@ const SPECS: [Spec; 8] = [
         "system",
         Some('s'),
         "A system message that sets the model's behavior",
+    ),
+    value(
+        "prompt",
+        Some('p'),
+        "The prompt, for one that begins with a dash, or as llama.cpp takes it",
     ),
     value("file", Some('f'), "Read the prompt from a file"),
     value("stop", None, "Stop when this text appears. May be repeated"),
@@ -482,7 +487,11 @@ fn given_prompt(args: &Args) -> Result<Option<String>, String> {
             .map_err(|error| format!("{path}: {error}"));
     }
     let words = args.rest(1);
-    Ok((!words.is_empty()).then(|| words.join(" ")))
+    match args.get("prompt") {
+        Some(_) if !words.is_empty() => Err(format!("there is a second prompt: '{}'", words[0])),
+        Some(prompt) => Ok(Some(prompt.to_string())),
+        None => Ok((!words.is_empty()).then(|| words.join(" "))),
+    }
 }
 
 /// Prints a piece of the answer as it arrives. Returns false to stop the
@@ -787,6 +796,9 @@ mod tests {
             one_shot_prompt(&args).unwrap().as_deref(),
             Some("What is this?")
         );
+        let args = parse(&["model", "-p", "- 1 is"]);
+        assert_eq!(one_shot_prompt(&args).unwrap().as_deref(), Some("- 1 is"));
+        assert!(one_shot_prompt(&parse(&["model", "Why?", "-p", "What?"])).is_err());
 
         let path = std::env::temp_dir().join(format!("smallm-prompt-{}", std::process::id()));
         std::fs::write(&path, "from a file").unwrap();

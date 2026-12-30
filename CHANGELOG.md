@@ -26,6 +26,7 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   once all of it is on the drive, in the server, the chat and the C API. A
   checksum tells a file that was damaged there. Files from before are read as
   well, but SmaLLM 0.8.4 does not read the new ones.
+- `smallm run` takes its prompt after `-p` too, as llama.cpp's programs do.
 - One model that loads no longer keeps a server of several from answering for the
   others. A client that stops reading gives its context back after ten minutes.
   A request that is too large is told so, where its connection was reset.
