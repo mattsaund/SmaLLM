@@ -500,3 +500,53 @@ think, and `/v1/responses/input_tokens` counts the tokens of a request. Nothing 
 stored, so a request has to bring the whole conversation, and
 `previous_response_id` and stored files are refused with a message. Tools that run
 on OpenAI's own servers are left out.
+
+## Long jobs
+
+`smallm batch` answers a file of requests into a file of results. A line of it is
+one of OpenAI's batch files, or the body of a request alone:
+
+```sh
+cat > requests.jsonl <<'END'
+{"custom_id": "a", "method": "POST", "url": "/v1/chat/completions", "body": {"messages": [{"role": "user", "content": "Name a color."}]}}
+{"messages": [{"role": "user", "content": "Name a planet."}], "max_tokens": 50}
+END
+smallm batch SmolLM2-135M requests.jsonl results.jsonl
+```
+
+The results come a line each, in the order of the requests. Chats, plain
+completions, responses, embeddings, rankings and decisions may be mixed as far as
+the model does them. A request that cannot be answered gets an error for its
+result, and the job goes on. More requests may be added at the end of the file
+later, and then the same command answers those.
+
+**It goes on after a break.** The job may be stopped, killed or lose its power at
+any time. The same command goes on where it was, in the middle of an answer too.
+The results are those of a job that ran through, to the byte, except for the time
+it began, which every result has. `SOURCE_DATE_EPOCH` sets that. Every
+`--save-every` seconds (5) the new tokens and results are brought to the drive, a
+few kilobytes, so a power cut takes back no more than that. SIGTERM and Ctrl+C
+save what there is and end the program within milliseconds, plus what the drive
+takes.
+
+An answer depends on its request, the model and the settings, and on nothing
+else: a request without a `seed` gets one made from these. So the number of
+threads and of requests at once may be another one each time. Another device, or
+another kind of processor, may go on with the job as well. Its sums end in other
+digits, so a new answer may turn out differently there. With another model or
+other settings the program refuses to go on, since the results would be a mix.
+
+A request that ends the program each time, for want of memory say, would keep a
+job from ever being done. After `--tries` runs in a row (3) that ended before it
+got anywhere it is given an error, and the job goes on. Where the power goes often,
+more tries are better.
+
+The status that the program ends with says what to do next:
+
+| Status | Meaning |
+|---|---|
+| 0 | Every request has its result |
+| 1 | It cannot work like this: a wrong option, a missing file, the results of another job |
+| 75 | It failed and may work the next time: a full drive, for example |
+| 129, 130, 143 | It was stopped by SIGHUP, Ctrl+C or SIGTERM, with everything saved |
+| Any other, or a signal | A crash. The same command goes on |

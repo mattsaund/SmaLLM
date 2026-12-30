@@ -139,6 +139,24 @@ impl Args {
             .collect()
     }
 
+    /// Every option that is set, by a name and its value, a line each and in
+    /// the order of their names. Those in `except` are left out.
+    pub fn settings(&self, except: &[&str]) -> String {
+        let set = self
+            .options
+            .iter()
+            .filter(|(name, _)| !except.contains(name));
+        let mut lines: Vec<(&str, usize, String)> = set
+            .enumerate()
+            .map(|(at, (name, value))| {
+                let value = value.as_deref().unwrap_or("");
+                (*name, at, format!("{name}={value}\n"))
+            })
+            .collect();
+        lines.sort();
+        lines.into_iter().map(|(_, _, line)| line).collect()
+    }
+
     /// The value of option `long`, parsed as a number.
     pub fn number<T: FromStr>(&self, long: &str) -> Result<Option<T>, String> {
         match self.get(long) {

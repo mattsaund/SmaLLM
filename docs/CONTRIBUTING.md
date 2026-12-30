@@ -102,6 +102,8 @@ SmaLLM/
 │   │   ├── riscv.rs         vectors of version 1.0, in inline assembly, for any size of register
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
+│   ├── pulse.rs             a count that moves while anything is computed, for watchers
+│   ├── files.rs             files that a power cut leaves whole
 │   ├── image/               PNG and JPEG files to pixels, as stb_image makes them
 │   │   ├── mod.rs           the Image type, size limits, turning by EXIF
 │   │   ├── png.rs           chunks, filters, palettes, interlacing
@@ -371,6 +373,7 @@ SmaLLM/
 │   │   ├── calls.rs         tells tool calls from the answer
 │   │   ├── stream.rs        token bytes to text, stop strings
 │   │   ├── rail.rs          keeps an answer to a grammar
+│   │   ├── record.rs        the tokens of an answer, for one that is broken off and goes on
 │   │   └── guess.rs         guesses tokens ahead (speculative decoding)
 │   ├── speech.rs            text to speech: OuteTTS's prompt and codes
 │   ├── speech/
@@ -406,13 +409,21 @@ SmaLLM/
 │   └── src/
 │       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
-│       ├── commands/        run, serve, embed, speak, pull, info, bench, devices,
+│       ├── commands/        run, serve, batch, embed, speak, pull, info, bench, devices,
 │       │                    perplexity, config, uninstall, diffuse, which run
 │       │                    answers with for diffusion models, aloud, which has it
 │       │                    say its answers, sound and image, which give run and
 │       │                    serve the sounds a model hears and the images it sees,
 │       │                    and encoders, which finds and opens a model's mmproj
 │       │                    file for both
+│       ├── batch/           the jobs of smallm batch, which go on after a break
+│       │   ├── mod.rs       who works on what, and why the results are the same
+│       │   ├── request.rs   the requests, a line each
+│       │   ├── reply.rs     a response of the server as a line of results
+│       │   ├── book.rs      the results and the journal, kept in step
+│       │   ├── journal.rs   what is kept beside the results while a job runs
+│       │   ├── lock.rs      keeps two programs from working on the same job
+│       │   └── tests.rs     jobs broken off at every kind of moment
 │       ├── server/          the HTTP API
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── websocket.rs WebSockets, for the realtime API
@@ -442,7 +453,7 @@ SmaLLM/
 │       ├── config.rs        the settings file, smallm.conf
 │       ├── screen.rs        the log and progress bar of downloads
 │       ├── sha256.rs        checks downloads against Hugging Face
-│       └── term.rs          Ctrl+C, colors and the terminal width
+│       └── term.rs          Ctrl+C and other signals, colors and the terminal width
 ├── program/                 the program's main, a crate compiled for speed
 ├── text/                    what works on text, as a crate compiled for size
 │   └── src/

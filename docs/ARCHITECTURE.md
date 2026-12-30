@@ -838,6 +838,36 @@ A block has as many masks as there were right guesses in a row of late, and
 three more. Each one takes time. They also see each other, and with one of the
 models tried, more of them made the first ones worse.
 
+### Answers that go on after a break
+
+A job of `smallm batch` that is broken off goes on in the middle of an answer. For
+that nothing of the model's state is saved, only the tokens that were written. They
+are a few bytes each, where a context takes megabytes. The next run reads the
+prompt again and takes the tokens as guesses, 15 at a time. A guess is checked by
+computing what the model writes there, so the loop comes out in the state it was
+in, with the context, the random draws, the grammar and the text all as they were.
+A token that would not have been written, because the file is damaged or another
+device computes now, is noticed. Llama 3.2 1B goes through its tokens 2.5 times as
+fast as it wrote them, on four efficiency cores of an i7-14700K. They are kept in
+a `Record` (`generate/record.rs`).
+
+The result is the same to the byte, because of three more rules:
+
+- **A prompt is read in the same batches each time.** Its last digits depend on
+  them. A context that holds part of a prompt already only counts as far as it was
+  read in whole batches from the first token (`Whole` in `model/context.rs`), and
+  the size of a batch does not follow the number of threads
+  (`SessionConfig::steady`).
+- **Nothing else of the run gets into an answer**: not how many requests there are
+  at once, which the engine sees to, nor the clock. Templates that state the date
+  are told when the job began. Names and seeds come from a hash of the request, the
+  model and the settings.
+- **The files on the drive always fit together.** Results are written in order, so
+  the file is at any time the beginning of what it will be. What is not in it yet is
+  in a journal, whose lines have checksums, and which ends at the first damaged one.
+
+`batch/tests.rs` cuts both files at many places and compares the results.
+
 ### Several conversations at once
 
 Sessions can share what runs the model, its threads and buffers

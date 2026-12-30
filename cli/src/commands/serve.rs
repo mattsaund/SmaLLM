@@ -4,12 +4,12 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use smallm::Session;
 use smallm::decide::Decider;
 use smallm::gguf::Part;
 use smallm::media::{Kind, Projector, Scribe};
 use smallm::model::{Embedder, Pooling};
 use smallm::speech::{Options, Speech, Voice};
+use smallm::{Session, SessionConfig};
 
 use super::embed::{POOLING, pooling};
 use super::encoders;
@@ -31,7 +31,7 @@ use crate::server::realtime::Listening;
 use crate::server::speech::{Speaking, Talker};
 
 /// Requests answered at once when the command line does not say.
-const PARALLEL: usize = 4;
+pub const PARALLEL: usize = 4;
 
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
@@ -131,11 +131,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let mut list = Vec::new();
     for name in names {
         let path = models::resolve(&name)?;
-        let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let id = match Part::parse(&file) {
-            Some(part) => part.name.to_string(),
-            None => file.trim_end_matches(".gguf").to_string(),
-        };
+        let id = id_of(&path);
         list.push((path.to_string_lossy().into_owned(), id));
     }
     if list.is_empty() {
@@ -174,10 +170,29 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
+/// The name that clients know the model at `path` by.
+pub fn id_of(path: &Path) -> String {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    match Part::parse(&file) {
+        Some(part) => part.name.to_string(),
+        None => file.trim_end_matches(".gguf").to_string(),
+    }
+}
+
 /// Loads a model to serve.
 fn open(name: &str, args: &Args) -> Result<Server, String> {
     let loaded = load_model(name, args)?;
-    let model = &loaded.model;
+    open_model(&loaded.model, name, args, false)
+}
+
+/// A server of `model`, which was loaded by `name`. A `steady` one gives the
+/// same answers on any number of threads.
+pub fn open_model(
+    model: &Arc<smallm::Model>,
+    name: &str,
+    args: &Args,
+    steady: bool,
+) -> Result<Server, String> {
     let path = models::resolve(name)?;
     if model.config().arch == "moshi" {
         return open_listening(args, model, &path);
@@ -197,7 +212,7 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     }
 
     if model.is_decision() {
-        return open_decider(args, model, &path);
+        return open_decider(args, model, &path, steady);
     }
     // An embedding model serves embeddings or scores. Others generate.
     if let Some(pooling) = pooling(args, model)? {
@@ -208,7 +223,13 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
             .number("threads-batch")?
             .or(args.number("threads")?)
             .unwrap_or(0);
-        let embedder = Embedder::with_pooling(model.clone(), threads, pooling)
+        let config = SessionConfig {
+            threads,
+            batch_threads: threads,
+            steady,
+            ..Default::default()
+        };
+        let embedder = Embedder::with_config(model.clone(), &config, pooling)
             .map_err(|error| error.to_string())?;
         match pooling {
             Pooling::Rank => eprintln!("a reranking model, served at /v1/rerank"),
@@ -238,6 +259,7 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
         true => hearing_config(args)?,
         false => session_config(args)?,
     };
+    config.steady = steady;
     if let Some((_, voice)) = voice.as_ref().filter(|_| !args.given("ctx")) {
         config.n_ctx = voice.context();
     }
@@ -275,11 +297,17 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
 /// A server of a decision model, which answers questions without generating
 /// anything. Clef's may be about images too, and Clef Omni's about sounds,
 /// through the encoders of `--mmproj` or those found next to the model.
-fn open_decider(args: &Args, model: &Arc<smallm::Model>, path: &Path) -> Result<Server, String> {
-    let config = match args.given("mmproj") {
+fn open_decider(
+    args: &Args,
+    model: &Arc<smallm::Model>,
+    path: &Path,
+    steady: bool,
+) -> Result<Server, String> {
+    let mut config = match args.given("mmproj") {
         true => hearing_config(args)?,
         false => session_config(args)?,
     };
+    config.steady = steady;
     let mut decider = Decider::new(model.clone(), config).map_err(|error| error.to_string())?;
     eprintln!(
         "a decision model, served at /v1/systemone, context {}",
@@ -334,7 +362,7 @@ fn open_listening(args: &Args, model: &Arc<smallm::Model>, path: &Path) -> Resul
 }
 
 /// The contexts that `--parallel` asks for.
-fn parallel(args: &Args) -> Result<Option<usize>, String> {
+pub fn parallel(args: &Args) -> Result<Option<usize>, String> {
     let count: Option<usize> = args.number("parallel")?;
     match count {
         Some(count) if !(1..=64).contains(&count) => Err("--parallel must be 1 to 64".into()),

@@ -1,0 +1,270 @@
+//! `smallm batch`: answers a file of requests into a file of results, however
+//! often that is broken off. The work is in `batch/`.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::embed::POOLING;
+use super::sound::MMPROJ;
+use super::{
+    CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, load_model, serve,
+};
+use crate::args::{self, Args, Spec, value};
+use crate::batch::request::{Line, Wanted, digest};
+use crate::batch::{self, Failure, Job, Plan, reply};
+use crate::server::http::{InJob, Request};
+use crate::sha256::Sha256;
+use crate::{models, term};
+
+/// Seconds between two saves when the command line does not say.
+const SAVE_EVERY: f64 = 5.0;
+
+/// How many times a request may get nowhere when the command line does not say.
+const TRIES: usize = 3;
+
+const SPECS: [Spec; 5] = [
+    value(
+        "parallel",
+        None,
+        "Requests answered at once, each in a context of its own (default: 4)",
+    ),
+    value(
+        "save-every",
+        None,
+        "Seconds between two saves, which is the most that a break can take back (default: 5)",
+    ),
+    value(
+        "tries",
+        None,
+        "How many times in a row the program may end in the middle of a request, with nothing \
+         more of its answer than before, until the request gets an error (default: 3)",
+    ),
+    POOLING,
+    MMPROJ,
+];
+
+/// Options that change how fast the answers come and not what they are. The
+/// others belong to the job.
+const HARMLESS: [&str; 12] = [
+    "threads",
+    "threads-batch",
+    "cpus",
+    "mlock",
+    "device",
+    "gpu-layers",
+    "parallel",
+    "draft-max",
+    "model-draft",
+    "save-every",
+    "tries",
+    "stall-limit",
+];
+
+/// Options that name files. What is in them belongs to the job, and not where
+/// they are.
+const FILES: [&str; 4] = ["lora", "control-vector", "mmproj", "chat-template-file"];
+
+fn specs() -> Vec<Spec> {
+    SPECS
+        .into_iter()
+        .chain(SESSION_SPECS)
+        .chain(CONTEXT_SPECS)
+        .chain(TEMPLATE_SPECS)
+        .chain(SAMPLER_SPECS)
+        .chain(DRAFT_SPECS)
+        .collect()
+}
+
+pub fn help() -> String {
+    format!(
+        "Usage: smallm batch <model> <requests> <results> [options]\n\n\
+         Answers a file of requests, a JSON object a line, into a file of\n\
+         results, in the same order. A line is one of OpenAI's batch files, with\n\
+         a custom_id, a url and a body, or the body alone, such as\n\n\
+         \x20 {{\"messages\": [{{\"role\": \"user\", \"content\": \"Hello\"}}]}}\n\n\
+         The urls are /v1/chat/completions, /v1/completions, /v1/responses,\n\
+         /v1/embeddings, /v1/rerank and /v1/systemone. A request that cannot be\n\
+         answered gets an error for its result, and the job goes on.\n\n\
+         The job may be stopped, killed or lose its power at any time. The same\n\
+         command then goes on where it was, in the middle of an answer too, and\n\
+         the results are those of a job that was never broken off, to the byte.\n\
+         The number of threads may be another one each time. Until the job is\n\
+         done, <results>.journal keeps what is not in the results yet.\n\n\
+         The program ends with one of these, or by a crash, after which the same\n\
+         command goes on too:\n\n\
+         \x20 0    every request has its result\n\
+         \x20 1    it cannot work: a wrong option, a missing file, another job's results\n\
+         \x20 75   it failed and may work the next time: a full drive, for example\n\
+         \x20 129  stopped by SIGHUP, with all there is saved, as with the next two\n\
+         \x20 130  stopped by Ctrl+C\n\
+         \x20 143  stopped by SIGTERM\n\n\
+         Options:\n{}",
+        args::describe(&specs())
+    )
+}
+
+/// The job, once there is something to save before the program ends.
+static JOB: OnceLock<Arc<Job>> = OnceLock::new();
+
+pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
+    let args = Args::parse(raw, &specs()).map_err(Failure::never)?;
+    let names = (args.positional(0), args.positional(1), args.positional(2));
+    let (Some(name), Some(requests), Some(results)) = names else {
+        let usage = "Usage: smallm batch <model> <requests> <results>";
+        return Err(Failure::never(usage.to_string()));
+    };
+    if let Some(extra) = args.positional(3) {
+        return Err(Failure::never(format!("unexpected argument '{extra}'")));
+    }
+    let save_every: f64 = number(&args, "save-every")?.unwrap_or(SAVE_EVERY);
+    if !(0.01..=86400.0).contains(&save_every) {
+        let message = "--save-every is 0.01 to 86400 seconds";
+        return Err(Failure::never(message.to_string()));
+    }
+    let model = models::resolve(name).map_err(Failure::never)?;
+    let id = serve::id_of(&model);
+    let plan = Plan {
+        requests: PathBuf::from(requests),
+        results: PathBuf::from(results),
+        job: name_of(&model, &id, &args)?,
+        time: now(),
+        parallel: serve::parallel(&args)
+            .map_err(Failure::never)?
+            .unwrap_or(serve::PARALLEL),
+        save_every: Duration::from_secs_f64(save_every),
+        tries: number(&args, "tries")?.unwrap_or(TRIES).max(1),
+    };
+    term::before_the_end(|status| match JOB.get() {
+        Some(job) => job.stop(status),
+        None => term::leave(status),
+    });
+
+    // Whether there is anything to do shows before the model is loaded.
+    let Some(opened) = batch::open(&plan)? else {
+        eprintln!("all requests have their results");
+        return Ok(());
+    };
+    let (count, have) = opened.progress();
+    match have {
+        0 => eprintln!("{count} requests"),
+        _ => eprintln!("{count} requests, {have} of them have their results"),
+    }
+    let time = opened.time();
+    smallm::jinja::stop_clock_at(time as i64);
+    let loaded = load_model(name, &args)?;
+    let mut server = serve::open_model(&loaded.model, name, &args, true)?;
+    server.model_id = id;
+    let embeds = server.embedder.is_some();
+
+    let answer = |line: &Line, job: &Arc<InJob>| {
+        let wanted = match Wanted::read(line, embeds) {
+            Ok(wanted) => wanted,
+            Err(refused) => {
+                let (code, message) = (refused.code, &refused.message);
+                let result = reply::failed(&line.name, &refused.custom_id, code, message);
+                return (result, false);
+            }
+        };
+        let body = wanted.body.to_text().into_bytes();
+        let request = Request::of_job(&wanted.path, body, Arc::clone(job));
+        let mut response = Vec::new();
+        // Writing to memory does not fail.
+        let _ = server.route(&request, &mut response);
+        reply::answered(line, &wanted.custom_id, &response, time)
+    };
+    let begun = |job: &Arc<Job>| {
+        let _ = JOB.set(Arc::clone(job));
+    };
+    let done = opened.run(&plan, begun, &answer)?;
+    let errors = match done.errors {
+        0 => String::new(),
+        errors => format!(", {errors} of them errors"),
+    };
+    eprintln!(
+        "done: {count} requests, {} answered now{errors}",
+        done.answered
+    );
+    Ok(())
+}
+
+/// A number that an option gives.
+fn number<T: std::str::FromStr>(args: &Args, option: &str) -> Result<Option<T>, Failure> {
+    args.number(option).map_err(Failure::never)
+}
+
+/// The time, in seconds since 1970. `SOURCE_DATE_EPOCH` stands for it if it is
+/// set, as it does for programs whose output is to be the same every time.
+fn now() -> u64 {
+    let given = std::env::var("SOURCE_DATE_EPOCH");
+    let given = given.ok().and_then(|given| given.parse().ok());
+    given.unwrap_or_else(|| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        now.map_or(0, |now| now.as_secs())
+    })
+}
+
+/// A name for the jobs that this model does with these settings. Another model,
+/// or another setting that an answer may depend on, has another name.
+fn name_of(model: &Path, id: &str, args: &Args) -> Result<String, Failure> {
+    let contents = |path: &Path| {
+        fingerprint(path).map_err(|error| Failure::of_system(&path.display().to_string(), &error))
+    };
+    let mut parts = vec!["smallm batch 1".to_string(), id.to_string()];
+    for file in models::files(model) {
+        parts.push(contents(&file)?);
+    }
+    let except: Vec<&str> = HARMLESS.into_iter().chain(FILES).collect();
+    parts.push(args.settings(&except));
+    for option in FILES {
+        for given in args.all(option) {
+            // Adapters come in lists, with how much of each is added.
+            let is_list = matches!(option, "lora" | "control-vector");
+            for entry in given.split(|c| is_list && c == ',') {
+                let (path, scale) = match entry.rsplit_once(':') {
+                    Some((path, scale)) if is_list && scale.parse::<f32>().is_ok() => (path, scale),
+                    _ => (entry, ""),
+                };
+                let path = match option {
+                    "mmproj" => models::resolve(path).map_err(Failure::never)?,
+                    _ => PathBuf::from(path),
+                };
+                parts.push(format!("{option} {} {scale}", contents(&path)?));
+            }
+        }
+    }
+    let parts: Vec<&[u8]> = parts.iter().map(|part| part.as_bytes()).collect();
+    Ok(digest(&parts))
+}
+
+/// What tells a file from others: its size and what is in it. Of a large one
+/// this reads the start, where a model says what it is, and pieces from all
+/// over it, some of which another version of the same model has other weights
+/// in.
+fn fingerprint(path: &Path) -> io::Result<String> {
+    /// A file of this size is read whole.
+    const SMALL: u64 = 4 << 20;
+    const PIECE: u64 = 4096;
+    const PIECES: u64 = 256;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut hash = Sha256::new();
+    hash.update(&len.to_le_bytes());
+    let mut read = |from: u64, count: u64| -> io::Result<()> {
+        let mut bytes = vec![0; count as usize];
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(&mut bytes)?;
+        hash.update(&bytes);
+        Ok(())
+    };
+    read(0, len.min(SMALL))?;
+    if len > SMALL + PIECE {
+        let step = (len - SMALL - PIECE) / (PIECES - 1);
+        for piece in 0..PIECES {
+            read(SMALL + piece * step, PIECE)?;
+        }
+    }
+    Ok(hash.finish())
+}

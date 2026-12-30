@@ -7,6 +7,8 @@ use smallm::json::Json;
 
 use smallm::request::{CallNews, Kind, calls_json};
 
+use super::http::InJob;
+
 /// What was generated, as far as a response reports it.
 #[derive(Clone, Default)]
 pub struct Answer {
@@ -44,6 +46,8 @@ pub struct Envelope<'a> {
     pub tokenizer: &'a Tokenizer,
     /// Whether the probabilities are those after the sampling steps.
     pub drawn: bool,
+    /// What the job says that the request is one of.
+    pub job: Option<&'a InJob>,
 }
 
 impl Envelope<'_> {
@@ -484,6 +488,7 @@ pub(super) mod tests {
             kind: Kind::Chat,
             tokenizer: &tokenizer,
             drawn: false,
+            job: None,
         };
         let full = chat.complete(&[(answer("hi", ""), stats())], 1);
         assert_eq!(
@@ -563,6 +568,7 @@ pub(super) mod tests {
             kind: Kind::Text,
             tokenizer: &tokenizer,
             drawn: false,
+            job: None,
         };
         let full = text.complete(&[(answer("out", ""), stats())], 1);
         assert_eq!(
@@ -592,6 +598,7 @@ pub(super) mod tests {
             kind,
             tokenizer: &tokenizer,
             drawn: false,
+            job: None,
         };
         let choice = Choice {
             token: 3,
@@ -636,6 +643,7 @@ pub(super) mod tests {
             kind: Kind::Chat,
             tokenizer: &tokenizer,
             drawn: false,
+            job: None,
         };
         let call = ToolCall {
             id: "a1".to_string(),

@@ -602,6 +602,7 @@ pub unsafe extern "C" fn smallm_session_new(
         threads: params.n_threads as usize,
         batch_threads: params.n_threads_batch as usize,
         batch: params.n_batch as usize,
+        steady: false,
         kernels: None,
         cache,
         device,

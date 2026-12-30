@@ -60,7 +60,8 @@ impl Server {
         drop(session);
         match result {
             Ok(stats) => {
-                self.log(&answer.id, &stats);
+                let label = request.job.as_ref().map(|job| &job.label);
+                self.log(label.unwrap_or(&answer.id), &stats);
                 answer.end(&stats)
             }
             Err(error) => answer.fail(&error.to_string()),
@@ -90,8 +91,12 @@ impl Server {
     fn read_response(&self, request: &Request) -> Result<(Json, Job), String> {
         let body = parse_body(request)?;
         let chat = translate(&body)?;
-        let mut job = Job::from_json(&chat, Kind::Chat, &self.sampler, self.seed)?;
+        let mut job = Job::from_json(&chat, Kind::Chat, &self.sampler, self.seed_for(request))?;
         job.live_calls = true;
+        if let Some(of_job) = &request.job {
+            job.options.exact = true;
+            job.options.record = Some(of_job.record(0));
+        }
         Ok((body, job))
     }
 }

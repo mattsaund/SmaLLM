@@ -1,4 +1,5 @@
-//! The terminal: Ctrl+C handling, and what the terminal can show.
+//! The terminal: Ctrl+C handling, and what the terminal can show. Also what is
+//! done when the program is asked to end.
 //!
 //! While the model is writing an answer, the first Ctrl+C stops the answer
 //! and returns to the prompt. At any other time, and on a second press,
@@ -22,6 +23,23 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// without a handler below.
 pub fn install_interrupt_handler() {
     sys::install();
+}
+
+/// Has `last` run when the program is asked to end: by SIGTERM, which `kill`,
+/// service managers and a shutdown send, by Ctrl+C, or by a terminal that is
+/// closed. It is given the status to end with, 128 and the number of the
+/// signal, as shells have it, and ends the program itself ([`leave`]). It runs
+/// in a thread of its own, whatever the others do.
+///
+/// A second request while it runs ends the program at once. A signal that the
+/// program was started to ignore, as `nohup` does it, is ignored still.
+pub fn before_the_end(last: impl FnOnce(u8) + Send + 'static) {
+    sys::before_the_end(Box::new(last));
+}
+
+/// Ends the program now, while its other threads still work.
+pub fn leave(status: u8) -> ! {
+    sys::leave(status)
 }
 
 /// Marks the start of a generation.
@@ -121,17 +139,44 @@ pub fn end_with_the_pipe() {
     sys::end_with_the_pipe();
 }
 
+/// What is done before the program ends, with the status to end with.
+type Last = Box<dyn FnOnce(u8) + Send>;
+
 #[cfg(unix)]
 mod sys {
-    use std::ffi::c_int;
+    use std::ffi::{c_int, c_void};
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicI32, Ordering};
 
+    use super::Last;
+
+    const SIGHUP: c_int = 1;
     const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
     /// Haiku numbers its signals its own way.
     const SIGPIPE: c_int = if cfg!(target_os = "haiku") { 7 } else { 13 };
 
+    /// What a signal does without a handler, and one that does nothing. They
+    /// stand in the place of a handler's address.
+    const DEFAULT: usize = 0;
+    const IGNORED: usize = 1;
+
     unsafe extern "C" {
-        fn signal(signal: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn signal(signal: c_int, handler: usize) -> usize;
+        fn write(file: c_int, bytes: *const c_void, count: usize) -> isize;
         fn _exit(code: c_int) -> !;
+    }
+
+    /// Has `handler` take a signal. Returns what took it before.
+    ///
+    /// # Safety
+    ///
+    /// The handler must be async-signal-safe.
+    unsafe fn handle(number: c_int, handler: extern "C" fn(c_int)) -> usize {
+        // SAFETY: as the caller promises.
+        unsafe { signal(number, handler as usize) }
     }
 
     /// Ends the program in silence, as a tool whose output nobody reads any
@@ -144,7 +189,7 @@ mod sys {
     pub fn end_with_the_pipe() {
         // SAFETY: the handler is async-signal-safe.
         unsafe {
-            signal(SIGPIPE, on_closed_pipe);
+            handle(SIGPIPE, on_closed_pipe);
         }
     }
 
@@ -160,8 +205,56 @@ mod sys {
     pub fn install() {
         // SAFETY: the handler is async-signal-safe.
         unsafe {
-            signal(SIGINT, on_interrupt);
+            handle(SIGINT, on_interrupt);
         }
+    }
+
+    /// The signals that ask the program to end.
+    const ENDS: [c_int; 3] = [SIGHUP, SIGINT, SIGTERM];
+
+    /// Where a signal's number is written, for the thread that waits for it.
+    static ASKED: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn on_end(number: c_int) {
+        let byte = number as u8;
+        // SAFETY: `write` is async-signal-safe. The other end stays open.
+        unsafe {
+            write(ASKED.load(Ordering::Relaxed), (&raw const byte).cast(), 1);
+        }
+    }
+
+    pub fn before_the_end(last: Last) {
+        let Ok((mut woken, waker)) = UnixStream::pair() else {
+            return;
+        };
+        ASKED.store(waker.into_raw_fd(), Ordering::Relaxed);
+        let wait = move || {
+            let mut number = [0];
+            if woken.read_exact(&mut number).is_ok() {
+                for end in ENDS {
+                    // SAFETY: this sets no handler.
+                    unsafe { signal(end, DEFAULT) };
+                }
+                last(128 + number[0]);
+            }
+        };
+        let thread = std::thread::Builder::new().name("smallm-end".to_string());
+        if thread.spawn(wait).is_err() {
+            return;
+        }
+        for end in ENDS {
+            // SAFETY: the handler is async-signal-safe.
+            unsafe {
+                if handle(end, on_end) == IGNORED {
+                    signal(end, IGNORED);
+                }
+            }
+        }
+    }
+
+    pub fn leave(status: u8) -> ! {
+        // SAFETY: this ends the process, and nothing else.
+        unsafe { _exit(c_int::from(status)) }
     }
 
     /// Unix terminals take ANSI codes as they are.
@@ -211,6 +304,10 @@ mod sys {
 
 #[cfg(windows)]
 mod sys {
+    use std::sync::Mutex;
+
+    use super::Last;
+
     const CTRL_C_EVENT: u32 = 0;
 
     #[link(name = "kernel32")]
@@ -225,6 +322,34 @@ mod sys {
     /// it on to the default handler, which ends the program.
     unsafe extern "system" fn on_control(kind: u32) -> i32 {
         i32::from(kind == CTRL_C_EVENT && super::take_interrupt())
+    }
+
+    /// What to do before the end, once.
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
+
+    /// Runs in a thread of its own when Ctrl+C is pressed, the console is
+    /// closed or the machine shuts down. Windows ends the program once it
+    /// returns. The status is that of a Unix program ended by Ctrl+C.
+    unsafe extern "system" fn on_end(_kind: u32) -> i32 {
+        let last = LAST.lock().map_or(None, |mut last| last.take());
+        if let Some(last) = last {
+            last(130);
+        }
+        0
+    }
+
+    pub fn before_the_end(last: Last) {
+        if let Ok(mut held) = LAST.lock() {
+            *held = Some(last);
+        }
+        // SAFETY: the handler runs in a thread of its own, and may do anything.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_end), 1);
+        }
+    }
+
+    pub fn leave(status: u8) -> ! {
+        std::process::exit(i32::from(status))
     }
 
     /// Writes fail here instead, which ends the program as well.
@@ -306,6 +431,14 @@ mod sys {
 
 #[cfg(not(any(unix, windows)))]
 mod sys {
+    use super::Last;
+
+    pub fn before_the_end(_last: Last) {}
+
+    pub fn leave(status: u8) -> ! {
+        std::process::exit(i32::from(status))
+    }
+
     pub fn end_with_the_pipe() {}
 
     pub fn install() {}

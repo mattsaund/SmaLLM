@@ -11,7 +11,7 @@ use smallm::json::Json;
 use smallm::{Model, Session, SessionConfig};
 
 use super::api::Server;
-use super::http::Request;
+use super::http::{Request, parts};
 use super::hub::Hub;
 use super::pool::Pool;
 
@@ -64,18 +64,8 @@ pub fn adapted_server(model: &Path, lora: &[PathBuf], parallel: usize, n_ctx: us
 pub fn ask(server: &Server, path: &str, kind: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
     let mut out = Vec::new();
     server.route(&post(path, kind, body), &mut out).unwrap();
-    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&out[..split]).into_owned();
-    let kind = head.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.eq_ignore_ascii_case("content-type")
-            .then(|| value.trim().to_string())
-    });
-    (
-        head[9..12].parse().unwrap(),
-        kind.unwrap_or_default(),
-        out[split + 4..].to_vec(),
-    )
+    let (status, kind, body) = parts(&out).unwrap();
+    (status, kind.to_string(), body.to_vec())
 }
 
 /// Serves `server` on a port of this machine, for as long as the tests run.

@@ -1,6 +1,7 @@
 //! The commands of the `smallm` program, and what they share.
 
 pub mod aloud;
+pub mod batch;
 pub mod bench;
 pub mod config;
 pub mod devices;
@@ -586,6 +587,7 @@ pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
         threads: args.number("threads")?.unwrap_or(0),
         batch_threads: args.number("threads-batch")?.unwrap_or(0),
         batch: args.number("batch")?.unwrap_or(0),
+        steady: false,
         kernels: None,
         cache: match args.get("cache-type") {
             None => CacheType::default(),

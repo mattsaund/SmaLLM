@@ -716,6 +716,13 @@ impl Server {
         Ok(attachments)
     }
 
+    /// The seed of the answers to a request that has none: that of its job, or
+    /// the server's if it has one.
+    pub(super) fn seed_for(&self, request: &Request) -> Option<u64> {
+        let job = request.job.as_ref().map(|job| job.seed);
+        job.or(self.seed)
+    }
+
     /// The seed of an answer that asks for none: the server's, or a new one.
     pub(super) fn any_seed(&self) -> u64 {
         let clock = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -818,10 +825,16 @@ impl Server {
         kind: Kind,
     ) -> std::io::Result<()> {
         let read = parse_body(request)
-            .and_then(|body| Job::each_from_json(&body, kind, &self.sampler, self.seed))
+            .and_then(|body| {
+                let seed = self.seed_for(request);
+                Job::each_from_json(&body, kind, &self.sampler, seed)
+            })
             .and_then(|mut jobs| {
-                // A stream sends calls of tools while they are written.
-                jobs.iter_mut().for_each(|job| job.live_calls = job.stream);
+                for job in &mut jobs {
+                    // A stream sends calls of tools while they are written.
+                    job.live_calls = job.stream;
+                    job.options.exact = request.job.is_some();
+                }
                 self.prepare_each(jobs)
             });
         let (pool, asked) = match read {
@@ -847,6 +860,7 @@ impl Server {
             kind,
             tokenizer: self.model.tokenizer(),
             drawn: job.options.drawn,
+            job: request.job.as_deref(),
         };
         if job.stream {
             http::start_events(out)?;
@@ -978,7 +992,8 @@ impl Server {
     ) -> smallm::Result<(Answer, Stats)> {
         let Asked { job, tokens } = asked;
         let out = || out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let options = asked.options(index % job.count);
+        let mut options = asked.options(index % job.count);
+        options.record = envelope.job.map(|job| job.record(index));
         let mut answer = begun.clone();
         let mut sent = answer.text.chars().count();
         let mut sent_calls = SentCalls::default();
@@ -1012,7 +1027,7 @@ impl Server {
             }
             !out().gone()
         })?;
-        self.log(envelope.id, &stats);
+        self.log(envelope.job.map_or(envelope.id, |job| &job.label), &stats);
         if job.stream {
             let finish = Some(finish_reason(stats.finish));
             let mut last = envelope.chunk(index, None, None, None, finish);

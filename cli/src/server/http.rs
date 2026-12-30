@@ -6,6 +6,9 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+
+use smallm::generate::Record;
 
 /// The largest request head, in bytes.
 const MAX_HEAD: usize = 64 * 1024;
@@ -23,6 +26,50 @@ pub struct Request {
     query: String,
     headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// What a job says about it, if it is one of a job's.
+    pub job: Option<Arc<InJob>>,
+}
+
+/// What a job (`batch/`) says about a request of its own. Its answers do not
+/// depend on when they are written, and go on where an earlier run broke off.
+#[derive(Debug, Default)]
+pub struct InJob {
+    /// What people call it, for the terminal.
+    pub label: String,
+    /// The seed of its answers, unless the request has one.
+    pub seed: u64,
+    /// The tokens of each answer, as far as they are written.
+    answers: Mutex<Vec<Arc<Record>>>,
+}
+
+impl InJob {
+    /// A request of which `written` are the tokens that an earlier run wrote
+    /// of each answer.
+    pub fn new(label: String, seed: u64, written: Vec<Vec<u32>>) -> InJob {
+        InJob {
+            label,
+            seed,
+            answers: Mutex::new(written.into_iter().map(Record::new).collect()),
+        }
+    }
+
+    /// Where the tokens of answer `index` are kept.
+    pub fn record(&self, index: usize) -> Arc<Record> {
+        let answers = self.answers.lock();
+        let mut answers = answers.unwrap_or_else(|poisoned| poisoned.into_inner());
+        while answers.len() <= index {
+            answers.push(Record::new(Vec::new()));
+        }
+        Arc::clone(&answers[index])
+    }
+
+    /// Those of every answer that was begun.
+    pub fn records(&self) -> Vec<Arc<Record>> {
+        let answers = self.answers.lock();
+        answers
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 /// Why a request could not be read. Carries the status to answer with.
@@ -37,6 +84,19 @@ fn reject(status: u16, message: &'static str) -> Rejection {
 }
 
 impl Request {
+    /// A request with a body in JSON that the program makes itself, for a job.
+    pub fn of_job(path: &str, body: Vec<u8>, job: Arc<InJob>) -> Request {
+        let json = ("content-type".to_string(), "application/json".to_string());
+        Request {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers: vec![json],
+            body,
+            job: Some(job),
+        }
+    }
+
     /// Reads one request. `Ok(None)` means the peer closed the connection
     /// without sending anything.
     pub fn read(stream: &mut impl BufRead) -> Result<Option<Request>, Rejection> {
@@ -87,6 +147,7 @@ impl Request {
             query: query.to_string(),
             headers,
             body: Vec::new(),
+            job: None,
         };
 
         if request.header("transfer-encoding").is_some() {
@@ -177,11 +238,24 @@ impl Client for TcpStream {
     }
 }
 
-#[cfg(test)]
+/// What a job reads its answers from.
 impl Client for Vec<u8> {
     fn gone(&self) -> bool {
         false
     }
+}
+
+/// The status, the type and the body of a response that was written whole.
+pub fn parts(response: &[u8]) -> Option<(u16, &str, &[u8])> {
+    let end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&response[..end]).ok()?;
+    let kind = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-type")
+            .then_some(value.trim())
+    });
+    let status = head.get(9..12)?.parse().ok()?;
+    Some((status, kind.unwrap_or_default(), &response[end + 4..]))
 }
 
 /// Sends a complete response.

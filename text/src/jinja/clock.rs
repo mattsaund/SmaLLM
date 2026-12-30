@@ -1,11 +1,27 @@
 //! The date and time, for templates that state them.
 
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The time that templates are told, if it is not the clock's.
+static FIXED: OnceLock<i64> = OnceLock::new();
+
+/// Has every template from now on be told this time, in seconds since 1970,
+/// whenever it runs. Only the first call counts.
+///
+/// A prompt that states the date is another one tomorrow. A long job whose
+/// answers must not depend on when they are written needs one date for all.
+pub fn stop_at(seconds: i64) {
+    let _ = FIXED.set(seconds);
+}
 
 /// The time now in a format, in the machine's time zone.
 pub fn now(format: &str) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let seconds = now.map_or(0, |now| now.as_secs() as i64);
+    let clock = || {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        now.map_or(0, |now| now.as_secs() as i64)
+    };
+    let seconds = FIXED.get().copied().unwrap_or_else(clock);
     let offset = offset_at(seconds).unwrap_or(0);
     strftime(format, seconds + offset, offset)
 }

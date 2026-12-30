@@ -5,13 +5,15 @@
 //! | `args.rs`     | Parses options.                                    |
 //! | `commands/`   | One file per command.                              |
 //! | `server/`     | The HTTP API behind `smallm serve`.                |
+//! | `batch/`      | The jobs of `smallm batch`.                        |
 //! | `models.rs`   | Finds downloaded models.                           |
-//! | `term.rs`     | Ctrl+C handling, and what the terminal can show.   |
+//! | `term.rs`     | Signals, and what the terminal can show.           |
 //! | `screen.rs`   | A scrolling log with one progress bar under it.    |
 //! | `sha256.rs`   | Checks that a download arrived intact.             |
 //! | `config.rs`   | The settings file, `smallm.conf`.                  |
 
 mod args;
+mod batch;
 mod commands;
 mod config;
 mod models;
@@ -31,6 +33,7 @@ Usage: smallm <command> [arguments]
 Commands:
   run <model> [prompt]   Answer a prompt, or chat when none is given
   serve <model>          Serve an OpenAI-compatible API
+  batch <model> <requests> <results>  Answer a file of requests, however often it is broken off
   pull <user/repo>       Download a model from Hugging Face
   list                   List downloaded models
   rm <model>             Delete a downloaded model
@@ -78,6 +81,7 @@ pub fn main() -> ExitCode {
         ("version" | "--version" | "-V", _) => show(format!("smallm {}\n", smallm::VERSION)),
         ("run", true) => show(commands::run::help()),
         ("serve", true) => show(commands::serve::help()),
+        ("batch", true) => show(commands::batch::help()),
         ("pull", true) => show(commands::pull::pull_help()),
         ("info", true) => show(commands::info::help()),
         ("bench", true) => show(commands::bench::help()),
@@ -93,6 +97,14 @@ pub fn main() -> ExitCode {
         ("rm" | "remove", true) => show(commands::pull::rm_help()),
         ("run", false) => commands::run::main(rest),
         ("serve", false) => commands::serve::main(rest),
+        ("batch", false) => match commands::batch::main(rest) {
+            // Whoever started it can tell whether to try again.
+            Err(failure) if failure.again => {
+                eprintln!("smallm: {}", failure.message);
+                return ExitCode::from(batch::AGAIN);
+            }
+            result => result.map_err(|failure| failure.message),
+        },
         ("pull", false) => commands::pull::pull(rest),
         ("list" | "ls", false) => commands::pull::list(rest),
         ("rm" | "remove", false) => commands::pull::remove(rest),
