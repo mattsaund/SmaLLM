@@ -22,6 +22,7 @@ SHA256SUMS
 # Claude Code settings and working folders. These stay on each machine:
 # the notes for contributors are in docs/.
 .claude/
+claudedevnotes/
 CLAUDE.md
 CLAUDE.local.md
 

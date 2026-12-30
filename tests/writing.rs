@@ -19,7 +19,15 @@ const BANNED: [(char, &str); 3] = [
 ];
 
 /// Directories that are not searched.
-const SKIPPED_DIRS: [&str; 6] = ["target", ".git", ".claude", "__pycache__", "dist", "models"];
+const SKIPPED_DIRS: [&str; 7] = [
+    "target",
+    ".git",
+    ".claude",
+    "claudedevnotes",
+    "__pycache__",
+    "dist",
+    "models",
+];
 
 /// File extensions that hold text someone wrote.
 const TEXT_EXTENSIONS: [&str; 12] = [
