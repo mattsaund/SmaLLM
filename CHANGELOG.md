@@ -69,6 +69,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Ollama's own command line program works with `smallm serve`.** Its lists of models
   needed a digest, which was empty, and a request without a prompt now loads or unloads a
   model, where it was answered with a text that nobody had asked for.
+- **Requests may come in chunks**, as programs send what they do not know the length
+  of. They were refused with status 411.
 - **A model is named by its mix**, such as Q4_K_M, where `smallm` tells what it has
   loaded. It was the format that most weights have, which is Q5_0 in some of them.
 - **`smallm quantize` writes a model with fewer bits for each weight.** It has all 36

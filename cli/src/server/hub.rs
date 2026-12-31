@@ -551,7 +551,14 @@ impl Hub {
         };
         let mut writer = Slow(writer);
         let mut reader = BufReader::new(stream);
-        let outcome = match Request::read(&mut reader) {
+        let read = Request::read_head(&mut reader).and_then(|request| {
+            let Some(mut request) = request else {
+                return Ok(None);
+            };
+            request.read_body(&mut reader, &mut writer)?;
+            Ok(Some(request))
+        });
+        let outcome = match read {
             Ok(Some(request)) if websocket::is_wanted(&request) => {
                 self.upgrade(&request, reader, writer.0)
             }
@@ -1139,7 +1146,7 @@ mod tests {
         let (status, body) = ask(
             "/api/generate",
             r#"{"model": "one", "prompt": "Hi", "raw": true, "stream": false,
-                "keep_alive": "2h", "options": {"num_predict": 3}}"#,
+                "keep_alive": "2h", "options": {"num_predict": 3, "temperature": 0}}"#,
         );
         assert_eq!(status, 200, "{}", body.to_text());
         assert_eq!(body.get("eval_count"), Some(&Json::Number(3.0)));

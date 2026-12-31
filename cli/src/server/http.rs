@@ -1,8 +1,9 @@
 //! Just enough HTTP/1.1 for a local API: one request per connection.
 //!
 //! Every response says `Connection: close`, which keeps the server free of
-//! keep-alive and chunked encoding. A streamed response simply ends when the
-//! connection does.
+//! keep-alive. A streamed response simply ends when the connection does. A
+//! request may come in chunks, as programs send what they do not know the
+//! length of.
 
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
@@ -13,6 +14,9 @@ use smallm::model::Kept;
 
 /// The largest request head, in bytes.
 const MAX_HEAD: usize = 64 * 1024;
+
+/// The most headers that may follow a body in chunks.
+const MAX_TRAILERS: usize = 100;
 
 /// The largest request body, in bytes.
 pub const MAX_BODY: usize = 32 * 1024 * 1024;
@@ -108,7 +112,18 @@ impl Request {
 
     /// Reads one request. `Ok(None)` means the peer closed the connection
     /// without sending anything.
+    #[cfg(test)]
     pub fn read(stream: &mut impl BufRead) -> Result<Option<Request>, Rejection> {
+        let Some(mut request) = Request::read_head(stream)? else {
+            return Ok(None);
+        };
+        request.read_body(stream, &mut io::sink())?;
+        Ok(Some(request))
+    }
+
+    /// Reads a request up to its body, which [`read_body`](Self::read_body) or
+    /// [`body_from`](Self::body_from) read then. `Ok(None)` is as for [`read`](Self::read).
+    pub fn read_head(stream: &mut impl BufRead) -> Result<Option<Request>, Rejection> {
         let mut head = Vec::new();
         loop {
             let mut line = Vec::new();
@@ -150,31 +165,68 @@ impl Request {
             .collect();
         let target = target.split('#').next().unwrap_or_default();
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let mut request = Request {
+        Ok(Some(Request {
             method: method.to_string(),
             path: path.to_string(),
             query: query.to_string(),
             headers,
             body: Vec::new(),
             job: None,
-        };
+        }))
+    }
 
-        if request.header("transfer-encoding").is_some() {
-            return Err(reject(411, "send the body with a Content-Length"));
+    /// Tells the client to send the body, if it waits for that. curl does so for a second
+    /// when the body is long.
+    pub fn go_on(&self, out: &mut impl Write) -> io::Result<()> {
+        let waits = self.header("expect");
+        if waits.is_some_and(|value| value.eq_ignore_ascii_case("100-continue")) {
+            out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            out.flush()?;
         }
-        if let Some(length) = request.header("content-length") {
-            let length: usize = length
+        Ok(())
+    }
+
+    /// Reads the body into memory. The client is told to send it on `out`.
+    pub fn read_body(
+        &mut self,
+        stream: &mut impl BufRead,
+        out: &mut impl Write,
+    ) -> Result<(), Rejection> {
+        let mut from = self.body_from(stream)?;
+        let too_large = reject(413, "request body is too large");
+        if from.left > MAX_BODY as u64 {
+            return Err(too_large);
+        }
+        // A client that left is noticed by what is read next.
+        let _ = self.go_on(out);
+        let mut body = Vec::with_capacity(from.left as usize);
+        let read = Read::take(&mut from, MAX_BODY as u64 + 1).read_to_end(&mut body);
+        read.map_err(|_| reject(400, "incomplete request body"))?;
+        if body.len() > MAX_BODY {
+            return Err(too_large);
+        }
+        self.body = body;
+        Ok(())
+    }
+
+    /// The body, as it comes from `stream`. An error means that it broke off.
+    pub fn body_from<'s, R: BufRead>(&self, stream: &'s mut R) -> Result<Body<'s, R>, Rejection> {
+        let in_chunks = match self.header("transfer-encoding") {
+            Some(coding) if coding.eq_ignore_ascii_case("chunked") => true,
+            Some(_) => return Err(reject(501, "a body may be sent in chunks, but not packed")),
+            None => false,
+        };
+        let length = match self.header("content-length") {
+            Some(length) if !in_chunks => length
                 .parse()
-                .map_err(|_| reject(400, "invalid Content-Length"))?;
-            if length > MAX_BODY {
-                return Err(reject(413, "request body is too large"));
-            }
-            request.body = vec![0; length];
-            stream
-                .read_exact(&mut request.body)
-                .map_err(|_| reject(400, "incomplete request body"))?;
-        }
-        Ok(Some(request))
+                .map_err(|_| reject(400, "invalid Content-Length"))?,
+            _ => 0,
+        };
+        Ok(Body {
+            stream,
+            left: length,
+            next: in_chunks.then_some(Next::First),
+        })
     }
 
     /// The value of a parameter in the query string.
@@ -205,16 +257,87 @@ impl Request {
     }
 }
 
+/// The body of a request, as it comes in.
+pub struct Body<'s, R> {
+    stream: &'s mut R,
+    /// The bytes that are still to come of it, or of the chunk that is read.
+    left: u64,
+    /// What follows those, for a body in chunks that has not ended.
+    next: Option<Next>,
+}
+
+/// The chunk that comes next. Each has its length in a line ahead of it, and a line end
+/// after it. The last one has no bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    First,
+    Another,
+}
+
+impl<R: BufRead> Body<'_, R> {
+    /// A line of the frame around the chunks, without its end.
+    fn line(&mut self) -> io::Result<String> {
+        let mut line = Vec::new();
+        Read::take(&mut *self.stream, MAX_HEAD as u64).read_until(b'\n', &mut line)?;
+        match line.pop() {
+            Some(b'\n') => {}
+            _ => return Err(io::ErrorKind::UnexpectedEof.into()),
+        }
+        let line = String::from_utf8(line).map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok(line.trim().to_string())
+    }
+
+    /// Reads up to the bytes of the next chunk, or to the end of the body.
+    fn begin_chunk(&mut self, next: Next) -> io::Result<()> {
+        if next == Next::Another && !self.line()?.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let line = self.line()?;
+        // Something about the chunk may follow its length.
+        let length = line.split(';').next().unwrap_or_default().trim();
+        self.left = u64::from_str_radix(length, 16).map_err(|_| io::ErrorKind::InvalidData)?;
+        self.next = Some(Next::Another);
+        if self.left == 0 {
+            self.next = None;
+            // More headers may end the body. Nothing here needs them.
+            for _ in 0..MAX_TRAILERS {
+                if self.line()?.is_empty() {
+                    return Ok(());
+                }
+            }
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
+impl<R: BufRead> Read for Body<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if let (0, Some(next)) = (self.left, self.next) {
+            self.begin_chunk(next)?;
+        }
+        if self.left == 0 || out.is_empty() {
+            return Ok(0);
+        }
+        let count = Read::take(&mut *self.stream, self.left).read(out)?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= count as u64;
+        Ok(count)
+    }
+}
+
 /// The standard phrase for the status codes this server sends.
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
-        411 => "Length Required",
         413 => "Content Too Large",
         426 => "Upgrade Required",
         431 => "Request Header Fields Too Large",
@@ -369,6 +492,44 @@ mod tests {
     }
 
     #[test]
+    fn a_body_may_come_in_chunks() {
+        let head = "POST /a HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n";
+        for (body, expected) in [
+            ("0\r\n\r\n", ""),
+            (
+                "5\r\nfirst\r\nb;x=1\r\n and second\r\n0\r\n\r\nEXTRA",
+                "first and second",
+            ),
+            ("2\r\n\r\n\r\n1\r\na\r\n0\r\nX-Sum: 1\r\n\r\n", "\r\na"),
+        ] {
+            let request = read(&format!("{head}{body}")).unwrap().unwrap();
+            assert_eq!(request.body, expected.as_bytes(), "{body:?}");
+        }
+        // A long one without a length is noticed as well.
+        let chunk = format!("{MAX_BODY:x}\r\n{}\r\n", "a".repeat(MAX_BODY));
+        let long = format!("{head}{chunk}1\r\na\r\n0\r\n\r\n");
+        assert_eq!(read(&long).unwrap_err().status, 413);
+    }
+
+    #[test]
+    fn a_client_that_waits_is_told_to_send_the_body() {
+        let told = |expect: &str, length: usize| {
+            let text = format!("POST / HTTP/1.1\r\n{expect}Content-Length: {length}\r\n\r\nabc");
+            let mut stream = text.as_bytes();
+            let mut request = Request::read_head(&mut stream).unwrap().unwrap();
+            let mut out = Vec::new();
+            let read = request.read_body(&mut stream, &mut out);
+            (read.is_ok(), String::from_utf8(out).unwrap())
+        };
+        let go_on = "HTTP/1.1 100 Continue\r\n\r\n".to_string();
+        assert_eq!(told("Expect: 100-continue\r\n", 3), (true, go_on));
+        assert_eq!(told("", 3), (true, String::new()));
+        // It need not send what is not taken.
+        let too_long = told("Expect: 100-continue\r\n", MAX_BODY + 1);
+        assert_eq!(too_long, (false, String::new()));
+    }
+
+    #[test]
     fn a_silent_peer_is_not_an_error() {
         assert!(read("").unwrap().is_none());
     }
@@ -387,9 +548,19 @@ mod tests {
             status("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort"),
             400
         );
+        for body in [
+            "",
+            "x\r\nhi\r\n0\r\n\r\n",
+            "2\r\nhi\r\n",
+            "2\r\nhi0\r\n\r\n",
+            "9\r\nhi",
+        ] {
+            let request = format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+            assert_eq!(status(&request), 400, "{body:?}");
+        }
         assert_eq!(
-            status("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
-            411
+            status("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"),
+            501
         );
         assert_eq!(
             status(&format!(
