@@ -46,6 +46,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a photo for Qwen3-VL 2B took ten seconds more with every question on four
   efficiency cores of an i7-14700K. Requests that come with the same image at the
   same time encode it once.
+- **An encoder next to a model is found by its name.** One that shared its first
+  letter with the model, and made rows of the same width, could be taken for its
+  own. Now all of one name has to be in the other, up to the number format. The
+  error for a model without an encoder names a file that would fit.
 - **Qwen3-VL's text models run on GPUs.** Their files were refused there, with or
   without an image.
 - **The first answers on a Vulkan GPU come faster.** A driver compiles shaders when

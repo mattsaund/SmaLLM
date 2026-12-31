@@ -411,6 +411,12 @@ does not encode it again, as long as its conversation is in one of the server's
 contexts. Encoders keep their rows as floats against quantized weights, where
 llama.cpp rounds them to 8 bits and loses some rows of most encoders that way.
 
+An encoder next to a model is found by its name. `mmproj-Qwen3-VL-2B-F16.gguf`
+belongs to `Qwen3-VL-2B-Instruct-Q4_K_M.gguf`, whoever made the two files, and
+`mmproj-F16.gguf` to any model that reads rows as wide as it makes them. One
+that is named after another model is not taken. The program says so where it
+needs an encoder, and `--mmproj` names it then.
+
 The encoders of images and sounds run on the CPU. The model that reads what
 they make runs where it would without them, on a graphics card through Vulkan
 too. CogVLM, DeepSeek V4 and models on Apple's GPUs cannot do that yet. With
