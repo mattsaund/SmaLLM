@@ -505,6 +505,19 @@ gpt-oss-20b (12.1 GB) and Inkling 2 Mini (9.1 GB) are larger than the board's
 memory and pass too, reading their pages again from the SD card, in 300 seconds
 for both.
 
+The last full run was on 2026-12-31: 86 golden tests and 98 tests of the server with
+real models, none failed. The two models above were left out of that one.
+
+**The kernel with 16 KB pages is as fast.** Raspberry Pi OS starts that one on a Pi 5
+unless `config.txt` says otherwise. All 1,048 unit tests and the 15 golden tests that
+were tried pass with it. Prompt / generation in tokens per second:
+
+| Model | 16 KB pages | 4 KB, after a fresh start | 4 KB, after 18 hours |
+|---|---|---|---|
+| SmolLM2 135M | 948 / 102 | 947 / 106 | 943 / 103 |
+| Qwen3 0.6B | 246 / 30.2 | 246 / 30.1 | 247 / 28.9 |
+| Llama 3.2 1B | 130 / 16.1 | 130 / 16.0 | 129 / 15.4 |
+
 ### Against llama.cpp and Ollama
 
 SmaLLM 0.8.4's published static program, which the installer gives a Pi,
