@@ -40,6 +40,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   portions that suit the drive. The first answer still waits for most of the file, but
   the one to a prompt of 600 tokens comes after 10.8 seconds in place of 13.2. This is
   for Linux and Android.
+- **ARM boards encode images and sounds in a fifth less time.** A Raspberry Pi 5
+  reads 11 seconds of speech for Qwen3-ASR 0.6B in 0.54 seconds in place of 0.67, and
+  a photo for LFM2-VL 450M in 2.2 in place of 2.8.
 - **Threads follow the cores.** When a program gets fewer cores while it runs, by
   `taskset`, a container or a core that is switched off, fewer threads take part.
   Those that shared a core waited for each other in every loop. In the library

@@ -1049,6 +1049,10 @@ type GemmAt = (
 );
 
 /// [`gemm`] for `R` rows.
+///
+/// Four steps of a row of `a` are loaded together, and each product takes its lane
+/// of them. Loading a float into every lane takes a turn of the units that multiply,
+/// so that way was a quarter slower. With six rows this needs 31 registers.
 #[inline(always)]
 unsafe fn gemm_rows<const R: usize>(at: GemmAt) {
     let (a, a_stride, (panel, step), depth, c, c_stride, cols) = at;
@@ -1056,20 +1060,19 @@ unsafe fn gemm_rows<const R: usize>(at: GemmAt) {
     // `depth` steps of 16 floats, `step` apart.
     unsafe {
         let mut sums = [[vdupq_n_f32(0.0); 4]; R];
-        for k in 0..depth {
-            let step = panel.add(k * step);
-            let panel = [
-                vld1q_f32(step),
-                vld1q_f32(step.add(4)),
-                vld1q_f32(step.add(8)),
-                vld1q_f32(step.add(12)),
-            ];
-            for (i, sums) in sums.iter_mut().enumerate() {
-                let x = vld1q_dup_f32(a.add(i * a_stride + k));
-                for (sum, &weights) in sums.iter_mut().zip(&panel) {
-                    *sum = vfmaq_f32(*sum, weights, x);
-                }
-            }
+        let whole = depth / 4 * 4;
+        for k in (0..whole).step_by(4) {
+            let rows: [float32x4_t; R] =
+                std::array::from_fn(|i| vld1q_f32(a.add(i * a_stride + k)));
+            gemm_step::<R, 0>(&mut sums, &rows, panel.add(k * step));
+            gemm_step::<R, 1>(&mut sums, &rows, panel.add((k + 1) * step));
+            gemm_step::<R, 2>(&mut sums, &rows, panel.add((k + 2) * step));
+            gemm_step::<R, 3>(&mut sums, &rows, panel.add((k + 3) * step));
+        }
+        for k in whole..depth {
+            let rows: [float32x4_t; R] =
+                std::array::from_fn(|i| vld1q_dup_f32(a.add(i * a_stride + k)));
+            gemm_step::<R, 0>(&mut sums, &rows, panel.add(k * step));
         }
         for (i, sums) in sums.iter().enumerate() {
             let out = c.add(i * c_stride);
@@ -1079,6 +1082,24 @@ unsafe fn gemm_rows<const R: usize>(at: GemmAt) {
             }
             for (j, lane) in lanes.iter().enumerate().take(cols) {
                 *out.add(j) += lane;
+            }
+        }
+    }
+}
+
+/// Adds the products of one step of the panel with lane `LANE` of each of the rows.
+#[inline(always)]
+unsafe fn gemm_step<const R: usize, const LANE: i32>(
+    sums: &mut [[float32x4_t; 4]; R],
+    rows: &[float32x4_t; R],
+    step: *const f32,
+) {
+    // SAFETY: the caller guarantees 16 floats at `step`.
+    unsafe {
+        for q in 0..4 {
+            let weights = vld1q_f32(step.add(4 * q));
+            for (sums, &row) in sums.iter_mut().zip(rows) {
+                sums[q] = vfmaq_laneq_f32::<LANE>(sums[q], weights, row);
             }
         }
     }
