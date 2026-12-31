@@ -1024,11 +1024,15 @@ impl Hub {
                 };
             }
         }
+        let begun = Instant::now();
         match self.take(name, asks.stay, works) {
             Ok(server) if asks.is_empty => {
                 ollama::answer_nothing(out, path, &server.model_id, "load")
             }
-            Ok(server) => server.route(request, out),
+            Ok(server) => {
+                let _ = request.waited.set(begun.elapsed());
+                server.route(request, out)
+            }
             Err(message) => refuse(out, &message),
         }
     }
@@ -1539,6 +1543,15 @@ mod tests {
         // One that is not loaded need not be loaded for it.
         let (status, _) = ask("/api/generate", r#"{"model": "two", "keep_alive": "0s"}"#);
         assert_eq!((status, loaded.load(Ordering::Relaxed)), (200, 1));
+
+        // An answer says how long it waited for its model.
+        let (_, body) = ask(
+            "/api/generate",
+            r#"{"model": "two", "prompt": "Hi", "stream": false, "options": {"num_predict": 1}}"#,
+        );
+        let time = |name: &str| body.get(name).and_then(Json::as_f64).unwrap();
+        assert!(time("load_duration") > 0.0);
+        assert!(time("total_duration") > time("load_duration"));
 
         let (status, body) = ask("/api/generate", r#"{"model": "three", "keep_alive": 0}"#);
         assert!(status == 404 && text(&body, "error").contains("not found"));

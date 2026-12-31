@@ -7,7 +7,8 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use smallm::generate::Record;
 use smallm::model::Kept;
@@ -33,6 +34,8 @@ pub struct Request {
     pub body: Vec<u8>,
     /// What a job says about it, if it is one of a job's.
     pub job: Option<Arc<InJob>>,
+    /// How long it waited for its model, which may have had to be loaded.
+    pub waited: OnceLock<Duration>,
 }
 
 /// What a job (`batch/`) says about a request of its own. Its answers do not
@@ -107,6 +110,7 @@ impl Request {
             headers: vec![json],
             body,
             job: Some(job),
+            waited: OnceLock::new(),
         }
     }
 
@@ -172,6 +176,7 @@ impl Request {
             headers,
             body: Vec::new(),
             job: None,
+            waited: OnceLock::new(),
         }))
     }
 

@@ -73,7 +73,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   GPU. The next request loads it again.
 - **Ollama's own command line program works with `smallm serve`.** Its lists of models
   needed a digest, which was empty, and a request without a prompt now loads or unloads a
-  model, where it was answered with a text that nobody had asked for.
+  model, where it was answered with a text that nobody had asked for. Answers say how long
+  the model took to load (`load_duration`), which was always 0.
 - **A Modelfile makes a model of another one**, with a system message, settings, an
   example of a conversation or LoRA adapters of its own. `mario.modelfile` in the folder
   of the models is the model `mario` for `smallm run`, `serve` and `batch`, and takes no

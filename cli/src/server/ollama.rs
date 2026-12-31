@@ -96,7 +96,12 @@ impl Server {
             Err(error) => return refuse(out, 400, &error.to_string()),
         };
         self.log(&self.unique_id(), &stats);
-        let last = line(&text, &reasoning, &calls, ending(&stats, start.elapsed()));
+        let last = line(
+            &text,
+            &reasoning,
+            &calls,
+            ending(&stats, request, start.elapsed()),
+        );
         match job.stream {
             true => http::send_line(out, &last.to_text()),
             false => send_json(out, 200, &last),
@@ -204,8 +209,11 @@ impl Server {
             false => Json::object([
                 ("model", Json::string(&self.model_id)),
                 ("embeddings", Json::Array(vectors)),
-                ("total_duration", nanoseconds(start.elapsed())),
-                ("load_duration", Json::Number(0.0)),
+                (
+                    "total_duration",
+                    nanoseconds(waited(request) + start.elapsed()),
+                ),
+                ("load_duration", nanoseconds(waited(request))),
                 ("prompt_eval_count", Json::Number(used as f64)),
             ]),
         };
@@ -408,8 +416,14 @@ fn nanoseconds(time: Duration) -> Json {
     Json::Number(time.as_nanos() as f64)
 }
 
-/// What the last line of an answer adds.
-fn ending(stats: &Stats, total: Duration) -> Members {
+/// How long a request waited for its model.
+fn waited(request: &Request) -> Duration {
+    request.waited.get().copied().unwrap_or_default()
+}
+
+/// What the last line of the answer to `request` adds, which took `time` once the model
+/// was there.
+fn ending(stats: &Stats, request: &Request, time: Duration) -> Members {
     let reason = match stats.finish {
         Finish::Length | Finish::Context => "length",
         _ => "stop",
@@ -417,8 +431,8 @@ fn ending(stats: &Stats, total: Duration) -> Members {
     let number = |count: usize| Json::Number(count as f64);
     [
         ("done_reason", Json::string(reason)),
-        ("total_duration", nanoseconds(total)),
-        ("load_duration", number(0)),
+        ("total_duration", nanoseconds(waited(request) + time)),
+        ("load_duration", nanoseconds(waited(request))),
         ("prompt_eval_count", number(stats.prompt_tokens)),
         ("prompt_eval_duration", nanoseconds(stats.prompt_time)),
         ("eval_count", number(stats.generated_tokens)),
