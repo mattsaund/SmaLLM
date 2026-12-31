@@ -193,6 +193,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   gigabytes of memory where Fish S2 Pro or Drama 3 clones its voice.
 - A call without arguments stays in a conversation with Apertus 1.5, whose
   template refused it.
+- A model that is larger than the system can address is refused with an error that says
+  so, where the program was aborted. A Raspberry Pi's usual kernel addresses 512 GB.
 
 ## 0.8.4 - 2026-12-24
 

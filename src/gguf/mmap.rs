@@ -464,7 +464,15 @@ impl Mapping {
     /// Reads `files` into the heap, at their places.
     fn read_files(opened: Vec<File>, files: Vec<Range<usize>>) -> Result<Mapping> {
         use std::io::Read;
-        let mut bytes = Vec::with_capacity(files.last().map_or(0, |file| file.end));
+        let mut bytes = Vec::new();
+        let size = files.last().map_or(0, |file| file.end);
+        // A very large model gets here because the system has not enough addresses for it,
+        // and then there is not enough memory either.
+        if bytes.try_reserve_exact(size).is_err() {
+            return Err(crate::Error::invalid(format!(
+                "the model has {size} bytes, which is more than this system can address"
+            )));
+        }
         for (mut file, place) in opened.into_iter().zip(&files) {
             bytes.resize(place.start, 0);
             file.read_to_end(&mut bytes)?;
@@ -697,6 +705,14 @@ mod tests {
         drop(copy);
         drop(map);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A model that is larger than the addresses or the memory of a system.
+    #[test]
+    fn too_large_a_model_is_an_error() {
+        let files = std::iter::once(0..isize::MAX as usize).collect();
+        let error = Mapping::read_files(Vec::new(), files).err().unwrap();
+        assert!(error.to_string().contains("more than"), "{error}");
     }
 
     #[test]
