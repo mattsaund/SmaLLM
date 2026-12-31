@@ -277,7 +277,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       models, which cuts DNA into pieces of six letters.
 - [ ] Decision making models (DMMs): decision models that are not language models. SmaLLM is to run them and to quantize
       them. Experiments, taken slowly. The input of each layer should be a multiple of 256 values wide, or of 32 for
-      Q8_0 and the like, since a row of quantized weights is a whole number of blocks.
+      Q8_0 and the like, since a row of quantized weights is a whole number of blocks. `smallm quantize` packs them
+      already, since it needs to know nothing about a kind of model.
 - [ ] The DSpark head of Inkling 2, which carries a state from place to place, and draft models for targets with several
       residual streams.
 - [x] `gptj`, which llama.cpp names but has no graph for: written from Hugging Face's GPT-J and checked against
@@ -665,7 +666,13 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 
 ## Tools
 
-- [ ] Converting and quantizing models, with importance matrices. Today the GGUF file comes from elsewhere.
+- [x] `smallm quantize` writes a model with fewer bits for each weight, in all 36 types of llama.cpp and with an
+      importance matrix where there is one. The files are those of `llama-quantize` on x86 to the byte, which 568 files
+      of nine small models check (`src/quantize/tests.rs`).
+- [ ] The rest of quantizing: measuring importance (`llama-imatrix`), types for a size that was asked for
+      (`--target-size`), a new file in as many parts as the old one (`--keep-split`), and `quantize` in Ollama's
+      `/api/create`.
+- [ ] Converting models from Hugging Face's format. Today the GGUF file comes from elsewhere.
 - [x] `smallm perplexity`, which scores a text as `llama-perplexity` does. On eight models the two agree within
       0.2 percent, and within 2 percent on LFM2.5 350M, whose rounding noise is that large in both engines.
 - [x] The other evaluation tools: HellaSwag, WinoGrande, multiple choice (MMLU, ARC, TruthfulQA) and the KL divergence,

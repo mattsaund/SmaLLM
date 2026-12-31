@@ -98,6 +98,7 @@ name is enough when it singles one out.
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
 | `bench <model>` | Measures speed on this machine. `--profile` shows where the time goes |
 | `devices` | Lists the GPUs that models can run on |
+| `quantize <model> <type>` | Writes a model with fewer bits for each weight, such as `Q4_K_M`, with the options of `llama-quantize` and the same files |
 | `perplexity <model> -f <file>` | Measures how well a model predicts a text, or how many questions it answers right |
 | `tokenize <model> <text>` | Shows how a model reads a text |
 | `config` | Shows the settings and where they are kept. `--reset` restores the defaults |

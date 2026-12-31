@@ -18,6 +18,7 @@
 //! | [`kernels`]   | Dot products, scalar and SIMD, picked at startup.        |
 //! | [`pulse`]     | Counts the work done, for whoever watches.               |
 //! | [`threads`]   | The thread pool that runs the kernels in parallel.       |
+//! | [`quantize`]  | Writes models with fewer bits for each weight.           |
 //! | [`audio`]     | Fourier transforms, and WAV files.                       |
 //! | [`tokenizer`] | Text to token ids and back.                              |
 //! | [`grammar`]   | Output that follows a grammar or a JSON schema.          |
@@ -68,6 +69,7 @@ pub mod kernels;
 pub mod media;
 pub mod model;
 pub mod pulse;
+pub mod quantize;
 pub mod request;
 pub mod sampler;
 pub mod speech;

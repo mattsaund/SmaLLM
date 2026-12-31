@@ -19,11 +19,13 @@ mod integrity;
 mod mmap;
 mod reader;
 mod split;
+mod write;
 
 pub use fold::Fold;
 pub use integrity::{Integrity, open_files, sums_of_blocks};
 pub use mmap::Mapping;
 pub use split::{Part, parts};
+pub(crate) use write::Header;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -82,6 +84,12 @@ impl ValueType {
             12 => ValueType::F64,
             _ => return None,
         })
+    }
+
+    /// The number of this type in a file.
+    fn id(self) -> u32 {
+        let is_it = |id: &u32| ValueType::from_id(*id) == Some(self);
+        (0..=12).find(is_it).expect("every type has a number")
     }
 
     /// Bytes per value, for the types with a fixed size.

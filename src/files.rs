@@ -25,16 +25,21 @@ const STEP: usize = 8 << 20;
 /// What is collected before it is written.
 pub(crate) const AT_ONCE: usize = 1 << 17;
 
+/// What the new file at `path` is called until all of it is on the drive.
+pub fn partial(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
 /// Writes the file at `path` anew, as `write` does it. It takes the place of
 /// the old one once it is on the drive. If anything goes wrong, the old one
 /// stays. Returns the size of the file.
 ///
-/// The new one is `path` with `.part` after it until then. One that a break
-/// has left is written over the next time.
+/// Until then the new one is [`partial`]. One that a break has left is written
+/// over the next time.
 pub fn replace(path: &Path, write: &mut dyn FnMut(&mut dyn Write) -> Result<()>) -> Result<u64> {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".part");
-    let partial = PathBuf::from(name);
+    let partial = partial(path);
     let mut written = || -> Result<u64> {
         let file = File::create(&partial)?;
         let mut out = BufWriter::with_capacity(AT_ONCE, Steps::to(&file));

@@ -89,6 +89,7 @@ SmaLLM/
 │   │   ├── split.rs         the names of models in several files
 │   │   ├── integrity.rs     tells whether a bit of a model has flipped in memory
 │   │   ├── ahead.rs         reads weights from the drive before they are used
+│   │   ├── write.rs         the part of a new file that comes before its weights
 │   │   └── mmap.rs          memory maps the files on each system
 │   ├── tensor/              weight formats
 │   │   ├── mod.rs           the list of element types and their sizes
@@ -96,6 +97,14 @@ SmaLLM/
 │   │   ├── iq_tables.rs     the IQ formats' grids, from tools/gen_iq_tables.py
 │   │   ├── low.rs           what the SIMD kernels of the low-bit formats share
 │   │   └── f16.rs           half-float conversion
+│   ├── quantize/            writes models with fewer bits for each weight
+│   │   ├── mod.rs           a new file: what becomes of each tensor, and the writing
+│   │   ├── plan.rs          which type each tensor gets in a mix like Q4_K_M
+│   │   ├── importance.rs    reads importance matrices
+│   │   ├── search.rs        finds the scale of a group of weights
+│   │   ├── blocks.rs        rows of weights to blocks, for the formats without a grid
+│   │   ├── grids.rs         the same for IQ1, IQ2 and IQ3
+│   │   └── tests.rs         blocks and whole files against llama.cpp's
 │   ├── kernels/             the hot loops
 │   │   ├── mod.rs           the kernel table and backend selection
 │   │   ├── scalar.rs        portable kernels, the reference for the rest
@@ -431,7 +440,7 @@ SmaLLM/
 │       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
 │       ├── commands/        run, serve, batch, embed, speak, pull, info, bench, devices,
-│       │                    perplexity, config, uninstall, diffuse, which run
+│       │                    perplexity, quantize, config, uninstall, diffuse, which run
 │       │                    answers with for diffusion models, aloud, which has it
 │       │                    say its answers, sound and image, which give run and
 │       │                    serve the sounds a model hears and the images it sees,
@@ -598,7 +607,7 @@ engine and explains the design choices.
 | To | Edit |
 |---|---|
 | support a new architecture | `ARCHITECTURES` and the `match` in `model/config/arch.rs`, which sets the model-wide switches and each layer's `LayerSpec`. New tensors go in `model/weights.rs`, new math in `model/forward.rs` and the oracle in `model/tests.rs`. Add an entry to `tools/reference/tiny.py`, which compares it with llama.cpp on a random model, and a golden file from a real model |
-| support a new weight format | `TensorType` in `tensor/mod.rs`, a decoder in `tensor/quant.rs`, and a row in `kernels/scalar.rs`. The scalar row is enough to be correct. Add the format to `tools/reference/quant.c` and `tests/quant.rs` to check it against ggml |
+| support a new weight format | `TensorType` in `tensor/mod.rs`, a decoder in `tensor/quant.rs`, and a row in `kernels/scalar.rs`. The scalar row is enough to be correct. Add the format to `tools/reference/quant.c` and `tests/quant.rs` to check it against ggml. To write it too, an encoder in `quantize/blocks.rs` or `grids.rs`, its line in `encoder` (`quantize/mod.rs`), and the format in `tools/reference/encode.c` |
 | speed up a weight format | a kernel in `kernels/x86.rs` or `kernels/arm.rs`. `kernels/tests.rs` checks it against the scalar one without further work |
 | add a built-in chat format | `Template` in `text/src/chat/builtin.rs`: detection, rendering and a test. Only needed for models whose template does not run |
 | run more of Jinja | a filter, test, method or function in `text/src/jinja/filters.rs`, with a case in its `tests.rs` that jinja2 confirms |

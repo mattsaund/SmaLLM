@@ -9,6 +9,7 @@ side of that comparison.
 | `speed.py` | Compares the speed of SmaLLM, llama.cpp and Ollama. |
 | `golden.sh` | Runs `ref` over a table of models and writes `tests/golden/*.golden`. |
 | `quant.c` | Quantizes test rows with ggml and expands them again, for `tests/golden/quant`. |
+| `encode.c` | Packs test rows into the blocks of every format with ggml, with and without an importance matrix, for `tests/golden/encode.bin`. |
 | `stbi.c` | Decodes images with llama.cpp's `stb_image`, for `tests/golden/images`. |
 | `jinja.py` | Renders chat templates with Python's jinja2. |
 | `tiny.py` | Writes tiny random models of many architectures, and compares the engines on them. |
@@ -84,6 +85,27 @@ A file holds the element count, the blocks and ggml's floats. The rows are
 the same on every run, so the files only change when ggml does. To check
 another format, add it to `TYPES` in `quant.c` and to `FORMATS` in
 `tests/quant.rs`.
+
+`smallm quantize` packs weights as ggml does, to the bit. `encode.c` writes the
+blocks for that, from rows that lead into every branch of the searches:
+
+```sh
+cc -O2 -ffp-contract=off -Illama.cpp/ggml/include -Illama.cpp/ggml/src \
+    tools/reference/encode.c llama.cpp/ggml/src/ggml-quants.c llama.cpp/ggml/src/ggml.c \
+    stub.c -o encode -lm
+./encode tests/golden/encode.bin
+```
+
+`-ffp-contract=off` matters on ARM. A compiler multiplies and adds in one step there,
+which rounds once in place of twice, and some blocks come out otherwise than on a PC.
+`stub.c` has the few functions of ggml's backends that are never called:
+`ggml_critical_section_start` and `_end`, `ggml_backend_tensor_memset`,
+`ggml_backend_tensor_set` and `ggml_backend_buffer_get_usage`. With a number of rows
+and a seed after the name of the file it writes a longer one, which
+`SMALLM_TEST_ENCODE=FILE cargo test --lib blocks_are_those_of_ggml` checks.
+
+Whole files are compared with those of `llama-quantize` by checksums in
+`tests/golden/quantize.txt`. `src/quantize/tests.rs` says how to write them.
 
 The grids that the IQ formats look weights up in come from ggml's source
 as well. `tools/gen_iq_tables.py` writes them to `src/tensor/iq_tables.rs`:

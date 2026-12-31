@@ -465,6 +465,23 @@ Omni takes questions by voice, with a sound in the place of the `instructions`.
 What a request says is read as text. The name of a control token in it, such as
 `<|im_end|>`, does not end a message.
 
+**Making a model smaller.** `smallm quantize` writes a model with fewer bits for
+each weight, from one with 16 or 32:
+
+```sh
+smallm quantize model-F16.gguf Q4_K_M                 # writes model-Q4_K_M.gguf
+smallm quantize model-F16.gguf small.gguf IQ2_M --imatrix model.imatrix
+smallm quantize model-F16.gguf Q4_K_M --dry-run       # what every tensor would get
+```
+
+It knows the 36 types of llama.cpp's `llama-quantize` and takes the same options in the
+same order. The files are the same too, to the byte, as those that `llama-quantize`
+writes on an x86 PC. Any computer will do for it: weights are read, packed and written
+in pieces, so 24 MB of memory are enough for a model of any size. `--imatrix` takes
+an importance matrix, which says how much each column of the weights matters. The types
+below 3 bits need one. `smallm quantize --help` has the rest: types for single
+tensors by their names, layers to leave out, and metadata to change.
+
 **Measuring a model.** `smallm perplexity <model> -f text.txt` says how well a
 model predicts a text. What quantizing cost it shows in the KL divergence, for
 which the unquantized model leaves its probabilities in a file:

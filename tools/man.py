@@ -52,8 +52,15 @@ def commands(help_text):
 def description(lines):
     """The text above a command's options: paragraphs, and tables of a name
     and what it is, which are indented and have two spaces between."""
+    joined = []
+    for line in lines:
+        # A long name has what it is on the next line.
+        if joined and line.startswith(" " * 8):
+            joined[-1] += "  " + line.strip()
+        else:
+            joined.append(line)
     out, paragraph = [], []
-    for line in lines + [""]:
+    for line in joined + [""]:
         row = re.match(r"  (\S+(?: \S+)*)\s{2,}(\S.*)$", line)
         if line.strip() and not row:
             paragraph.append(line.strip())

@@ -29,6 +29,9 @@ Delete a downloaded model
 \fBinfo\fR <model>
 Show what a model is
 .TP
+\fBquantize\fR <model> [new.gguf] <type>
+Write a model with fewer bits for each weight
+.TP
 \fBbench\fR <model>
 Measure speed on this machine
 .TP
@@ -312,7 +315,7 @@ Have the model read what is after a gap in code before what is ahead of it, as s
 End the program with status 75 once nothing has moved for this many seconds, so that whatever started it can start it again (default: never)
 .TP
 \fB\-\-check\-weights\fR \fIvalue\fR
-A file with the checksums of the model's files, as 'cksum \-a crc32b' prints them. It is made from what is on the drive if it is not there. The model is held against it at the start, and then checked in memory, so that nothing counts that was made with a bit of it flipped. This is for computers whose memory does not correct errors, and for models on the CPU
+A file with the checksums of the model's files, as 'cksum \-a crc32b' prints them. It is made from what is on the drive if it is not there. The model is held against it at the start, and then checked in memory, so that nothing counts that was made with a bit of it flipped. This is for computers whose memory does not correct errors, and for models on the CPU. A name without a folder is looked for where the program runs, and then next to this file
 .TP
 \fB\-\-pooling\fR \fIvalue\fR
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
@@ -490,7 +493,7 @@ Answers a file of requests, a JSON object a line, into a file of results, in the
 .PP
 The urls are /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings, /v1/rerank and /v1/systemone. A request that cannot be answered gets an error for its result, and the job goes on.
 .PP
-The job may be stopped, killed or lose its power at any time. The same command then goes on where it was, in the middle of an answer too, and the results are those of a job that was never broken off, to the byte. The number of threads may be another one each time. Until the job is done, <results>.journal keeps what is not in the results yet, and a checksum of each result that is. One that was damaged is made again.
+The job may be stopped, killed or lose its power at any time. The same command then goes on where it was, in the middle of an answer too, and the results are those of a job that was never broken off, to the byte. The number of threads may be another one each time. Until the job is done, <results>.journal keeps what is not in the results yet, and a checksum of each result that is. One that was damaged is made again. For requests that were broken off <results>.context\-N keeps what the model has come to, so their prompts need not be read again.
 .PP
 The program ends with one of these, or by a crash, after which the same command goes on too:
 .TP
@@ -525,11 +528,14 @@ Seconds between two saves, which is the most that a break can take back (default
 \fB\-\-tries\fR \fIvalue\fR
 How many times in a row the program may end in the middle of a request, with nothing more of its answer than before, until the request gets an error (default: 3)
 .TP
+\fB\-\-context\-space\fR \fIvalue\fR
+Megabytes of the drive for what the model has come to in requests that an earlier run had begun. The next run goes on from there and does not read their prompts again, which may take longer than the power lasts (default: what it takes, 0 for none)
+.TP
 \fB\-\-sum\fR \fIvalue\fR
 A file that says what the results have to be, once every request has its own: their CRC\-32 and size as they were made, not as they are read back. 'cksum \-a crc32b' prints the same line for results that are whole
 .TP
 \fB\-\-check\-weights\fR \fIvalue\fR
-A file with the checksums of the model's files, as 'cksum \-a crc32b' prints them. It is made from what is on the drive if it is not there. The model is held against it at the start, and then checked in memory, so that nothing counts that was made with a bit of it flipped. This is for computers whose memory does not correct errors, and for models on the CPU
+A file with the checksums of the model's files, as 'cksum \-a crc32b' prints them. It is made from what is on the drive if it is not there. The model is held against it at the start, and then checked in memory, so that nothing counts that was made with a bit of it flipped. This is for computers whose memory does not correct errors, and for models on the CPU. A name without a folder is looked for where the program runs, and then next to this file
 .TP
 \fB\-\-stall\-limit\fR \fIvalue\fR
 End the program with status 75 once nothing has moved for this many seconds, so that whatever started it can start it again (default: never)
@@ -715,6 +721,90 @@ List every metadata entry in the file
 .TP
 \fB\-\-tensors\fR
 List every tensor with its format and shape
+.SS smallm quantize
+.B smallm quantize [options] <model> [new.gguf] <type> [threads]
+.PP
+Writes a model with fewer bits for each weight, which makes it smaller and faster. It should have 16 or 32 bits before. Without a name for it the new file goes beside the old one, with the type in its name.
+.PP
+Types, with the bits that most weights get:
+.TP
+\fBF32, F16, BF16\fR
+32 or 16 bits, as models are trained
+.TP
+\fBQ8_0\fR
+8.5 bits. Next to nothing is lost
+.TP
+\fBQ6_K\fR
+6.6 bits
+.TP
+\fBQ5_K_M, Q5_K_S, Q5_1, Q5_0\fR
+5.5 to 6 bits
+.TP
+\fBQ4_K_M, Q4_K_S, Q4_1, Q4_0, IQ4_NL, IQ4_XS\fR
+4.3 to 5 bits. Q4_K_M is the usual choice
+.TP
+\fBQ3_K_L, Q3_K_M, Q3_K_S, IQ3_M, IQ3_S, IQ3_XS, IQ3_XXS\fR
+3.1 to 3.4 bits. The last two need an importance matrix
+.TP
+\fBQ2_K, Q2_K_S, IQ2_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S\fR
+1.6 to 2.6 bits. All but Q2_K need an importance matrix
+.TP
+\fBQ2_0, Q1_0, TQ2_0, TQ1_0, PTQ1_0, MXFP4_MOE\fR
+For models that were trained with these
+.TP
+\fBCOPY\fR
+Every tensor as it is. A model in several files becomes one file
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to work with (default: every core)
+.TP
+\fB\-\-cpus\fR \fIvalue\fR
+Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Linux and Android (default: all)
+.TP
+\fB\-\-dry\-run\fR
+Show what every tensor would get and how large the file would be, and write nothing
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Show every tensor, and how far its new weights are from the old ones
+.TP
+\fB\-\-imatrix\fR \fIvalue\fR
+An importance matrix, a file of llama\-imatrix that says which weights matter most
+.TP
+\fB\-\-include\-weights\fR \fIvalue\fR
+Use it for tensors with this in their names, and for no others. May be given again
+.TP
+\fB\-\-exclude\-weights\fR \fIvalue\fR
+Do not use it for tensors with this in their names. May be given again
+.TP
+\fB\-\-allow\-requantize\fR
+Round weights a second time that have few bits already. That costs more than doing it once
+.TP
+\fB\-\-pure\fR
+Give all matrices the same type, also those that matter more than others
+.TP
+\fB\-\-leave\-output\-tensor\fR
+Leave the matrix that scores the tokens as it is
+.TP
+\fB\-\-output\-tensor\-type\fR \fIvalue\fR
+The type of the matrix that scores the tokens
+.TP
+\fB\-\-token\-embedding\-type\fR \fIvalue\fR
+The type of the table of tokens
+.TP
+\fB\-\-tensor\-type\fR \fIvalue\fR
+The type of tensors by their names, as name=type. The name is a regular expression, and the first one that fits counts. May be given again
+.TP
+\fB\-\-tensor\-type\-file\fR \fIvalue\fR
+A file with more of these, between blanks or in lines
+.TP
+\fB\-\-prune\-layers\fR \fIvalue\fR
+Layers to leave out, by their numbers, such as 10,11
+.TP
+\fB\-\-override\-kv\fR \fIvalue\fR
+Metadata for the new file: key=int:1, key=float:0.5, key=bool:true or key=str:text. May be given again
+.TP
+\fB\-\-max\-buffer\-size\fR \fIvalue\fR
+Without effect. llama\-quantize has it, and this keeps 24 MB in memory at most
 .SS smallm bench
 .B smallm bench <model> [options]
 .PP

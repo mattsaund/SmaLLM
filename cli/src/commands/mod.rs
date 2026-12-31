@@ -12,6 +12,7 @@ pub mod image;
 pub mod info;
 pub mod perplexity;
 pub mod pull;
+pub mod quantize;
 pub mod run;
 pub mod serve;
 pub mod sound;

@@ -5,7 +5,7 @@
 //! packed into a fixed number of bytes with one or more shared scales.
 
 pub mod f16;
-mod iq_tables;
+pub(crate) mod iq_tables;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) mod low;
 pub mod quant;
@@ -150,6 +150,18 @@ impl TensorType {
             143 => TensorType::Ptq1_0,
             _ => return None,
         })
+    }
+
+    /// The number of this type in a GGUF file.
+    pub fn id(self) -> u32 {
+        let is_it = |id: &u32| TensorType::from_id(*id) == Some(self);
+        (0..256).find(is_it).expect("every type has a number")
+    }
+
+    /// The type that GGUF tools call `name`, in small letters or capitals.
+    pub fn from_name(name: &str) -> Option<TensorType> {
+        let mut types = (0..256).filter_map(TensorType::from_id);
+        types.find(|ty| ty.name().eq_ignore_ascii_case(name))
     }
 
     /// The name used by GGUF tools.
@@ -307,6 +319,8 @@ mod tests {
         for id in 0..256 {
             if let Some(ty) = TensorType::from_id(id) {
                 assert_eq!(type_name(id), ty.name());
+                assert_eq!(TensorType::from_name(&ty.name().to_lowercase()), Some(ty));
+                assert_eq!(ty.id(), id);
                 assert!(ty.block_bytes() > 0);
             }
         }
