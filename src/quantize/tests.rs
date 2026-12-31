@@ -31,9 +31,8 @@ struct Vectors {
     encoded: Vec<(TensorType, bool, Vec<u8>)>,
 }
 
-fn vectors(path: &str) -> Vectors {
-    let data = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
-    let mut rest = data.as_slice();
+fn vectors(data: &[u8]) -> Vectors {
+    let mut rest = data;
     let mut take = |len: usize| {
         let (taken, after) = rest.split_at(len.min(rest.len()));
         rest = after;
@@ -72,9 +71,11 @@ fn vectors(path: &str) -> Vectors {
 /// longer file to check.
 #[test]
 fn blocks_are_those_of_ggml() {
-    let own = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/encode.bin");
-    let path = std::env::var("SMALLM_TEST_ENCODE").unwrap_or(own.to_string());
-    let vectors = vectors(&path);
+    let vectors = match std::env::var("SMALLM_TEST_ENCODE") {
+        Ok(path) => vectors(&std::fs::read(path).unwrap()),
+        // Part of the test, which may run on another system than the one that built it.
+        Err(_) => vectors(include_bytes!("../../tests/golden/encode.bin")),
+    };
     let mut wrong = Vec::new();
     for (ty, with, expected) in &vectors.encoded {
         let encode = encoder(*ty).unwrap();

@@ -120,7 +120,7 @@ impl Trial {
         } else {
             SLOW_STEP
         };
-        (turn == 1 && other > slow * own).then(|| other / own)
+        (turn == 1 && other > slow * own).then_some(other / own)
     }
 }
 

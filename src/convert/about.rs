@@ -61,15 +61,16 @@ const SAMPLING: [(&str, &str, bool); 11] = [
     ("mirostat_eta", "mirostat_eta", false),
 ];
 
-/// The numbers of weights in a model, from which it gets the label of its size.
+/// The numbers of weights in a model, from which it gets the label of its size. A system
+/// with 32 bits converts models with more weights than it has addresses.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Counts {
     /// All of them. For an adapter it is those that it changes.
-    pub all: usize,
+    pub all: u64,
     /// Those that every token uses.
-    pub shared: usize,
+    pub shared: u64,
     /// Those of one expert in each layer.
-    pub expert: usize,
+    pub expert: u64,
     /// How many experts there are, zero for a model without.
     pub experts: usize,
     /// Whether it is only an adapter for a model.
@@ -224,7 +225,7 @@ impl Counts {
 }
 
 /// A number with two digits at least, and a letter for the thousands.
-fn rounded(count: usize) -> String {
+fn rounded(count: u64) -> String {
     let count = count as f64;
     let (scaled, letter) = match count {
         count if count > 1e12 => (count * 1e-12, 'T'),
@@ -564,7 +565,7 @@ mod tests {
     use super::*;
 
     /// The parts of a name: basename, finetune, version and size.
-    fn parts(name: &str, weights: usize) -> [Option<String>; 4] {
+    fn parts(name: &str, weights: u64) -> [Option<String>; 4] {
         let counts = Counts {
             all: weights,
             ..Counts::default()
@@ -576,7 +577,7 @@ mod tests {
     /// What llama.cpp's converter reads out of the same names.
     #[test]
     fn names_have_parts() {
-        const B: usize = 1_000_000_000;
+        const B: u64 = 1_000_000_000;
         for (name, weights, expected) in [
             (
                 "Mistral/Mixtral-8x7B-Instruct-v0.1",

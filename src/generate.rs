@@ -1949,7 +1949,12 @@ mod tests {
                 others += usize::from(read(&mut session, &prompt, false).0 != fresh);
             }
         }
-        assert!(others > 0, "nothing here shows that it matters");
+        // The portable kernels add in one order, whatever the batch.
+        let is_portable = crate::kernels::best().name == "scalar";
+        assert!(
+            others > 0 || is_portable,
+            "nothing here shows that it matters"
+        );
     }
 
     /// A cache of 4-bit integers packs a chunk once the next one has some rows.

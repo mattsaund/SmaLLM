@@ -313,21 +313,21 @@ fn count(parts: &[Part]) -> Counts {
     // The two matrices of an adapter count as the large one that they are for.
     let mut cols = 0;
     for part in parts {
-        let mut size: usize = part.dims.iter().product();
+        let mut size: u64 = part.dims.iter().map(|&dim| dim as u64).product();
         if part.name.ends_with(".lora_a") {
             counts.is_adapter = true;
-            cols = part.dims[0];
+            cols = part.dims[0] as u64;
             continue;
         }
         if part.name.ends_with(".lora_b") {
-            size = size / part.dims[0].max(1) * cols;
+            size = size / part.dims[0].max(1) as u64 * cols;
         }
         counts.all += size;
         // The last dimension is that of the experts.
         let is_of_experts = part.name.contains("_exps.");
         match part.dims.last() {
             Some(experts) if is_of_experts && part.dims.len() > 2 => {
-                counts.expert += size / experts.max(&1);
+                counts.expert += size / (*experts).max(1) as u64;
                 counts.experts += experts;
                 matrices += 1;
             }

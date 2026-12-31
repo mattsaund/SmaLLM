@@ -4,7 +4,7 @@
 //! the pair of tokens with the highest score first. BPE vocabularies are in
 //! `tokenizer.json`, with a list of pairs in the order in which they are joined. They
 //! also split text into words first, each in a way of its own. A GGUF file names that
-//! way, and [`Vocabulary::family`] finds out which one it is.
+//! way, and `family_of` finds out which one it is.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
