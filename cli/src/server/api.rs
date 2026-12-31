@@ -189,7 +189,7 @@ impl Server {
             ("POST", "/api/generate") => self.ollama_answer(request, out, Kind::Text),
             ("POST", "/api/embed") => self.ollama_embed(request, out, false),
             ("POST", "/api/embeddings") => self.ollama_embed(request, out, true),
-            ("POST", "/api/show") => self.ollama_show(out),
+            ("POST", "/api/show") => self.ollama_show(request, out),
             ("POST", "/tokenize") => self.tokens(request, out, true),
             ("POST", "/detokenize") => self.tokens(request, out, false),
             ("POST", "/apply-template") => self.apply_template(request, out),
@@ -610,7 +610,8 @@ impl Server {
     }
 
     /// Has a request begin and end as the model's Modelfile says: with the system message,
-    /// if it has none, the example of a conversation, and the texts to stop at.
+    /// if it has none, the example of a conversation, and the texts to stop at. A
+    /// conversation that goes on began with them.
     pub(super) fn begin(&self, job: &mut Job) {
         let Some(made) = &self.made else {
             return;
@@ -618,8 +619,9 @@ impl Server {
         if job.options.stop.is_empty() {
             job.options.stop = made.stop();
         }
-        let Input::Chat(messages) = &mut job.input else {
-            return;
+        let messages = match &mut job.input {
+            Input::Chat(messages) if job.before.is_empty() => messages,
+            _ => return,
         };
         let is_system = |message: &Message| message.role == Role::System;
         if let (false, Some(system)) = (messages.first().is_some_and(is_system), self.system()) {
@@ -733,8 +735,15 @@ impl Server {
         if len == 0 {
             return Err("the prompt is empty".to_string());
         }
-        if len >= pool.n_ctx() && self.overflow == Overflow::Stop {
+        let overflow = job.overflow.unwrap_or(self.overflow);
+        let n_ctx = pool.n_ctx();
+        if len >= n_ctx && (job.whole || overflow == Overflow::Stop) {
             return Err("the prompt does not fit in the context window".to_string());
+        }
+        // A prompt that takes more would lose its start to make room for the answer. This
+        // answer ends where the context is full instead.
+        if job.whole && len > n_ctx - generate::room_for_answer(n_ctx) {
+            job.options.overflow = Overflow::Stop;
         }
         Ok(())
     }

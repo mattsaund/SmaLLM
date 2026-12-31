@@ -526,6 +526,12 @@ pub fn chat_prompt_fitting(
     }
 }
 
+/// How much of a context of `n_ctx` tokens a prompt leaves to its answer. A longer one loses
+/// its oldest tokens, unless the answer ends with the context ([`Overflow::Stop`]).
+pub fn room_for_answer(n_ctx: usize) -> usize {
+    n_ctx / 4
+}
+
 /// The number of tokens a chat prompt spends on its opening: the system
 /// messages and the first message of the user. That is the start
 /// [`Overflow::Middle`] keeps in a chat, so the model never loses its
@@ -785,7 +791,7 @@ fn run_loop(
     let n_ctx = session.n_ctx();
     let reserve = match decoder_start {
         Some(_) if heard.is_none() => 0,
-        _ => n_ctx / 4,
+        _ => room_for_answer(n_ctx),
     };
     let cut: Prompt;
     let prompt = if prompt.len() + reserve > n_ctx && options.overflow != Overflow::Stop {

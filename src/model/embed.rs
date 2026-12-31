@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use super::encoder::Runner;
+use super::encoder::{Encoder, Runner};
 use super::rwkv::layer_norm;
 use super::{CacheType, Input, Model, Scales, Session, SessionConfig};
 use crate::error::{Error, Result};
@@ -165,6 +165,27 @@ impl Embedder {
     /// The tokens of a text to embed.
     pub fn tokens(&self, text: &str) -> Vec<u32> {
         self.model.tokenizer().encode(text, true, true)
+    }
+
+    /// How many tokens an input may have: as many as those that the model was trained with.
+    pub fn max_tokens(&self) -> usize {
+        let trained_with = self.model.config().n_ctx_train;
+        let places = self.model.encoder().and_then(Encoder::max_tokens);
+        places.map_or(trained_with, |places| places.min(trained_with))
+    }
+
+    /// The same tokens without the end of a text that is too long. What the model wants
+    /// after a text stays, since it was trained with that.
+    pub fn cut(&self, tokens: &mut Vec<u32>) {
+        let most = self.max_tokens();
+        if tokens.len() <= most {
+            return;
+        }
+        let around = self.tokens("");
+        let (own, given) = (around.iter().rev(), tokens.iter().rev());
+        let after = own.zip(given).take_while(|(own, given)| own == given);
+        let after = after.count().min(most);
+        tokens.drain(most - after..tokens.len() - after);
     }
 
     /// The tokens of a query and a document to score, laid out by the

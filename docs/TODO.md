@@ -667,6 +667,9 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       is downloaded. A request's `model` says which, `--models-max` stay loaded, and one loads in about 20 ms. One that
       nobody uses goes after the time of `--unload-after`, or of a request's `keep_alive` in Ollama's API.
 - [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version.
+- [x] The rest of its fields: conversations that go on from the tokens of an answer (`context`), `truncate`, `shift`,
+      `logprobs`, `dimensions`, and all of the metadata in `/api/show`.
+- [ ] Templates in the language that Ollama has for them, which is Go's, in its requests and in Modelfiles.
 - [x] Models that a client downloads, copies and deletes, in Ollama's API (`/api/pull`, `/api/copy`, `/api/delete`). That
       takes the API key, a program on the same machine, or `--manage`.
 - [x] Models that a client makes (`/api/create`): from another one with instructions and settings of its own, or from

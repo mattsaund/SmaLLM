@@ -36,6 +36,8 @@ struct Spec {
     averaged: bool,
     activation: &'static str,
     pooling: usize,
+    /// A token of its own ends a text.
+    ends: bool,
 }
 
 impl Spec {
@@ -65,6 +67,7 @@ impl Spec {
                 "kokoro" | "tiny-voca" => 0,
                 _ => 1,
             },
+            ends: false,
         }
     }
 
@@ -113,6 +116,8 @@ impl Spec {
         }
         file.set_f32("attention.layer_norm_epsilon", EPS as f32);
         file.set_f32("attention.layer_norm_rms_epsilon", EPS as f32);
+        let key = "tokenizer.ggml.add_eos_token";
+        file.builder.bool(key, self.ends);
         if self.classes.is_none() {
             file.set("pooling_type", self.pooling);
         }
@@ -516,6 +521,35 @@ fn an_embedder_pools_as_it_is_told() {
         assert!(relative_error(&embedder.embed(&tokens).unwrap(), &expected) < 2e-4);
     }
     assert!(Embedder::with_pooling(Arc::clone(&model), 1, Pooling::Rank).is_err());
+}
+
+/// What the model wants after a text stays there.
+#[test]
+fn a_text_that_is_too_long_loses_its_end() {
+    const END: u32 = 2;
+    for ends in [false, true] {
+        let mut spec = Spec::new("bert");
+        spec.ends = ends;
+        let model = Arc::new(Model::from_bytes(spec.build()).unwrap());
+        let mut embedder = Embedder::new(model, 1).unwrap();
+        let most = embedder.max_tokens();
+        assert_eq!(most, 256);
+        let mut whole = embedder.tokens("");
+        assert_eq!(whole, [1, END][..1 + usize::from(ends)]);
+        whole.splice(1..1, [7; 300]);
+        assert!(embedder.embed(&whole).is_err());
+        let mut cut = whole.clone();
+        embedder.cut(&mut cut);
+        let text = most - usize::from(ends);
+        assert_eq!((cut.len(), &cut[..text]), (most, &whole[..text]));
+        assert_eq!(cut[most - 1] == END, ends);
+        assert!(embedder.embed(&cut).is_ok());
+        // One that fits stays as it is.
+        let short = whole[whole.len() - 9..].to_vec();
+        let mut same = short.clone();
+        embedder.cut(&mut same);
+        assert_eq!(same, short);
+    }
 }
 
 #[test]

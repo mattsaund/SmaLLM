@@ -762,6 +762,23 @@ request loads it again. That frees its contexts, and all it has on a GPU. A requ
 Ollama's API may give its own model another time (`keep_alive`), and one without a prompt
 only loads the model, or unloads it with a time of 0.
 
+**Ollama's requests.** `/api/chat`, `/api/generate` and `/api/embed` take the fields that
+Ollama has. An answer of `/api/generate` ends with the tokens of the conversation so far,
+its `context`. A request that has them goes on from there:
+
+```sh
+curl localhost:8080/api/generate -d '{"prompt": "And in winter?", "context": [1, 4093, 198]}'
+```
+
+A conversation that is too long for the context loses its oldest messages, and an answer
+goes on when the context is full. With `"truncate": false` such a request is refused, and
+with `"shift": false` the answer ends there. `logprobs` and `top_logprobs` say how likely
+each token was. `/api/embed` cuts a text that is longer than those the model was trained
+with, but for what the model wants after a text, and `dimensions` shortens the vectors.
+`/api/show` has all that a model's file says of it, and with `"verbose": true` its
+vocabulary and the list of its tensors. A `template` in a request is not used. The model's
+own is.
+
 **The same answer every time.** A prompt that is read in one go leaves other last digits
 in the cache than one of which a few tokens are read, or written, at a time. So a request
 whose prompt is partly in the cache may be answered in other words than one that is read

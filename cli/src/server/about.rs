@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use smallm::gguf::Gguf;
+use smallm::gguf::{Gguf, Value, ValueType};
 use smallm::json::Json;
 use smallm::sha256::Sha256;
 
@@ -97,21 +97,135 @@ pub fn details(file: Option<&Gguf>, parent: &str) -> Json {
         return Json::object([format, ("family", Json::string(""))]);
     };
     let family = file.get_str("general.architecture").unwrap_or_default();
-    let weights = file.tensors().iter().map(|tensor| tensor.n_elements());
-    let count = weights.map(|count| count as u64).sum();
-    Json::object([
+    let mut members = vec![
         ("parent_model", Json::string(parent)),
         format,
         ("family", Json::string(family)),
         ("families", Json::Array(vec![Json::string(family)])),
-        ("parameter_size", Json::String(human_count(count))),
+        ("parameter_size", Json::String(human_count(weights(file)))),
         ("quantization_level", Json::string(packing(file))),
-    ])
+    ];
+    for name in ["context_length", "embedding_length"] {
+        let length = file.get_usize(&format!("{family}.{name}"));
+        members.extend(length.map(|length| (name, Json::Number(length as f64))));
+    }
+    Json::object(members)
+}
+
+/// How many weights `file` has.
+fn weights(file: &Gguf) -> u64 {
+    let counts = file.tensors().iter().map(|tensor| tensor.n_elements());
+    counts.map(|count| count as u64).sum()
+}
+
+/// All that `file` says at its start, by the names that it has there, and how many weights
+/// it has. The lists are long, as a vocabulary is one. They are left empty unless `whole`.
+pub fn metadata(file: &Gguf, whole: bool) -> Vec<(String, Json)> {
+    const COUNT: &str = "general.parameter_count";
+    let entries = file.entries().filter(|(name, _)| *name != COUNT);
+    let mut members: Vec<(String, Json)> = entries
+        .map(|(name, value)| (name.to_string(), json(value, whole)))
+        .collect();
+    members.push((COUNT.to_string(), Json::Number(weights(file) as f64)));
+    members
+}
+
+/// The tensors of `file` with the kind of their numbers and their sizes, the innermost first.
+pub fn tensors(file: &Gguf) -> Json {
+    let tensors = file.tensors().iter().map(|tensor| {
+        let kind = tensor.ty.map_or("unknown", |ty| ty.name());
+        let sizes = tensor.dims.iter().map(|&size| Json::Number(size as f64));
+        Json::object([
+            ("name", Json::string(&tensor.name)),
+            ("type", Json::string(kind)),
+            ("shape", Json::Array(sizes.collect())),
+        ])
+    });
+    Json::Array(tensors.collect())
+}
+
+/// A value of a file's start.
+fn json(value: Value<'_>, whole: bool) -> Json {
+    let text = |bytes: &[u8]| Json::String(String::from_utf8_lossy(bytes).into_owned());
+    match value {
+        Value::Bool(is_so) => Json::Bool(is_so),
+        Value::Str(bytes) => text(bytes),
+        Value::F32(number) => Json::Number(as_written(number)),
+        Value::F64(number) => Json::Number(number),
+        Value::U8(number) => Json::Whole(number.into()),
+        Value::I8(number) => Json::Whole(number.into()),
+        Value::U16(number) => Json::Whole(number.into()),
+        Value::I16(number) => Json::Whole(number.into()),
+        Value::U32(number) => Json::Whole(number.into()),
+        Value::I32(number) => Json::Whole(number.into()),
+        Value::U64(number) => Json::Whole(number.into()),
+        Value::I64(number) => Json::Whole(number.into()),
+        Value::Array(_) if !whole => Json::Null,
+        Value::Array(list) if list.elem_type() == ValueType::String => {
+            Json::Array(list.strings().map(text).collect())
+        }
+        Value::Array(list) => {
+            let kind = list.elem_type();
+            let numbers = (0..list.len()).map_while(|index| list.number(index));
+            let number = |number: f64| match kind {
+                ValueType::Bool => Json::Bool(number != 0.0),
+                ValueType::F32 => Json::Number(as_written(number as f32)),
+                _ => Json::Number(number),
+            };
+            Json::Array(numbers.map(number).collect())
+        }
+    }
+}
+
+/// A number with the digits that somebody would write it with. As a 64-bit float, 0.1 is
+/// 0.10000000149011612 otherwise.
+fn as_written(number: f32) -> f64 {
+    number.to_string().parse().unwrap_or(f64::from(number))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::small_model;
     use super::*;
+
+    #[test]
+    fn a_file_is_told_with_all_that_is_at_its_start() {
+        let name = format!("smallm-told-{}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, small_model()).unwrap();
+        let file = Gguf::open(&path).unwrap();
+        let told = |whole| Json::Object(metadata(&file, whole));
+        let short = told(false);
+        let member = |name: &str| short.get(name).map(Json::to_text);
+        for (name, expected) in [
+            ("general.architecture", "\"llama\""),
+            ("llama.context_length", "64"),
+            ("llama.attention.layer_norm_rms_epsilon", "0.00001"),
+            ("tokenizer.ggml.tokens", "null"),
+            // The embeddings, seven matrices and three norms, all 32 wide.
+            ("general.parameter_count", "15552"),
+        ] {
+            assert_eq!(member(name).as_deref(), Some(expected), "{name}");
+        }
+        let long = told(true);
+        let tokens = long.get("tokenizer.ggml.tokens").and_then(Json::as_array);
+        let first = tokens.and_then(|tokens| Some((tokens.len(), tokens.get(1)?.as_str()?)));
+        assert_eq!(first, Some((259, "<s>")));
+        let tensors = tensors(&file);
+        let tensors = tensors.as_array().unwrap();
+        assert_eq!(
+            (tensors.len(), tensors[0].to_text().as_str()),
+            (
+                11,
+                r#"{"name":"token_embd.weight","type":"F32","shape":[32,259]}"#
+            )
+        );
+        let details = details(Some(&file), "");
+        for (name, expected) in [("context_length", 64), ("embedding_length", 32)] {
+            assert_eq!(details.get(name).and_then(Json::as_usize), Some(expected));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_digest_stands_for_what_is_in_the_files() {

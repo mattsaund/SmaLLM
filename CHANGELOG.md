@@ -29,6 +29,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **The same request gets the same answer every time** with `smallm serve --repeatable`,
   or `"repeatable": true` in a request, although its prompt is partly in the cache.
   Before, only `cache_prompt: false` did that, which reads the whole prompt again.
+- **More of Ollama's requests is understood.** A conversation goes on from the tokens that
+  an answer of `/api/generate` ended with (`context`). `truncate` and `shift` say whether
+  the oldest messages go when the context is full, and `logprobs` asks how likely each
+  token was. `/api/embed` cuts texts that are too long for the model, where it refused
+  them, and `/api/show` has all that a model's file says.
 - **`/health` needs no API key**, as in llama.cpp, so a watcher does not have to know one.
   `HEAD` requests are answered, as `wget --spider` sends them. A request without the key is
   refused before its body is read. Before, it could take 32 MB of memory first.

@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::audio::wav::{self, Encoding, Sound};
-use crate::chat::{Format, Message, Role, Thinking, ToolCall};
+use crate::chat::{self, Format, Message, Role, Thinking, ToolCall};
 use crate::error::{Error, Result as EngineResult};
 use crate::generate::{self, Options, Overflow, ToolUse, Trigger};
 use crate::grammar::Grammar;
 use crate::json::Json;
-use crate::media::{Attachment, File, Kind as MediaKind};
+use crate::media::{self, Attachment, File, Kind as MediaKind};
 use crate::model::{Adapters, Prompt, Scales};
 use crate::sampler::Step;
 use crate::tokenizer::{Gap, Tokenizer};
@@ -160,6 +160,9 @@ pub fn mixed_tokens(tokenizer: &Tokenizer, parts: &[Part]) -> EngineResult<Vec<u
 #[derive(Debug)]
 pub struct Job {
     pub input: Input,
+    /// The tokens of a conversation that the request goes on with. They end with an answer,
+    /// and the messages or the text of the request come after them.
+    pub before: Vec<u32>,
     pub options: Options,
     /// How many answers to give. Each has a seed of its own.
     pub count: usize,
@@ -179,6 +182,10 @@ pub struct Job {
     /// Tokens at the start of the prompt to keep when the context is full,
     /// over the server's choice.
     pub keep: Option<usize>,
+    /// What to do when the context is full, over the server's choice.
+    pub overflow: Option<Overflow>,
+    /// Leave nothing of the prompt out, and refuse one that is too long for the context.
+    pub whole: bool,
     /// The request's choice about thinking, over the server's.
     pub thinking: Option<Thinking>,
     /// Variables for the model's own chat template.
@@ -275,7 +282,7 @@ impl Job {
     ) -> EngineResult<Vec<u32>> {
         let tokenizer = model.tokenizer();
         let keep = self.keep.or(keep);
-        self.options.overflow = overflow;
+        self.options.overflow = self.overflow.unwrap_or(overflow);
         self.options.keep = keep;
         self.name_tokens(model)?;
         if let Some(file) = self.files.first() {
@@ -284,7 +291,16 @@ impl Job {
                 MediaKind::Image => "images here: they need the encoders of a model that sees",
             }));
         }
+        let goes_on = !self.before.is_empty();
         match &self.input {
+            Input::Text(prompt) if goes_on => {
+                self.knows_before(tokenizer)?;
+                let text = tokenizer.encode(prompt, false, true);
+                return Ok([&self.before[..], &text].concat());
+            }
+            Input::Mixed(_) | Input::Gap(_) if goes_on => {
+                return Err(Error::unsupported("a conversation around a gap"));
+            }
             Input::Text(prompt) => return Ok(tokenizer.encode(prompt, true, true)),
             Input::Mixed(parts) => return mixed_tokens(tokenizer, parts),
             Input::Gap(gap) => return gap.prompt(tokenizer, n_ctx),
@@ -316,7 +332,7 @@ impl Job {
         attachments: &[Attachment],
     ) -> EngineResult<Prompt> {
         let keep = self.keep.or(keep);
-        self.options.overflow = overflow;
+        self.options.overflow = self.overflow.unwrap_or(overflow);
         self.options.keep = keep;
         self.name_tokens(model)?;
         self.place(attachments)?;
@@ -394,15 +410,27 @@ impl Job {
             return Err(Error::invalid("this is the prompt of a chat"));
         };
         let overflow = self.options.overflow;
-        let (mut prompt, dropped) = generate::chat_prompt_fitting(
-            tokenizer,
-            &format,
-            messages,
-            attachments,
-            n_ctx,
-            reserve,
-            overflow,
-        )?;
+        let goes_on = !self.before.is_empty();
+        let (mut prompt, dropped) = if goes_on {
+            (self.goes_on(tokenizer, &format, messages, attachments)?, 0)
+        } else if self.whole {
+            let prompt = generate::chat_prompt(tokenizer, &format, messages, attachments)?;
+            (prompt, 0)
+        } else {
+            generate::chat_prompt_fitting(
+                tokenizer,
+                &format,
+                messages,
+                attachments,
+                n_ctx,
+                reserve,
+                overflow,
+            )?
+        };
+        // Nobody knows where the opening of a conversation ends that is only tokens.
+        if self.options.keep.is_none() && goes_on {
+            self.options.keep = Some(usize::from(tokenizer.adds_bos()));
+        }
         if self.options.keep.is_none() {
             let opening = generate::opening_places(
                 tokenizer,
@@ -422,6 +450,61 @@ impl Job {
             prompt.push_tokens(&begun[usize::from(again)..]);
         }
         Ok((prompt, dropped))
+    }
+
+    /// The prompt of a conversation that goes on: its tokens so far, what ends the answer in
+    /// them, and `messages`.
+    fn goes_on(
+        &self,
+        tokenizer: &Tokenizer,
+        format: &Format,
+        messages: &[Message],
+        attachments: &[Attachment],
+    ) -> EngineResult<Prompt> {
+        const ANSWER: &str = "An answer.";
+        self.knows_before(tokenizer)?;
+        let eos = tokenizer.eos().map(|token| tokenizer.token_text(token));
+        let eos = String::from_utf8_lossy(eos.unwrap_or_default());
+        // The format writes them after a conversation that nobody had. What it writes after
+        // the answer there counts, as that ends the turn and has no opening.
+        let after = |messages: &[Message]| -> EngineResult<Vec<_>> {
+            let made_up = [
+                Message::new(Role::User, "A question."),
+                Message::new(Role::Assistant, ANSWER),
+            ];
+            let parts = format.render(&[&made_up[..], messages].concat(), true, &eos)?;
+            let answer = |part: &chat::Part| !part.markup && part.text.trim() == ANSWER;
+            match parts.iter().position(answer) {
+                Some(at) => Ok(parts[at + 1..].to_vec()),
+                None => format.render(messages, true, &eos),
+            }
+        };
+        // Many formats only know instructions at the start.
+        let parts = after(messages).or_else(|error| match messages {
+            [system, user] if system.role == Role::System => {
+                let text = format!("{}\n\n{}", system.content, user.content);
+                after(&[Message::new(Role::User, text)])
+            }
+            _ => Err(error),
+        })?;
+        let parts: Vec<(&str, bool)> = parts
+            .iter()
+            .map(|part| (part.text.as_str(), part.markup))
+            .collect();
+        let mut prompt = Prompt::from_tokens(self.before.clone());
+        prompt.append(&media::prompt_of(tokenizer, &parts, attachments, false));
+        Ok(prompt)
+    }
+
+    /// Checks that the tokens the request goes on with are the model's.
+    fn knows_before(&self, tokenizer: &Tokenizer) -> EngineResult<()> {
+        let known = |token: &u32| (*token as usize) < tokenizer.n_tokens();
+        match self.before.iter().all(known) {
+            true => Ok(()),
+            false => Err(Error::invalid(
+                "the conversation so far has tokens that the model does not know",
+            )),
+        }
     }
 
     /// The text of a chat's prompt.
@@ -711,6 +794,7 @@ impl Job {
         let tool_choice = tool_choice(body, &mut tools)?;
         Ok(Job {
             input,
+            before: Vec::new(),
             options,
             count,
             echo: kind == Kind::Text && flag("echo"),
@@ -722,6 +806,8 @@ impl Job {
                 Some(list) => lora(list).map_err(|error| format!("'lora': {error}"))?,
             },
             keep: tokens_back("n_keep"),
+            overflow: None,
+            whole: false,
             thinking,
             variables: {
                 let mut variables: Vec<_> = shown_format(body).into_iter().collect();
