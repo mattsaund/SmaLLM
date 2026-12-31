@@ -377,8 +377,11 @@ What is left for GPUs and NPUs is at the top of this page.
 - [x] `--mlock`, opt-in, to keep the weights resident on boards with slow storage. On an SD card, pages dropped
       under memory pressure are slow to read again (6.2 GB takes about 95 seconds at 65 MB/s). Unix systems only.
 - [x] `--mlock` on Windows, through `VirtualLock`.
-- [x] Reading ahead at load (`MADV_WILLNEED`), on Linux and Android. The first token of a model that is not in memory
-      yet comes 10 to 50 percent sooner from an NVMe drive. From an SD card at most 15 percent, not measured.
+- [x] Reading ahead at load, on Linux and Android, in the order in which the weights are needed. From the SD card of
+      a Raspberry Pi 5 a job is ready after 0.3 seconds in place of 1.3 to 5.6, and prompts of 600 tokens are answered
+      12 to 22 percent sooner. The slower card of the A733 gains as much. The first token of a model that is not in
+      memory yet came 10 to 50 percent sooner from an NVMe drive with the first version of this.
+- [ ] The present version from an NVMe drive.
 
 ## Models
 

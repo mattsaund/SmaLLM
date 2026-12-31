@@ -9,6 +9,7 @@
 //! pass can index without further checks.
 
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -113,11 +114,15 @@ impl Matrix {
         f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
+    /// Where row `row` is in the file.
+    pub(crate) fn place(&self, row: usize) -> Range<usize> {
+        let start = self.offset + row * self.row_bytes;
+        start..start + self.row_bytes
+    }
+
     /// Reads row `row` as 32-bit floats.
     pub(crate) fn read(&self, map: &Mapping, row: usize, out: &mut [f32]) {
-        let start = self.offset + row * self.row_bytes;
-        let bytes = &map.as_slice()[start..start + self.row_bytes];
-        dequantize_row(self.ty, bytes, out);
+        dequantize_row(self.ty, &map.as_slice()[self.place(row)], out);
         if self.scales.is_some() {
             let scale = self.scale(map, row);
             out.iter_mut().for_each(|value| *value *= scale);

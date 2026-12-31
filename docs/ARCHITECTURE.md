@@ -68,13 +68,33 @@ shared with the system's page cache, so the weights cost no memory of the
 process's own, and a second program on the same model shares them.
 
 A page that is not in the cache yet has to come from the drive, and a thread
-that meets one waits for it. On Linux and Android a thread of its own asks for
-the weights ahead of the first token, 128 KB at a time, so the drive has much
-to do at once (`Gguf::read_ahead`). Llama 3.2 1B has its first token after 0.22
-seconds in place of 0.28 that way, from an NVMe drive. The weights of experts
-are left out: a token meets a few of them, and reading them all ahead made the
-first token of LFM2 8B A1B come later. So is a model that does not fit in the
+that meets one waits for it. On Linux and Android a thread of its own reads the
+weights ahead of the first token (`gguf/ahead.rs`), so that the drive has much to
+do at once. The order is that of their use (`Gguf::read_ahead`): the small vectors
+that a model is made of, then one block after another, then what scores the tokens.
+So the first tokens go through a block while the next one comes. The weights of
+experts are left out: a token meets a few of them, and reading them all ahead made
+the first token of LFM2 8B A1B come later. So is a model that does not fit in the
 memory that is free.
+
+An SD card is slow in ways of its own, and this was written for one:
+
+- It reads large pieces faster than small ones. So a matrix that is still on its way
+  is waited for as a whole (`Mapping::wait_for`). Threads that fetch the pages they
+  miss would break up what the card reads.
+- It reads fastest in the order of the file. So a matrix that somebody waits for only
+  goes before the others when more than 64 MB would come first.
+- Linux goes on in one direction while there is more to read, and what is missing
+  elsewhere waits, for up to half a second. So there are two requests of half a
+  megabyte at a time, the one that the card works on and the one that its driver
+  holds ready. Whatever else a program misses comes after these, in about 10
+  milliseconds.
+
+A drive that reads more than a gigabyte in a second sorts nothing. It gets two
+portions of 4 MB at a time.
+
+From the SD card of a Raspberry Pi 5, a server with Llama 3.2 1B takes requests after
+0.2 seconds in place of up to 9. [DEVELOPMENT.md](DEVELOPMENT.md) has the numbers.
 
 A LoRA adapter is a GGUF file too, with two narrow matrices for each weight
 matrix it changes. The multiply adds their product to the matrix's output,
@@ -961,11 +981,12 @@ on one thread has signs of its own: merging the tokens of a long text, decoding 
 resizing an image, locking a model in memory, saving a context.
 
 What comes from the drive counts as well, each 128 KB that are read ahead and each
-tensor that a model is made of. So a slow card is told from one that has died. No
-more than 64 such pieces are on their way at a time (`gguf/mmap.rs`). When the whole
-file was asked for at once, a thread that found a page missing waited for all of it.
-And where the card's queue was full, the thread that asked could not even be stopped,
-so a program that gave up on a dead card did not end.
+tensor that a model is made of. A thread that waits for weights counts what comes
+for others too, since its own come after that. So a slow card is told from one that
+has died. No more than 64 such pieces are on their way at a time (`gguf/ahead.rs`).
+Where the queue of a card is full, the thread that asks cannot even be stopped, so a
+program that gave up on a dead card did not end when the whole file was asked for at
+once.
 
 A thread carries the pulse of the request it works for, and that is what counts.
 So each request can be told from the others. One that waits says for what: its

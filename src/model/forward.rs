@@ -418,6 +418,15 @@ pub(super) fn read_row(map: &Mapping, matrix: &Matrix, row: usize, out: &mut [f3
     matrix.read(map, row, out);
 }
 
+/// Has the drive read the rows of `table` for the tokens of a step, all of them
+/// together. They are all over the table, and each would wait for its turn as
+/// it is used while the drive is busy with the other weights of a new model.
+fn read_rows_soon(map: &Mapping, table: &Matrix, parts: &[Part]) {
+    let tokens = parts.iter().flat_map(|part| part.tokens);
+    let rows = tokens.filter(|&&token| !is_media(token));
+    map.read_soon(rows.map(|&token| table.place(token as usize)));
+}
+
 /// Buffers of the attention blocks, sized for a full batch.
 struct AttentionScratch {
     q: Vec<f32>,
@@ -1164,6 +1173,13 @@ impl Worker {
                 false
             }
         };
+        if embeds {
+            read_rows_soon(map, &weights.token_embd, parts);
+        }
+        let inputs = weights.per_layer_inputs.as_ref();
+        if let Some(table) = inputs.and_then(|inputs| inputs.token_embd.as_ref()) {
+            read_rows_soon(map, table, parts);
+        }
         let start = parts[0].start;
         let mut rows = x.chunks_exact_mut(d);
         for part in parts.iter().take_while(|_| embeds) {

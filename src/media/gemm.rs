@@ -107,6 +107,8 @@ pub(crate) fn multiply(
     let block = panels * GEMM_COLS;
     let (row_parts, col_parts) = (n.div_ceil(unit_rows), outputs.div_ceil(block));
     let kernels = projector.kernels();
+    let first = matrix.offset + linear.first_row * matrix.row_bytes;
+    map.wait_for(first..first + outputs * matrix.row_bytes);
     let bytes = map.as_slice();
     let out_at = SharedOut(out.as_mut_ptr());
     pool.run(row_parts * col_parts, &|unit| {

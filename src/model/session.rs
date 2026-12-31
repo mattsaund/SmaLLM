@@ -26,6 +26,7 @@ use super::shared::{Batch, Shared, Step};
 use super::state::{Fingerprint, Reader, Writer};
 use super::weights::Linear;
 use crate::error::{Error, Result};
+use crate::gguf::TensorInfo;
 use crate::gpu::DeviceChoice;
 use crate::kernels::Kernels;
 use crate::pulse;
@@ -1011,10 +1012,10 @@ impl Session {
         let file = model.gguf();
         let tensors = file.tensors();
         hash.add(&(tensors.len() as u64).to_le_bytes());
-        for index in 0..64 {
-            let Some(tensor) = tensors.get(index * tensors.len() / 64) else {
-                continue;
-            };
+        let some = (0..64).filter_map(|index| tensors.get(index * tensors.len() / 64));
+        let start = |tensor: &TensorInfo| tensor.offset..tensor.offset + tensor.size.min(64);
+        file.mapping().read_soon(some.clone().map(start));
+        for tensor in some {
             let data = file.tensor_data(tensor);
             hash.add(&(data.len() as u64).to_le_bytes());
             hash.add(&data[..data.len().min(64)]);

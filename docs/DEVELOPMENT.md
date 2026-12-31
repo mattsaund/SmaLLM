@@ -186,9 +186,9 @@ Findings:
   file, and the board's is 8 MB (`ulimit -l`), so a service needs
   `LimitMEMLOCK=infinity`. A cold start is fine: LFM3's first token
   (1.05 GB of weights) took 18.7 seconds straight off the card through page
-  faults, against 16.1 to read the file in order and 1.2 warm. Since then the
-  kernel is asked to read ahead at load (`MADV_WILLNEED`), which can save at
-  most 15 percent of that. It has not been measured on a card yet.
+  faults, against 16.1 to read the file in order and 1.2 warm. Since then a
+  thread reads the weights ahead in the order of their use, see
+  [Cold starts from an SD card](#cold-starts-from-an-sd-card).
 - **Thinking costs a lot here.** At about 7 tokens per second on two A76
   cores, LFM3 reasons for tens of seconds before every answer. 0.3.0 had no
   switch to turn that off. `--think off` does now (added in 0.4.0).
@@ -457,6 +457,69 @@ dropped off the network twice, about 10 and 5 minutes into four-thread runs,
 the second time while LFM2.5 350M ran. Its system log lives in memory, so
 nothing of either drop survived the restart. LFM2.5 350M and Granite 4.0 H
 350M on four threads, and the runs on two threads, are still to measure.
+
+### Cold starts from an SD card
+
+A board that has just started has nothing of a model in memory. The Pi's card reads
+91 MB/s in large pieces, so the 808 MB of Llama 3.2 1B take it 9 seconds, and that
+is what the first token waits for. Seconds from the start of `smallm batch` until it
+is ready, and until it has answered with one token, before and after the weights were
+read in the order of their use. The middle of three runs, the two in turns:
+
+| Model | Prompt | Ready: before | after | Answered: before | after |
+|---|---|---|---|---|---|
+| SmolLM2 135M (105 MB) | short | 1.28 | **0.32** | 1.38 | 1.40 |
+| | 600 tokens | 1.25 | **0.31** | 2.05 | **1.81** |
+| Qwen3 0.6B (397 MB) | short | 4.47 | **0.38** | 4.62 | 4.80 |
+| | 600 tokens | 4.48 | **0.37** | 6.91 | **5.40** |
+| Llama 3.2 1B (808 MB) | short | 5.63 | **0.28** | 9.26 | 9.15 |
+| | 600 tokens | 5.63 | **0.28** | 13.16 | **10.75** |
+
+The A733's card is slower, 62 MB/s for one request of half a megabyte after the other:
+
+| Model | Prompt | Ready: before | after | Answered: before | after |
+|---|---|---|---|---|---|
+| Qwen3 0.6B | short | 5.93 | **0.57** | 6.16 | 6.41 |
+| | 600 tokens | 5.94 | **0.53** | 9.67 | **7.92** |
+| Llama 3.2 1B | short | 11.79 | **0.49** | 12.62 | 12.62 |
+| | 600 tokens | 11.62 | **0.45** | 19.52 | **16.22** |
+
+A server with Llama 3.2 1B on the Pi took requests after 0.4 to 8.8 seconds, and does
+after 0.2. Its answer to a prompt of 600 tokens came after 14.1, and comes after 11.5.
+
+What was in the way, as `/proc/PID/stack`, `mincore` and the counts of requests in
+`/sys/block/mmcblk0/stat` showed it:
+
+- **The order.** A model is made of its norms and other small vectors, which are all
+  over the file. While other weights were read ahead of each other, each of those
+  waited for about a quarter of a second. Linux's scheduler for such a card
+  (`mq-deadline`) goes on in one direction while there is more to read there, and
+  gives anything else its turn after 500 ms. Those vectors come first now.
+- **A queue that never ran empty.** 64 pieces of 128 KB were on their way at all
+  times. Now there are two requests of half a megabyte, the one that the card works on
+  and the next. A single page that is missing elsewhere comes after 9 ms, and after 12
+  at most, in place of 546. Longer requests give 3 to 10 percent more, and such a page
+  waits two to three times as long then.
+- **Threads that fetch for themselves.** Each asks for 128 KB around the page that it
+  misses. Between portions that broke up the large requests, and the card gave 73 to
+  80 MB/s in place of 87. A thread waits for its matrix now.
+- **Reading in jumps.** What a thread waited for went before everything else at first.
+  Four threads want four places at a time, so the A733's card got requests of 370 KB
+  from all over a block and gave 58 MB/s. A matrix only goes first now when it is more
+  than 64 MB away in the order of use, and the card gives 63.
+- **What a job calls a model.** `smallm batch` reads 256 pieces of 4 KB all over the
+  file to tell it from others. One after another they took up to 9 seconds while
+  something else used the card. Eight threads read them now.
+
+A long prompt gains more than a short one. Its tokens go through the first blocks
+while the last ones are still on their way, and the table that scores tokens comes
+at the end, when a short prompt has nothing left to do but wait for it.
+
+The Pi's card pauses now and then. For four seconds it gives 3 MB/s in place of 88,
+about once in 8 GB of reading, and `dd` meets that as well as SmaLLM does (2 of 40
+reads of Qwen3). The kernel has no error to report, and a trace of its block layer shows
+that each request waits at the card. A start that takes four seconds longer than the
+others is no fault of the program, so look at the middle of several.
 
 ### Its GPU
 

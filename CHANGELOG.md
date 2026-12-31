@@ -34,6 +34,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   for each, and the fastest way stays. A Raspberry Pi 5 generates 4 to 10 percent
   faster than on four threads with each of nine models, most of them on two or
   three. The answers stay the same to the bit. `--threads N` keeps the number at N.
+- **A model on a slow card takes requests at once.** A Raspberry Pi 5 that starts a
+  server or a job with Llama 3.2 1B from its SD card is ready after 0.3 seconds, where
+  it took up to 9. The weights are read in the order in which they are needed, and in
+  portions that suit the drive. The first answer still waits for most of the file, but
+  the one to a prompt of 600 tokens comes after 10.8 seconds in place of 13.2. This is
+  for Linux and Android.
 - **Threads follow the cores.** When a program gets fewer cores while it runs, by
   `taskset`, a container or a core that is switched off, fewer threads take part.
   Those that shared a core waited for each other in every loop. In the library

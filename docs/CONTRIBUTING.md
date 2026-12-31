@@ -88,6 +88,7 @@ SmaLLM/
 │   │   ├── fold.rs          weights stored times a Hadamard matrix, and their inputs
 │   │   ├── split.rs         the names of models in several files
 │   │   ├── integrity.rs     tells whether a bit of a model has flipped in memory
+│   │   ├── ahead.rs         reads weights from the drive before they are used
 │   │   └── mmap.rs          memory maps the files on each system
 │   ├── tensor/              weight formats
 │   │   ├── mod.rs           the list of element types and their sizes

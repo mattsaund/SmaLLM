@@ -9,17 +9,16 @@
 //! another in a range of addresses, and an offset says where a tensor is
 //! whichever file it came from.
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::collections::VecDeque;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::ahead::Ahead;
 use crate::error::Result;
-use crate::pulse::{self, Pulse};
+use crate::pulse;
 
 /// Files that are mapped together start at multiples of this, which is what
 /// Windows maps at and a multiple of every page size in use.
@@ -40,6 +39,10 @@ pub struct Mapping {
     /// Whether the pages are kept in memory, see [`lock`](Self::lock).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     is_locked: AtomicBool,
+    /// What [`read_ahead`](Self::read_ahead) is at. In a box, since most mappings
+    /// are never read ahead and lie in other things.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) ahead: Box<Ahead>,
 }
 
 /// What keeps the bytes alive, and how to release them.
@@ -108,6 +111,8 @@ impl Mapping {
             opened: Vec::new(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             is_locked: AtomicBool::new(false),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            ahead: Box::default(),
         }
     }
 
@@ -161,6 +166,7 @@ impl Mapping {
     #[cfg(unix)]
     pub fn lock(&self) -> std::io::Result<()> {
         for (index, piece) in self.pieces().enumerate() {
+            self.wait_for(piece.clone());
             // SAFETY: the range is this mapping's own, which stays valid for
             // as long as `self` does. Locking only changes how pages are
             // kept.
@@ -243,81 +249,35 @@ impl Mapping {
         ))
     }
 
-    /// Has the system read `ranges` of the file into its cache in the
-    /// background, in order, while the program goes on. Many reads are on
-    /// their way at a time then. Threads that find a page missing wait for
-    /// one each, which leaves a fast drive idle: a model of 0.8 GB on an
-    /// NVMe drive has its first token after 0.22 seconds in place of 0.28.
-    /// What arrives counts for the work that calls this.
-    ///
-    /// Nothing happens where the ranges do not fit in the memory that is
-    /// available, since they would push each other out.
+    /// Has the system read a part of the files into its cache, and does not wait
+    /// for it. Linux may ignore the end of a long one.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub fn read_ahead(self: &Arc<Self>, ranges: Vec<Range<usize>>) {
-        // Linux reads this much for one call at least. It ignores the rest of
-        // a longer range.
-        const PIECE: usize = 128 * 1024;
-        // Less than this is there at once.
-        const LEAST: usize = 1024 * 1024;
-        // This much is on its way at a time, which keeps any drive busy. With
-        // more a thread that finds a page missing would wait for all of it.
-        const PIECES: usize = 64;
-        // No system has smaller pages.
-        const PAGE: usize = 4096;
-        let bytes: usize = ranges.iter().map(|range| range.len()).sum();
-        let fits = || available_memory().is_some_and(|available| bytes as u64 <= available);
-        if !self.is_mapped() || bytes < LEAST || !fits() {
-            return;
-        }
-        let map = Arc::clone(self);
-        let pulse = Pulse::current();
-        let read = move || {
-            // What arrives is progress of the work that waits for it. A slow
-            // drive looks like one that is dead otherwise.
-            let _carries = Pulse::carry(pulse);
-            let arrives = |piece: Range<usize>| {
-                for file in &map.files {
-                    let there = piece.start.max(file.start)..piece.end.min(file.end);
-                    for page in there.step_by(PAGE) {
-                        std::hint::black_box(map.as_slice()[page]);
-                    }
-                }
-                pulse::beat();
-            };
-            let mut on_the_way = VecDeque::with_capacity(PIECES);
-            let mut from = 0;
-            for range in ranges {
-                // Two ranges may share a piece.
-                from = from.max(range.start / PIECE * PIECE);
-                while from < range.end.min(map.len) {
-                    // Nobody else has the file any more.
-                    if Arc::strong_count(&map) == 1 {
-                        return;
-                    }
-                    let piece = from..(from + PIECE).min(map.len);
-                    // SAFETY: the piece is the mapping's own and begins with a
-                    // page. The system may read it, and changes nothing.
-                    unsafe {
-                        let start = map.ptr.add(from).cast_mut().cast();
-                        sys::madvise(start, piece.len(), sys::MADV_WILLNEED);
-                    }
-                    if on_the_way.len() == PIECES {
-                        on_the_way.pop_front().into_iter().for_each(arrives);
-                    }
-                    on_the_way.push_back(piece);
-                    from += PIECE;
-                }
+    pub(super) fn ask_for(&self, part: Range<usize>) {
+        use std::os::fd::AsRawFd;
+        for (file, place) in self.opened.iter().zip(&self.files) {
+            let (start, end) = (part.start.max(place.start), part.end.min(place.end));
+            if start < end {
+                let from = (start - place.start) as sys::Offset;
+                let len = (end - start) as sys::Offset;
+                let advice = sys::POSIX_FADV_WILLNEED;
+                // SAFETY: advice about a part of an open file, which changes
+                // nothing in it. If it is refused the part is read as it is
+                // used.
+                unsafe { sys::posix_fadvise(file.as_raw_fd(), from, len, advice) };
             }
-            on_the_way.into_iter().for_each(arrives);
-        };
-        // Without the thread the pages are read as they are used.
-        let thread = std::thread::Builder::new().name("smallm-ahead".to_string());
-        let _ = thread.spawn(read);
+        }
     }
 
-    /// Other systems read the pages as they are used.
+    /// Other systems read the pages as they are used. See `ahead.rs` for what
+    /// this and the next two do on Linux.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub fn read_ahead(self: &Arc<Self>, _: Vec<Range<usize>>) {}
+    pub fn read_ahead(self: &std::sync::Arc<Self>, _: Vec<Range<usize>>) {}
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn read_soon(&self, _: impl Iterator<Item = Range<usize>>) {}
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn wait_for(&self, _: Range<usize>) {}
 
     /// Lets the system count the pages that were read so far as free again.
     /// They are read again, mostly from its file cache, when they are needed.
@@ -408,6 +368,8 @@ impl Mapping {
             opened: Vec::new(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             is_locked: AtomicBool::new(false),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            ahead: Box::default(),
         };
         for (place, file) in mapping.files.iter().zip(&opened).skip(1) {
             // SAFETY: the place lies within the mapping above.
@@ -519,7 +481,7 @@ impl Mapping {
 /// The memory that can be used without anything going to swap, in bytes.
 /// `None` where the system does not say.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn available_memory() -> Option<u64> {
+pub(super) fn available_memory() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = info
         .lines()
@@ -564,7 +526,7 @@ mod sys {
     pub const MAP_FIXED: c_int = if cfg!(target_os = "haiku") { 4 } else { 0x10 };
     pub const MADV_DONTNEED: c_int = if cfg!(target_os = "haiku") { 5 } else { 4 };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub const MADV_WILLNEED: c_int = 3;
+    pub const POSIX_FADV_WILLNEED: c_int = 3;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub const POSIX_FADV_DONTNEED: c_int = 4;
 
@@ -693,62 +655,6 @@ mod tests {
         drop(map);
         std::fs::remove_file(&path).unwrap();
         assert!(Mapping::from_vec(Vec::new()).lock().is_ok());
-    }
-
-    /// What is read ahead stays as it is, and a mapping that goes away
-    /// meanwhile stops it.
-    #[test]
-    fn a_mapping_is_read_ahead() {
-        let path = std::env::temp_dir().join(format!("smallm-mmap-ahead-{}", std::process::id()));
-        let bytes: Vec<u8> = (0..3_000_001u32).map(|n| (n / 7) as u8).collect();
-        std::fs::write(&path, &bytes).unwrap();
-        for wait in [true, false] {
-            let map = Arc::new(Mapping::open(&path).unwrap());
-            // One that ends within a page, one in the same piece, and one that
-            // goes on past the end of the file.
-            map.read_ahead(vec![
-                100..1_500_000,
-                1_500_001..1_500_002,
-                1_600_000..9_000_000,
-            ]);
-            if wait {
-                assert!(map.as_slice() == bytes);
-                while Arc::strong_count(&map) > 1 {
-                    std::thread::yield_now();
-                }
-            }
-        }
-        std::fs::remove_file(&path).unwrap();
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        assert!(available_memory().unwrap() > 1024 * 1024);
-    }
-
-    /// Whoever waits for a slow drive sees that it is not a dead one. Nothing is
-    /// read that lies between two files, where there is no memory.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[test]
-    fn what_was_read_ahead_counts() {
-        let name = format!("smallm-mmap-counts-{}", std::process::id());
-        let paths = [0, 1, 2].map(|part| std::env::temp_dir().join(format!("{name}-{part}")));
-        let lens = [5000, 20_000_000, 70_000];
-        for (path, len) in paths.iter().zip(lens) {
-            std::fs::write(path, vec![5; len]).unwrap();
-        }
-        let map = Arc::new(Mapping::open_all(&paths).unwrap());
-        assert!(map.is_mapped());
-        let pulse = Pulse::new();
-        {
-            let _carries = Pulse::carry(Some(Arc::clone(&pulse)));
-            map.read_ahead(std::iter::once(0..map.len()).collect());
-        }
-        while Arc::strong_count(&map) > 1 {
-            std::thread::yield_now();
-        }
-        let pieces = map.len().div_ceil(128 * 1024) as u64;
-        assert_eq!(pulse.beats(), pieces);
-        for path in &paths {
-            std::fs::remove_file(path).unwrap();
-        }
     }
 
     #[test]

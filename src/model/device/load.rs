@@ -428,7 +428,9 @@ fn copy(
     let file = map.as_slice();
     let Some(picked) = picked else {
         let start = matrix.offset + linear.first_row * matrix.row_bytes;
-        return device.write(span, &file[start..start + linear.rows * matrix.row_bytes]);
+        let place = start..start + linear.rows * matrix.row_bytes;
+        map.wait_for(place.clone());
+        return device.write(span, &file[place]);
     };
     let mut bytes = Vec::with_capacity(picked.len() * matrix.row_bytes);
     for &row in picked {
@@ -507,6 +509,10 @@ fn pack(
 ) {
     let (linear, picked) = picked;
     let matrix = &linear.matrix;
+    if picked.is_none() {
+        let first = matrix.offset + (linear.first_row + rows.start) * matrix.row_bytes;
+        map.wait_for(first..first + rows.len() * matrix.row_bytes);
+    }
     let words = out.len() / rows.len();
     let share = rows.len().div_ceil(threads);
     thread::scope(|scope| {

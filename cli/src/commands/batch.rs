@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::gguf::open_files;
-use smallm::pulse;
+use smallm::pulse::{self, Pulse};
 
 use super::embed::POOLING;
 use super::sound::MMPROJ;
@@ -304,30 +304,89 @@ fn name_of(model: &Path, id: &str, args: &Args) -> Result<String, Failure> {
 /// What tells a file from others: its size and what is in it. Of a large one
 /// this reads the start, where a model says what it is, and pieces from all
 /// over it, some of which another version of the same model has other weights
-/// in.
+/// in. Several of those are read at a time, since each takes a drive or a
+/// network a moment.
 fn fingerprint(path: &Path) -> io::Result<String> {
     /// A file of this size is read whole.
     const SMALL: u64 = 4 << 20;
-    const PIECE: u64 = 4096;
+    const PIECE: usize = 4096;
     const PIECES: u64 = 256;
+    /// Threads that read them.
+    const READERS: usize = 8;
+    let read = |file: &mut File, from: u64, bytes: &mut [u8]| -> io::Result<()> {
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(bytes)?;
+        pulse::beat();
+        Ok(())
+    };
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let mut hash = Sha256::new();
     hash.update(&len.to_le_bytes());
-    let mut read = |from: u64, count: u64| -> io::Result<()> {
-        let mut bytes = vec![0; count as usize];
-        file.seek(SeekFrom::Start(from))?;
-        file.read_exact(&mut bytes)?;
-        hash.update(&bytes);
-        pulse::beat();
-        Ok(())
-    };
-    read(0, len.min(SMALL))?;
-    if len > SMALL + PIECE {
-        let step = (len - SMALL - PIECE) / (PIECES - 1);
-        for piece in 0..PIECES {
-            read(SMALL + piece * step, PIECE)?;
-        }
+    let mut start = vec![0; len.min(SMALL) as usize];
+    read(&mut file, 0, &mut start)?;
+    hash.update(&start);
+    if len > SMALL + PIECE as u64 {
+        let step = (len - SMALL - PIECE as u64) / (PIECES - 1);
+        let mut pieces = vec![0; PIECES as usize * PIECE];
+        let mut places = (0..PIECES).map(|piece| SMALL + piece * step);
+        let work = Pulse::current();
+        std::thread::scope(|scope| {
+            let mut readers = Vec::with_capacity(READERS);
+            for share in pieces.chunks_mut(PIECES as usize * PIECE / READERS) {
+                let places: Vec<u64> = places.by_ref().take(share.len() / PIECE).collect();
+                let work = work.clone();
+                let read = move || {
+                    let _carries = Pulse::carry(work);
+                    let mut file = File::open(path)?;
+                    let mut pieces = places.into_iter().zip(share.chunks_exact_mut(PIECE));
+                    pieces.try_for_each(|(from, bytes)| read(&mut file, from, bytes))
+                };
+                let thread = std::thread::Builder::new().name("smallm-name".to_string());
+                readers.push(thread.spawn_scoped(scope, read)?);
+            }
+            let mut results = readers.into_iter().map(|reader| reader.join());
+            results.try_for_each(|result| result.expect("reading does not panic"))
+        })?;
+        hash.update(&pieces);
     }
     Ok(hash.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change shows wherever a piece is read, in what is read by one thread and
+    /// by several, and the size counts.
+    #[test]
+    fn a_file_has_a_name_of_its_own() {
+        let name = format!("smallm-fingerprint-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let mut bytes: Vec<u8> = (0..6_000_000u32).map(|n| (n / 1000) as u8).collect();
+        let named = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let pulse = Pulse::new();
+            let _carries = Pulse::carry(Some(Arc::clone(&pulse)));
+            let name = fingerprint(&path).unwrap();
+            let reads = if bytes.len() > 5 << 20 { 257 } else { 1 };
+            assert_eq!(pulse.beats(), reads);
+            name
+        };
+        let first = named(&bytes);
+        assert_eq!(first, named(&bytes));
+        let small = 4 << 20;
+        let step = (bytes.len() - small - 4096) / 255;
+        let last = small + 255 * step + 4095;
+        for place in [0, small - 1, small, small + 100 * step, last] {
+            bytes[place] ^= 1;
+            assert_ne!(first, named(&bytes), "{place}");
+            bytes[place] ^= 1;
+        }
+        assert_eq!(first, named(&bytes));
+        assert_ne!(first, named(&bytes[..bytes.len() - 1]));
+        assert_ne!(named(&bytes[..1000]), named(&bytes[..1001]));
+        std::fs::remove_file(&path).unwrap();
+        assert!(fingerprint(&path).is_err());
+    }
 }

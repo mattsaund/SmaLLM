@@ -765,7 +765,11 @@ impl Engine<'_> {
             );
             assert!(target.linear.first_row + target.linear.rows <= matrix.rows);
             let offset = matrix.offset + target.linear.first_row * matrix.row_bytes;
-            assert!(offset + target.linear.rows * matrix.row_bytes <= self.map.len());
+            let end = offset + target.linear.rows * matrix.row_bytes;
+            assert!(end <= self.map.len());
+            // All of it is needed now, and it may still be on its way from the
+            // drive.
+            self.map.wait_for(offset..end);
             *plan = Some(Plan {
                 dot: self.kernels.row_dot(matrix.ty),
                 dot4: self.kernels.row_dot4(matrix.ty).filter(|_| !exact),
