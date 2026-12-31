@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use smallm::convert::Conversion;
 use smallm::gguf::open_files;
 use smallm::pulse::{self, Pulse};
 use smallm::sha256::Sha256;
@@ -294,11 +295,16 @@ fn name_of(model: &Path, id: &str, args: &Args) -> Result<String, Failure> {
                     Some((path, scale)) if is_list && scale.parse::<f32>().is_ok() => (path, scale),
                     _ => (entry, ""),
                 };
-                let path = match option {
-                    "mmproj" => models::resolve(path).map_err(Failure::never)?,
-                    _ => PathBuf::from(path),
+                let files = match option {
+                    "mmproj" => vec![models::resolve(path).map_err(Failure::never)?],
+                    "lora" if Conversion::is_adapter(Path::new(path)) => {
+                        Conversion::files_of_adapter(Path::new(path)).to_vec()
+                    }
+                    _ => vec![PathBuf::from(path)],
                 };
-                parts.push(format!("{option} {} {scale}", contents(&path)?));
+                for file in files {
+                    parts.push(format!("{option} {} {scale}", contents(&file)?));
+                }
             }
         }
     }

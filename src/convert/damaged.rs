@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::samples::MODELS;
 use super::*;
+use crate::model::plain::damaged_by;
 use crate::testing::Rng;
 
 /// How long one model may take. They have a few hundred kilobytes.
@@ -292,6 +293,48 @@ fn with_wrong_numbers(step: usize) -> Vec<String> {
 fn a_damaged_model_is_converted_or_refused() {
     for seed in 0..300 {
         attempt(seed).unwrap();
+    }
+}
+
+/// The GGUF file of a model may be what an adapter is made for.
+#[test]
+fn an_adapter_for_a_damaged_file_is_made_or_refused() {
+    // More than a few numbers are read of these.
+    adapt_to_damaged(&["Qwen3.5-tiny", "Nemotron-3-tiny-A1B"]);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn an_adapter_for_any_damaged_file_is_made_or_refused() {
+    // The files of the Falcon say too little, damaged or not.
+    let all = MODELS.iter().map(|model| model.name);
+    let all: Vec<&str> = all.filter(|name| !name.starts_with("Falcon-H1")).collect();
+    adapt_to_damaged(&all);
+}
+
+/// Makes adapters for the GGUF files of these models, with one fault after the other in each.
+fn adapt_to_damaged(names: &[&str]) {
+    let folder = format!("smallm-for-damaged-{}-{}", names.len(), std::process::id());
+    let folder = std::env::temp_dir().join(folder);
+    for name in names {
+        let model = MODELS.iter().find(|model| model.name == *name);
+        let model = model.unwrap_or_else(|| panic!("there is no {name}"));
+        let (own, adapter) = (folder.join(name), folder.join("adapter"));
+        std::fs::create_dir_all(&own).unwrap();
+        model.write(&own);
+        // A GGUF file joins the matrices of Qwen's recurrent layers.
+        model.write_adapter(&adapter, &["in_proj_"], false);
+        let pool = ThreadPool::new(1);
+        let mut file = Vec::new();
+        let whole = Conversion::new(&own, &Options::default()).unwrap();
+        whole.write_to(&mut file, &pool, &mut |_| {}).unwrap();
+        let made = |file: Vec<u8>| Conversion::adapter_for(&adapter, &Gguf::from_bytes(file)?);
+        damaged_by(&file, &|file| drop(made(file)));
+        // It is none of the faults that made it fail.
+        if let Err(error) = made(file) {
+            panic!("{name}: {error}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
 

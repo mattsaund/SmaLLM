@@ -70,11 +70,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   families, among them Llama, Mistral, Qwen 2 to 3.6, Gemma 1 to 4, gpt-oss, GLM-4 to
   4.7, DeepSeek 1 and 2, Phi, Granite, OLMo, LFM2 and 3, Cohere, EXAONE, ERNIE 4.5,
   Hunyuan, MiniCPM, Nemotron, Mamba and Falcon-H1.
-- **`smallm convert` takes LoRA adapters too**, as Hugging Face's PEFT library writes
-  them, and makes a file for `--lora` of one. Strengths for single matrices and
-  rank-stabilized LoRA count. Adapters may also change what expands DeepSeek 2's latent
-  keys and values, and what leads from one stream of Gemma 3n to another. Those were
-  refused before.
+- **LoRA adapters of Hugging Face's PEFT library work as they are.** `--lora` takes the
+  folder of one, and so does a Modelfile. `smallm convert` makes a GGUF file of it. The
+  model may be here as GGUF only, as its file says all that is needed. Strengths for
+  single matrices and rank-stabilized LoRA count. Adapters may also change what expands
+  DeepSeek 2's latent keys and values, and what leads from one stream of Gemma 3n to
+  another. Those were refused before.
 - **A server downloads models when a client asks for one**, with Ollama's `/api/pull`,
   and copies and deletes them. Home assistants and web pages made for Ollama do that. It
   takes the API key or a program on the same machine, or `--manage`. `smallm serve` also

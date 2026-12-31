@@ -43,8 +43,8 @@ const SPECS: [Spec; 11] = [
     value(
         "base",
         None,
-        "For a LoRA adapter, the folder of the model that it was trained for. Only config.json \
-         has to be in it",
+        "For a LoRA adapter, the model that it was trained for: its GGUF file, or a folder with \
+         its config.json",
     ),
     value(
         "model-name",

@@ -170,7 +170,8 @@ smallm run SmolLM2-135M "Describe a cat." -j '{"type": "object",
 
 **Adapters.** `--lora adapter.gguf` adds a LoRA adapter to a model, and
 `--lora adapter.gguf:0.5` half of it. `--control-vector` adds a control
-vector. Both are read in place. A server may have several adapters, and a
+vector. Both are read in place. An adapter may also be a folder as Hugging
+Face's PEFT library makes it. A server may have several adapters, and a
 request says how much of which it wants: `"lora": [{"id": 0, "scale": 0.5}]`.
 Those that it does not name are left out. `GET /lora-adapters` lists them, and
 `POST /lora-adapters` takes such a list for all requests that have none. One
@@ -504,16 +505,17 @@ The part of a model that sees or hears is left out. A vocabulary that nobody has
 for is recognized by the expressions in its `tokenizer.json`, and `--pre` names its kind
 where that is not enough.
 
-A LoRA adapter as Hugging Face's PEFT library writes it, a folder with
-`adapter_config.json` and `adapter_model.safetensors`, becomes a file for `--lora`:
+A LoRA adapter as Hugging Face's PEFT library writes it is a folder with
+`adapter_config.json` and `adapter_model.safetensors`. `--lora` takes it as it is, and
+`smallm convert` makes a file of it, which is read in place and may have fewer bits:
 
 ```sh
-smallm convert my-adapter --base Qwen3-0.6B           # writes my-adapter/My-Adapter-F32-LoRA.gguf
-smallm run Qwen3-0.6B --lora my-adapter/My-Adapter-F32-LoRA.gguf
+smallm run Qwen3-0.6B-Q8_0 --lora my-adapter
+smallm convert my-adapter q8_0 --base Qwen3-0.6B-Q8_0.gguf
 ```
 
-`--base` is the folder of the model that it was trained for, and `config.json` alone is
-enough there. The file is the one that llama.cpp's `convert_lora_to_gguf.py` writes, with
+`--base` is the model that it was trained for: a GGUF file of it, or a folder with its
+`config.json`. The new file is the one that llama.cpp's `convert_lora_to_gguf.py` writes, with
 one difference: strengths that are set by the root of the rank (`use_rslora`) or for single
 matrices (`alpha_pattern`) count here. Adapters are made for all of the families above,
 but not of matrices that a GGUF file joins into one, as in Qwen3.5's gated delta nets.
@@ -677,8 +679,8 @@ curl localhost:8080/api/create -d '{"model": "luigi", "from": "mario", "system":
 ```
 
 A request to `/api/create` may also be about the `.safetensors` files of a model or an
-adapter, which the server converts. An adapter needs the `config.json` of its model with
-it. With a `quantize` such as `q4_K_M` in the request the weights get fewer bits.
+adapter, which the server converts. With a `quantize` such as `q4_K_M` in the request the
+weights get fewer bits.
 
 ## Serving
 

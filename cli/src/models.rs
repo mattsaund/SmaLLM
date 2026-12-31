@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
+use smallm::convert::Conversion;
 use smallm::gguf::{Gguf, Part, parts};
 
 use crate::args::Args;
@@ -663,9 +664,9 @@ fn follow(path: &Path, depth: usize, fetch: bool) -> Result<Found, String> {
     others.extend(encoders.into_iter().map(|path| ("mmproj", text(path))));
     for adapter in &made.adapters {
         let adapter = folder.join(adapter);
-        if !adapter.is_file() {
+        if !adapter.is_file() && !Conversion::is_adapter(&adapter) {
             let what = match adapter.is_dir() {
-                true => "a folder. 'smallm convert' makes a file of it",
+                true => "a folder without an adapter_config.json",
                 false => "not there",
             };
             return Err(wrong(format!(
@@ -1018,6 +1019,16 @@ mod tests {
             (Some("Luigi."), Some("64"))
         );
         assert!(args.get("lora").unwrap().ends_with("tuned.lora"));
+        // One may be a folder, as Hugging Face's PEFT makes it.
+        let peft = dir.0.join("peft");
+        std::fs::create_dir(&peft).unwrap();
+        write("peach.modelfile", "FROM mario\nADAPTER ./peft");
+        let error = found(&dir, "peach").unwrap_err();
+        assert!(error.contains("without an adapter_config.json"), "{error}");
+        std::fs::write(peft.join("adapter_config.json"), "{}").unwrap();
+        let peach = found(&dir, "peach").unwrap().settle(&Args::default());
+        assert!(peach.get("lora").unwrap().ends_with("peft"));
+        std::fs::remove_file(dir.0.join("peach.modelfile")).unwrap();
         assert_eq!(
             parent(&dir.0, &dir.0.join("luigi.Modelfile")).as_deref(),
             Some("mario")

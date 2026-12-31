@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::convert::Conversion;
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, TensorInfo};
 use crate::kernels::Kernels;
@@ -462,9 +463,14 @@ impl Adapters {
     }
 
     /// Adds the adapter at `path`, for the model in `model`, as strongly as
-    /// `scale` says. 1 is as it was trained.
+    /// `scale` says. 1 is as it was trained. It is a GGUF file, or a folder as
+    /// Hugging Face's PEFT makes it, which is converted in memory.
     pub fn load(&mut self, model: &Gguf, path: &Path, scale: f32) -> Result<()> {
-        self.add(model, Gguf::open(path)?, scale)?;
+        let file = match Conversion::is_adapter(path) {
+            true => Conversion::adapter_for(path, model)?,
+            false => Gguf::open(path)?,
+        };
+        self.add(model, file, scale)?;
         if let Some(adapter) = self.list.last_mut() {
             adapter.path = path.to_path_buf();
         }

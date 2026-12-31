@@ -18,6 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::config::Config;
 use super::family::Kind;
 use super::rows::{Grid, Product};
 use super::settings::Settings;
@@ -25,6 +26,7 @@ use super::tensors::{Part, Parts, Values};
 use super::weights::{Number, Weights};
 use super::{Options, read_json};
 use crate::error::{Error, Result};
+use crate::gguf::Gguf;
 use crate::json::Json;
 use crate::quantize::Mix;
 use crate::tensor::TensorType;
@@ -88,13 +90,22 @@ pub fn is_in(folder: &Path) -> bool {
     folder.join(CONFIG).is_file()
 }
 
+/// The files that an adapter in `folder` is made of.
+pub fn files_in(folder: &Path) -> [PathBuf; 2] {
+    [CONFIG, WEIGHTS].map(|name| folder.join(name))
+}
+
 impl Adapter {
-    /// Reads the adapter in `folder`, and decides what becomes of each tensor.
-    pub fn read(folder: &Path, options: &Options) -> Result<Adapter> {
+    /// Reads the adapter in `folder`, and decides what becomes of each tensor. The model that
+    /// it is for may be here as `file` already.
+    pub fn read(folder: &Path, options: &Options, file: Option<&Gguf>) -> Result<Adapter> {
         let config = read_json(&folder.join(CONFIG))?;
         check(&config)?;
-        let base = base_of(&config, options.base.as_deref())?;
-        let mut settings = Settings::for_adapter(&base)?;
+        let base = match file {
+            Some(file) => Config::of_file(file)?,
+            None => base_of(&config, options.base.as_deref())?,
+        };
+        let mut settings = Settings::of(base)?;
         let path = folder.join(WEIGHTS);
         if !path.is_file() {
             return Err(Error::invalid(format!(
@@ -152,29 +163,26 @@ fn check(config: &Json) -> Result<()> {
     Ok(())
 }
 
-/// The folder of the model that the adapter is for. Only its settings are needed.
-fn base_of(config: &Json, given: Option<&Path>) -> Result<PathBuf> {
-    if let Some(given) = given {
-        return match given.join("config.json").is_file() {
-            true => Ok(given.to_path_buf()),
-            false => Err(Error::invalid(format!(
-                "{} has no config.json of a model",
-                given.display()
-            ))),
-        };
-    }
+/// The settings of the model that the adapter is for. It is a GGUF file, or a folder with a
+/// `config.json`.
+fn base_of(config: &Json, given: Option<&Path>) -> Result<Config> {
     let name = config.get("base_model_name_or_path").and_then(Json::as_str);
     let name = name.filter(|name| !name.is_empty());
-    if let Some(folder) = name.map(PathBuf::from) {
-        if folder.join("config.json").is_file() {
-            return Ok(folder);
-        }
+    let has_settings = |folder: &Path| folder.join("config.json").is_file();
+    match (given, name.map(Path::new)) {
+        (Some(given), _) if given.is_file() => Config::of_file(&Gguf::open(given)?),
+        (Some(given), _) if !has_settings(given) => Err(Error::invalid(format!(
+            "{} has no config.json of a model",
+            given.display()
+        ))),
+        (Some(folder), _) => Config::read(folder),
+        (None, Some(folder)) if has_settings(folder) => Config::read(folder),
+        _ => Err(Error::invalid(format!(
+            "it is an adapter for {}. Give that model with --base: its GGUF file, or its folder, \
+             of which only config.json is needed",
+            name.unwrap_or("a model that it does not name")
+        ))),
     }
-    Err(Error::invalid(format!(
-        "it is an adapter for {}. Give the folder of that model with --base. Its config.json \
-         is enough",
-        name.unwrap_or("a model that it does not name")
-    )))
 }
 
 /// The tokens that turn the adapter on.

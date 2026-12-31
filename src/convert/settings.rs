@@ -56,7 +56,7 @@ const RERANK: &str = "<|im_start|>system\n\
 impl Settings {
     /// Reads the settings of the model in `folder`.
     pub fn read(folder: &Path) -> Result<Settings> {
-        let mut settings = Settings::for_adapter(folder)?;
+        let mut settings = Settings::of(Config::read(folder)?)?;
         let packed = settings.config.get("quantization_config");
         let method = packed.and_then(|packed| packed.get("quant_method")?.as_str());
         // The experts of gpt-oss stay as they are.
@@ -72,10 +72,9 @@ impl Settings {
         Ok(settings)
     }
 
-    /// Reads those of a model that an adapter is for. Only its `config.json` has to be
-    /// there, and its weights may be quantized.
-    pub fn for_adapter(folder: &Path) -> Result<Settings> {
-        let mut config = Config::read(folder)?;
+    /// The settings of a model by what its `config.json` says, or its GGUF file. That is all
+    /// an adapter for it needs.
+    pub fn of(mut config: Config) -> Result<Settings> {
         let family = Family::of(&config)?;
         config.complete(family.defaults());
         // The later Nemotrons list what each layer is.

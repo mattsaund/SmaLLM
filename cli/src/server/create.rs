@@ -273,9 +273,17 @@ impl Hub {
         if !given.adapter_sources.is_empty() {
             let adapter = bench.folder(ADAPTER, &name, &given.adapter_sources)?;
             let has_settings = |folder: &&PathBuf| folder.join("config.json").is_file();
-            let base = model.iter().chain([&adapter]).find(has_settings);
-            let base = base.ok_or(NEEDS_SETTINGS)?;
-            files.push(convert(&adapter, None, Some(base), bench, out)?);
+            let sent = model.iter().chain([&adapter]).find(has_settings);
+            // The file of the model says the same.
+            let base = match (sent, &base) {
+                (Some(folder), _) => folder.clone(),
+                (None, Some(base)) => models::find(&base.path.to_string_lossy())?.path,
+                (None, None) => {
+                    let first = given.weights.first().map(|(_, path)| path.clone());
+                    first.ok_or(NEEDS_SETTINGS)?
+                }
+            };
+            files.push(convert(&adapter, None, Some(&base), bench, out)?);
         }
         for (at, adapter) in files.into_iter().enumerate() {
             let target = models::adapter_of(folder, &name, count + at + 1);
@@ -828,6 +836,8 @@ impl<'c, C: Client> Listener<'c, C> {
 
 #[cfg(test)]
 mod tests {
+    use smallm::model::Model;
+
     use super::super::api::Server;
     use super::super::testing::{self, Asks, ask_hub as ask, files_in, folder};
     use super::*;
@@ -1172,8 +1182,8 @@ mod tests {
                         "base_model_name_or_path": "someone/small"}"#;
         let place = "base_model.model.model.layers.0.self_attn.v_proj";
         let weights = safetensors(&[
-            (&format!("{place}.lora_A.weight"), [2, 8]),
-            (&format!("{place}.lora_B.weight"), [8, 2]),
+            (&format!("{place}.lora_A.weight"), [2, 32]),
+            (&format!("{place}.lora_B.weight"), [32, 2]),
         ]);
         let create = |more: &str| {
             let (about, weights) = (send(&hub, about.as_bytes()), send(&hub, &weights));
@@ -1184,15 +1194,21 @@ mod tests {
             );
             ask(&hub, "POST /api/create", &body)
         };
-        // What it is for can only be seen from the settings of its model.
-        let (status, said) = create("");
-        assert!(status == 400 && said.contains("config.json"), "{said}");
+        // What it is for says the file of the model, or the settings that come with it.
+        let success = (200, r#"{"status":"success"}"#.to_string());
+        let path = folder.join("tuned.1.adapter.gguf");
+        assert_eq!(create(""), success);
+        let made = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
         let settings = send(&hub, SETTINGS.as_bytes());
         let more = format!(r#", "files": {{"config.json": "{settings}"}}"#);
-        assert_eq!(create(&more), (200, r#"{"status":"success"}"#.to_string()));
-        let made = Gguf::open(folder.join("tuned.1.adapter.gguf")).unwrap();
+        assert_eq!(create(&more), success);
+        assert!(fs::read(&path).unwrap() == made);
+        let made = Gguf::from_bytes(made).unwrap();
         assert_eq!(made.get_str("general.type"), Some("adapter"));
         assert_eq!(made.tensors().len(), 2);
+        let mut model = Model::from_bytes(testing::small_model()).unwrap();
+        model.adapt_from(made, 1.0).unwrap();
         assert!(files_in(&folder.join(UPLOADS)).is_empty());
         fs::remove_dir_all(&folder).unwrap();
     }

@@ -102,6 +102,7 @@ SmaLLM/
 │   │   ├── mod.rs           a new file from a folder, and the writing
 │   │   ├── family.rs        the families of models, and their usual settings
 │   │   ├── config.rs        reads config.json
+│   │   ├── known.rs         the same settings, from a GGUF file of the model
 │   │   ├── settings.rs      what the new file says about how to run the model
 │   │   ├── rope.rs          the part of that about positions
 │   │   ├── gemmas.rs        what is special about each Gemma

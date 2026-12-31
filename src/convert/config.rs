@@ -11,12 +11,12 @@ use crate::json::Json;
 /// a wrong number must not fill the memory.
 const MANY: usize = 1 << 16;
 
-/// The number of `what` that `config.json` says, unless no model has so many.
+/// The number of `what` that the settings of a model say, unless no model has so many.
 pub fn few(count: usize, what: &str) -> Result<usize> {
     match count <= MANY {
         true => Ok(count),
         false => Err(Error::format(format!(
-            "config.json says that the model has {count} {what}"
+            "its settings say that the model has {count} {what}"
         ))),
     }
 }

@@ -385,6 +385,10 @@ fn check_adapter(name: &str, before: &Gguf, after: &Gguf, adapter: &Gguf) -> usi
     changed
 }
 
+/// Models whose GGUF files say too little for an adapter. A Falcon-H1 has factors that are in
+/// its weights there.
+const SAY_TOO_LITTLE: [&str; 1] = ["Falcon-H1-tiny-Instruct"];
+
 /// What an adapter adds to a model with its new file is what becomes of the original
 /// matrices when it is added to those.
 #[test]
@@ -405,9 +409,13 @@ fn adapters_add_what_they_add_to_the_original() {
         let turned = if model.name == "gpt2-tiny" { ".c_" } else { "" };
         merge(&base, &adapter, turned, &|_| 0.0);
         let before = Gguf::from_bytes(converted(&base, "f32")).unwrap();
-        // The engine takes it.
-        if let Err(error) = Adapters::default().load(&before, &file, 1.0) {
-            panic!("{}: {error}", model.name);
+        // The engine takes it, and the folder, unless the model's file says too little.
+        for path in [&file, &adapter] {
+            let loaded = Adapters::default().load(&before, path, 1.0);
+            let may_fail = path == &adapter && SAY_TOO_LITTLE.contains(&model.name);
+            if let Err(error) = loaded {
+                assert!(may_fail, "{}: {error}", model.name);
+            }
         }
         merge(&base, &adapter, turned, &|_| 6.0 / samples::RANK as f32);
         let after = Gguf::from_bytes(converted(&base, "f32")).unwrap();
@@ -422,6 +430,45 @@ fn adapters_add_what_they_add_to_the_original() {
         std::fs::remove_dir_all(&adapter).unwrap();
     }
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A GGUF file of the model says what an adapter needs as well as its `config.json`.
+#[test]
+fn an_adapter_only_needs_the_file_of_its_model() {
+    let folder = folder("adapter-for-file");
+    let mut wrong = Vec::new();
+    for model in &MODELS {
+        let (base, adapter) = (folder.join(model.name), folder.join("adapter"));
+        std::fs::create_dir(&base).unwrap();
+        model.write(&base);
+        let with_table = WITH_TABLE.contains(&model.name);
+        model.write_adapter(&adapter, left_out(model.name), with_table);
+        let expected = converted_adapter(&adapter, &base, "auto");
+        let file = folder.join("model.gguf");
+        std::fs::write(&file, converted(&base, "auto")).unwrap();
+        let options = Options {
+            base: Some(file.clone()),
+            ..Options::default()
+        };
+        let got = Conversion::new(&adapter, &options);
+        let pool = ThreadPool::new(1);
+        let got = got.and_then(|got| {
+            let mut bytes = Vec::new();
+            got.write_to(&mut bytes, &pool, &mut |_| {})?;
+            Ok(bytes)
+        });
+        let refuses = SAY_TOO_LITTLE.contains(&model.name);
+        match got {
+            Ok(bytes) if bytes == expected && !refuses => {}
+            Err(_) if refuses => {}
+            Ok(_) => wrong.push(format!("{}: another file", model.name)),
+            Err(error) => wrong.push(format!("{}: {error}", model.name)),
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::remove_dir_all(&adapter).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The settings of an adapter say how much of it is added, and may do so for each matrix.

@@ -281,8 +281,9 @@ impl Model {
         }))
     }
 
-    /// Adds a LoRA adapter, a GGUF file made for this model, to what the
-    /// weights do. `scale` is how much of it, 1 being as it was trained.
+    /// Adds a LoRA adapter for this model to what the weights do: a GGUF file,
+    /// or a folder with the two files that Hugging Face's PEFT makes of one.
+    /// `scale` is how much of it, 1 being as it was trained.
     /// Several adapters add up. A conversation may have scales of its own
     /// ([`Session::set_adapters`]).
     pub fn load_adapter(&mut self, path: impl AsRef<Path>, scale: f32) -> Result<()> {

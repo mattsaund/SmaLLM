@@ -183,7 +183,8 @@ const char *smallm_last_error(void);
 smallm_model *smallm_model_load(const char *path);
 
 /*
- * Adds a LoRA adapter, a GGUF file made for this model, to what the model
+ * Adds a LoRA adapter for this model, a GGUF file or a folder with the two
+ * files that Hugging Face's PEFT library makes of one, to what the model
  * does. scale is how much of it, 1 being as it was trained. Several adapters
  * add up. Call it before making sessions: afterwards it fails. Returns 0, or
  * a negative status.

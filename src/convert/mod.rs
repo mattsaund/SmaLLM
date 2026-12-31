@@ -10,6 +10,7 @@
 //! |---|---|
 //! | `family.rs` | The families of models that are known, and their usual settings. |
 //! | `config.rs` | Reads `config.json`. |
+//! | `known.rs` | The same settings, from a GGUF file of the model. |
 //! | `settings.rs` | What a GGUF file says about how to run a model. |
 //! | `rope.rs` | The part of that on how a model tells positions apart. |
 //! | `gemmas.rs` | The same for every Gemma. |
@@ -41,6 +42,7 @@ mod facts;
 mod family;
 mod gemmas;
 mod hybrids;
+mod known;
 mod names;
 mod older;
 mod packed;
@@ -89,8 +91,8 @@ pub struct Options {
     /// How its vocabulary splits text into words, by the name that GGUF files have for
     /// it. It is only needed for a new one.
     pub splits_like: Option<String>,
-    /// For an adapter the folder of the model that it is for, if it is not where the adapter
-    /// says. The `config.json` in it is enough.
+    /// For an adapter the model that it is for, if it is not where the adapter says: its GGUF
+    /// file, or a folder in which there is its `config.json`.
     pub base: Option<PathBuf>,
 }
 
@@ -109,7 +111,8 @@ impl Conversion {
     /// each tensor. Nothing is written yet.
     pub fn new(folder: &Path, options: &Options) -> Result<Conversion> {
         if Conversion::is_adapter(folder) {
-            return Conversion::of_adapter(folder, options);
+            let adapter = Adapter::read(folder, options, None)?;
+            return Ok(Conversion::of_adapter(adapter, folder, options));
         }
         let mut settings = Settings::read(folder)?;
         let weights = Weights::open(folder)?;
@@ -169,8 +172,22 @@ impl Conversion {
         adapter::is_in(folder)
     }
 
-    fn of_adapter(folder: &Path, options: &Options) -> Result<Conversion> {
-        let adapter = Adapter::read(folder, options)?;
+    /// The two files of the adapter in `folder`: its settings and its weights.
+    pub fn files_of_adapter(folder: &Path) -> [PathBuf; 2] {
+        adapter::files_in(folder)
+    }
+
+    /// Makes the file of the adapter in `folder` for the model in `file`, in memory.
+    pub fn adapter_for(folder: &Path, file: &Gguf) -> Result<Gguf> {
+        let options = Options::default();
+        let adapter = Adapter::read(folder, &options, Some(file))?;
+        let adapter = Conversion::of_adapter(adapter, folder, &options);
+        let mut bytes = Vec::with_capacity(adapter.file_size() as usize);
+        adapter.write_to(&mut bytes, &ThreadPool::new(1), &mut |_| {})?;
+        Gguf::from_bytes(bytes)
+    }
+
+    fn of_adapter(adapter: Adapter, folder: &Path, options: &Options) -> Conversion {
         let about = About::read(folder, options.name.as_deref(), count(&adapter.parts));
         let mut facts = Facts::default();
         facts.set("general.architecture", adapter.architecture);
@@ -181,14 +198,14 @@ impl Conversion {
         let tokens = &adapter.invocation[..];
         facts.set("adapter.alora.invocation_tokens", tokens);
         facts.set("general.quantization_version", quantize::FORMATS_VERSION);
-        Ok(Conversion {
+        Conversion {
             weights: adapter.weights,
             parts: adapter.parts,
             facts,
             about,
             mix: adapter.mix,
             is_whole: true,
-        })
+        }
     }
 
     /// What the model is called.
