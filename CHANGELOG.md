@@ -45,6 +45,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a photo for LFM2-VL 450M in 1.9 in place of 2.8. The weights of a file in Q8_0 stay
   in bytes there, and what they are multiplied with gets 16 bits in place of floats.
   That loses far less than the 8 bits of the weights do.
+- **Several requests at once are answered faster**, most of all with small formats. A
+  row of weights is unpacked once for four of them now in every format, on ARM and x86,
+  where only the common ones had that. Four clients of Qwen3 0.6B on a Raspberry Pi 5
+  get 78 tokens/s together as Q4_K_M in place of 70, 67 as Q5_K_M in place of 54, and 60
+  as IQ1_M in place of 30. A single one gets 25 percent more from IQ1_M.
 - **Models in 16-bit floats generate faster on ARM boards**, by 13 to 17 percent on two
   threads of a Raspberry Pi 5 and 22 to 28 percent on the two fast cores of an A733.
 - **`smallm convert` makes a GGUF file of a model as Hugging Face has them**, a folder

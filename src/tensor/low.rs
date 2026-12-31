@@ -39,6 +39,7 @@ pub const fn signed(format: u8) -> bool {
 }
 
 /// The zero point of the formats that have one.
+#[cfg(target_arch = "x86_64")]
 pub const fn zero(format: u8) -> i32 {
     match format {
         Q3_K => 4,
@@ -56,8 +57,10 @@ pub const fn zero(format: u8) -> i32 {
 /// meets none of these formats does not hold them.
 #[derive(Clone, Copy)]
 pub(crate) struct Tables {
-    /// The eight weights of each grid code: magnitudes for IQ2, and unsigned
-    /// weights for IQ1, 0, 8 and 16 for -1, 0 and 1.
+    /// The eight weights of each grid code: magnitudes for IQ2. IQ1 has every code twice,
+    /// with weights one more than the grid's and with weights one less, because a stored bit
+    /// says which of the two a group has. They have [`zero`] added on x86, which multiplies
+    /// unsigned numbers.
     pub grid: *const u64,
     /// The eight signs that seven stored bits stand for, as [`SIGN`] has
     /// them.
@@ -85,8 +88,12 @@ pub(crate) fn tables<const F: u8>() -> Tables {
     static SIGNS: OnceLock<Box<[u64]>> = OnceLock::new();
     let grid = match F {
         IQ1_S | IQ1_M => Some(IQ1.get_or_init(|| {
-            let levels = IQ1S_LEVELS.map(|level| 8 * (level + 1) as u8);
-            written_out(&IQ1S_GRID, levels)
+            let zero = if cfg!(target_arch = "x86_64") { 9 } else { 0 };
+            let with = |more: i8| {
+                let levels = IQ1S_LEVELS.map(|level| (8 * level + more + zero) as u8);
+                written_out(&IQ1S_GRID, levels)
+            };
+            [with(1), with(-1)].concat().into_boxed_slice()
         })),
         IQ2_XXS => Some(XXS.get_or_init(|| written_out(&IQ2XXS_GRID, IQ2_LEVELS.map(|l| l as u8)))),
         IQ2_XS => Some(XS.get_or_init(|| written_out(&IQ2XS_GRID, IQ2_LEVELS.map(|l| l as u8)))),
@@ -280,20 +287,23 @@ pub(crate) unsafe fn places<const F: u8>(block: *const u8, run: usize) -> [usize
             IQ1_S => {
                 let at = 2 + 4 * run;
                 let high = short(34 + 2 * run) << 8;
+                // One bit for all four groups, the highest.
+                let half = high >> 12 & 0x800;
                 [
-                    byte(at) | high & 0x700,
-                    byte(at + 1) | high >> 3 & 0x700,
-                    byte(at + 2) | high >> 6 & 0x700,
-                    byte(at + 3) | high >> 9 & 0x700,
+                    byte(at) | half | high & 0x700,
+                    byte(at + 1) | half | high >> 3 & 0x700,
+                    byte(at + 2) | half | high >> 6 & 0x700,
+                    byte(at + 3) | half | high >> 9 & 0x700,
                 ]
             }
             _ => {
                 let (at, high) = (4 * run, short(32 + 2 * run) << 8);
+                // The bit of a group is above the three for its place.
                 [
-                    byte(at) | high & 0x700,
-                    byte(at + 1) | high >> 4 & 0x700,
-                    byte(at + 2) | high >> 8 & 0x700,
-                    byte(at + 3) | high >> 12 & 0x700,
+                    byte(at) | high & 0xf00,
+                    byte(at + 1) | high >> 4 & 0xf00,
+                    byte(at + 2) | high >> 8 & 0xf00,
+                    byte(at + 3) | high >> 12 & 0xf00,
                 ]
             }
         }
@@ -405,28 +415,5 @@ pub(crate) unsafe fn iq3_places<const F: u8>(
             _ => IQ3S_GRID.as_ptr(),
         };
         (places, grid)
-    }
-}
-
-/// What joins the weights of the four groups of a run of IQ1, a byte each: 2
-/// where the weights of a group are one more than the grid has them, and 0
-/// where they are one less.
-///
-/// # Safety
-///
-/// As for [`places`].
-#[inline(always)]
-pub(crate) unsafe fn ups<const F: u8>(block: *const u8, run: usize) -> u32 {
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        let short = |at: usize| (block.add(at) as *const u16).read_unaligned().to_le() as u32;
-        if F == IQ1_S {
-            let down = short(34 + 2 * run) >> 15;
-            return (1 - down) * 0x0202_0202;
-        }
-        // A set bit takes one off the weights of its group.
-        let bits = !short(32 + 2 * run);
-        let up = |bit: u32, place: u32| (bits >> bit & 1) << (place + 1);
-        up(3, 0) | up(7, 8) | up(11, 16) | up(15, 24)
     }
 }

@@ -583,8 +583,15 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] The same for rows of floats (F32, F16, BF16) and the 32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
       IQ4_NL, MXFP4), on x86 and NEON. Four vectors take 22 to 56 percent less time per weight and vector than
       four single calls on the i7-14700K, and 25 to 53 percent less on an A76, with the same results to the bit.
-- [ ] The same for Q5_K, the low-bit formats, IQ4_XS, NVFP4, the ternary ones, Q1_0 and Q2_0.
-- [ ] IQ1_M generation, 10 percent behind llama.cpp.
+- [x] The same for Q5_K, the low-bit formats, IQ4_XS, NVFP4, the ternary ones, Q1_0 and Q2_0 on NEON: four
+      vectors take 21 to 72 percent less time per weight and vector than four single calls on an A76, and TQ2_0,
+      which has nearly nothing to unpack, 5 percent less. Q4_K's got 18 percent faster, and for one vector Q4_K
+      takes 13 percent less time than before, Q5_K 19 and Q1_0 29.
+- [x] The same on x86: four vectors take 16 percent (NVFP4) to 60 percent (IQ3_S) less time than four single
+      calls on a slow core of the i7-14700K.
+- [ ] The same on RISC-V, once there is a board to measure it on.
+- [ ] IQ1_M generation on x86, 10 percent behind llama.cpp. A grid that has the bit for each group in it takes 26
+      percent off the kernel on a slow core of the i7-14700K and 39 on an A76. To measure with whole models.
 - [x] IQ3 on NEON, whose words were put together in general registers. Each grid word now loads straight into its
       lane, signs multiply by a table of ones, and a run's halves are summed before they are scaled. On an A76
       IQ3_S takes 367 picoseconds per weight (379 before) and IQ3_XXS 263 (272), IQ2_XXS 205 (218) and IQ1_S 207

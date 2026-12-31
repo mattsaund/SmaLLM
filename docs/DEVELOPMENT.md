@@ -415,6 +415,73 @@ All three models are Q4_K_M. No version got slower on this board. What came afte
 0.8.4 helps other work: encoders, models in 16-bit floats and long contexts (see the
 parts on them under "Raspberry Pi 5" below).
 
+### What instructions cost, and rows for several requests
+
+Vector instructions alone, on this board's two kinds of cores, measured on 2026-12-31.
+"Each cycle" is how many of them start in one, "then" the cycles until the next one can
+use the result. For those that add to a sum it is the time until the next one can add to
+the same sum.
+
+| Instruction | Cortex-A76: each cycle | then | Cortex-A55: each cycle | then |
+|---|---|---|---|---|
+| `sdot` | 2 | 1 | 1 | 1 |
+| `mla` of 32-bit numbers | 0.5 | 2 | 1 | 1 |
+| `smlal` to 32 bits | 1 | 1 | 1 | 1 |
+| `addp`, `add`, `and`, `bit`, `tbl`, `cmtst`, `zip1`, `ext` | 2 | 2 | 1 | 1 to 3 |
+| shifts, also `sli`, `sri`, `usra` and `uxtl` | 1 | 1 to 2 | 1 | 1 to 2 |
+| `movi` of zero | 3.7 | | 1 | |
+| `fmla` | 2 | 2 | 1 | 4 |
+| `scvtf`, `fcvtl` | 0.5 | 4 | 1 | 4 |
+| a load of 16 bytes | 2 | | 0.5 | |
+
+So clearing a register costs an A76 nothing but an A55 a whole instruction, shifts are
+to be avoided on the A76, and an A55 spends more than a third of a row kernel's time on
+loads.
+
+The row kernels were gone through with that. Picoseconds for each weight in the
+nearest cache, one vector at a time, and for each weight and vector with four of them:
+
+| Format | A76, one: before | now | A76, four: before | now | A55, one: before | now | A55, four: before | now |
+|---|---|---|---|---|---|---|---|---|
+| Q4_K | 86 | 75 | 60 | 49 | 389 | 320 | 248 | 222 |
+| Q5_K | 123 | 100 | 123 | 63 | 470 | 383 | 470 | 264 |
+| IQ4_XS | 89 | 89 | 89 | 63 | 383 | 383 | 383 | 230 |
+| Q3_K | 165 | 165 | 165 | 71 | 650 | 650 | 650 | 295 |
+| IQ3_S | 371 | 371 | 371 | 120 | 1119 | 1119 | 1119 | 418 |
+| IQ2_XXS | 202 | 202 | 202 | 76 | 696 | 697 | 696 | 279 |
+| IQ1_M | 298 | 181 | 298 | 82 | 885 | 628 | 885 | 303 |
+| Q1_0 | 118 | 84 | 118 | 50 | 417 | 365 | 417 | 232 |
+
+- **Every format has a kernel for four vectors now**, which unpacks a row once for
+  several requests or guesses. Where there was none before, four at once are 1.3 to 3.6
+  times as fast as one after the other on the A76, and 1.2 to 2.9 times on the A55. Only
+  TQ2_0 gains less on the A76 (1.06), since it has nearly nothing to unpack.
+- **Q4_K and Q5_K** read their scales and minimums with table lookups, and add four
+  sub-blocks across their lanes before the one multiplication that scales them. One
+  running sum for all sub-blocks, with fewer instructions, was slower: 83 picoseconds
+  on the Raspberry Pi's A76, 62 now and 71 before. Each step waited for the last one.
+- **Q5_K's fifth bits** take one comparison and one instruction that joins them with
+  a nibble. The weights are 16 too small that way, which comes off through the sums
+  of the activations.
+- **IQ1's grid** holds every group of eight weights twice, with the bit that adds one
+  to all of them or takes one off. Before, that bit was spread over eight bytes and
+  added for each group.
+
+Whole models on the Raspberry Pi 5: four clients of a server, each with 128 tokens of
+Qwen3 0.6B to come, in tokens per second for all four together. The better of two runs.
+
+| Format | Before | Now | llama-server b13642 |
+|---|---|---|---|
+| Q4_K_M | 69.8 | 78.2 | 69.0 |
+| Q5_K_M | 54.0 | 67.1 | 68.1 |
+| IQ4_XS | 61.4 | 68.0 | 64.1 |
+| IQ2_M | 29.6 | 58.3 | 30.3 |
+| IQ1_M | 30.1 | 59.9 | 33.5 |
+
+A single stream gains where the kernels for one vector do: IQ1_M generates 31.6 tokens
+per second in place of 25.2 (llama.cpp 26.2), and Q5_K_M 27.5 in place of 26.2 on two
+threads. The other formats stay as they were.
+
 ## Second board: Raspberry Pi 5
 
 Raspberry Pi 5 with 8 GB: four Cortex-A76 cores at 2.4 GHz with the dot
@@ -801,10 +868,8 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   A733's two A76 cores (41.5 against 44.5 tokens per second; it was 3.6
   times slower), and 2 to 8 percent on all eight. See "After the NEON work"
   above for what is left.
-- **Row kernels for four vectors** exist for floats, Q4_K, Q6_K and the
-  32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4). The
-  other formats unpack a row once per vector when several requests run
-  together.
+- **Row kernels for four vectors** exist for every format on ARM and x86. RISC-V has
+  none, so a row is unpacked once per vector there when several requests run together.
 - **32-bit ARM**, LoongArch and POWER run portable code only.
 - **RISC-V's vectors** have no kernels for the low-bit formats' own layouts:
   those are decoded by portable code, and multiplied with vectors.
