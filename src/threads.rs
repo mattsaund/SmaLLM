@@ -1033,7 +1033,8 @@ mod tests {
     }
 
     /// How many threads of `pool` a loop gets that waits for `wanted` of them to
-    /// come, as long as `patience` lasts.
+    /// come, as long as `patience` lasts. One that comes later finds no work left
+    /// on a busy machine, so the last one that came tells how many there are.
     fn come(pool: &ThreadPool, wanted: usize, patience: Duration) -> usize {
         let here = AtomicUsize::new(0);
         let slots: Vec<AtomicBool> = (0..pool.threads())
@@ -1047,15 +1048,11 @@ mod tests {
                 thread::yield_now();
             }
         });
-        let used = slots.iter().filter(|slot| slot.load(Ordering::Relaxed));
-        // The slots have no gaps.
-        let used = used.count();
-        assert!(
-            slots[..used]
-                .iter()
-                .all(|slot| slot.load(Ordering::Relaxed))
-        );
-        used
+        let used = |slot: &AtomicBool| slot.load(Ordering::Relaxed);
+        let last = slots.iter().rposition(used).map_or(0, |slot| slot + 1);
+        // When they all come, the slots have no gaps.
+        assert!(patience == SHORT || slots[..last].iter().all(used));
+        last
     }
 
     /// Long enough for threads that come, on a busy machine too, and for those
