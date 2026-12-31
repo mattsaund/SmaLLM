@@ -219,6 +219,12 @@ impl Default for SamplerConfig {
 }
 
 impl SamplerConfig {
+    /// Leaves these tokens no chance.
+    pub fn ban(&mut self, tokens: &[u32]) {
+        let never = tokens.iter().map(|&token| (token, f32::NEG_INFINITY));
+        self.logit_bias.extend(never);
+    }
+
     /// The defaults, with the sampling settings a model file recommends
     /// (`general.sampling.*`) put over them, as llama.cpp reads them. A
     /// caller's own settings then go over these.

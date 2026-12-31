@@ -141,7 +141,7 @@ A control vector for the model, a GGUF file, or file:scale
 When the context is full: 'middle' keeps the start and drops the oldest after it, 'slide' drops the oldest, 'stop' ends the answer (default: middle)
 .TP
 \fB\-\-keep\fR \fIvalue\fR
-Tokens at the start that 'middle' keeps (default: the system prompt and first question)
+Tokens at the start that 'middle' keeps, \-1 for the whole prompt (default: the system prompt and first question)
 .TP
 \fB\-\-temp\fR \fIvalue\fR
 Randomness, 0 for none (default: the model's, else 0.8)
@@ -214,6 +214,9 @@ The sampling steps in the order to take them, with ';' between (default: penalti
 .TP
 \fB\-\-logit\-bias\fR \fIvalue\fR
 Add to a token's logit, as TOKEN+BIAS or TOKEN\-BIAS (\-inf bans it). Repeatable
+.TP
+\fB\-\-ignore\-eos\fR
+Go on where the model would end its answer, up to \-\-max\-tokens
 .TP
 \fB\-\-frequency\-penalty\fR \fIvalue\fR
 Lower a token's score for each recent use (default: 0)
@@ -323,6 +326,9 @@ Stop an answer after this many tokens where the request does not say (default: n
 \fB\-\-parallel\fR \fIvalue\fR
 Requests answered at once, each in a context of its own (default: 4, and contexts not in use are shared)
 .TP
+\fB\-\-models\-dir\fR \fIvalue\fR
+The folder of the models to serve, in which one may have a folder to itself, and which downloads go to (default: that of 'smallm pull')
+.TP
 \fB\-\-models\-max\fR \fIvalue\fR
 Models that stay loaded at once, when several are served (default: 2)
 .TP
@@ -402,7 +408,7 @@ A control vector for the model, a GGUF file, or file:scale
 When the context is full: 'middle' keeps the start and drops the oldest after it, 'slide' drops the oldest, 'stop' ends the answer (default: middle)
 .TP
 \fB\-\-keep\fR \fIvalue\fR
-Tokens at the start that 'middle' keeps (default: the system prompt and first question)
+Tokens at the start that 'middle' keeps, \-1 for the whole prompt (default: the system prompt and first question)
 .TP
 \fB\-\-template\fR \fIvalue\fR
 A built\-in chat format instead of the model's own template: chatml, llama3, llama2, mistral, gemma, gemma4, granite, phi3, phi4\-mini, zephyr, deepseek, deepseek2, kimi, harmony, inkling, rwkv\-world
@@ -496,6 +502,9 @@ The sampling steps in the order to take them, with ';' between (default: penalti
 .TP
 \fB\-\-logit\-bias\fR \fIvalue\fR
 Add to a token's logit, as TOKEN+BIAS or TOKEN\-BIAS (\-inf bans it). Repeatable
+.TP
+\fB\-\-ignore\-eos\fR
+Go on where the model would end its answer, up to \-\-max\-tokens
 .TP
 \fB\-\-frequency\-penalty\fR \fIvalue\fR
 Lower a token's score for each recent use (default: 0)
@@ -610,7 +619,7 @@ A control vector for the model, a GGUF file, or file:scale
 When the context is full: 'middle' keeps the start and drops the oldest after it, 'slide' drops the oldest, 'stop' ends the answer (default: middle)
 .TP
 \fB\-\-keep\fR \fIvalue\fR
-Tokens at the start that 'middle' keeps (default: the system prompt and first question)
+Tokens at the start that 'middle' keeps, \-1 for the whole prompt (default: the system prompt and first question)
 .TP
 \fB\-\-template\fR \fIvalue\fR
 A built\-in chat format instead of the model's own template: chatml, llama3, llama2, mistral, gemma, gemma4, granite, phi3, phi4\-mini, zephyr, deepseek, deepseek2, kimi, harmony, inkling, rwkv\-world
@@ -704,6 +713,9 @@ The sampling steps in the order to take them, with ';' between (default: penalti
 .TP
 \fB\-\-logit\-bias\fR \fIvalue\fR
 Add to a token's logit, as TOKEN+BIAS or TOKEN\-BIAS (\-inf bans it). Repeatable
+.TP
+\fB\-\-ignore\-eos\fR
+Go on where the model would end its answer, up to \-\-max\-tokens
 .TP
 \fB\-\-frequency\-penalty\fR \fIvalue\fR
 Lower a token's score for each recent use (default: 0)

@@ -99,6 +99,8 @@ pub struct Server {
     /// The most tokens of an answer where the request does not say, from
     /// `--max-tokens`.
     pub max_tokens: Option<usize>,
+    /// Whether answers go on where the model would end them, from `--ignore-eos`.
+    pub ignore_end: bool,
     /// Tokens to guess ahead, from `--draft-max`.
     pub guess: Option<usize>,
     /// Whether the model reads what is after a gap in code before what is
@@ -119,6 +121,7 @@ impl Server {
             model,
             seed: None,
             max_tokens: None,
+            ignore_end: false,
             guess: None,
             suffix_first: false,
             reasoning_budget: None,
@@ -302,6 +305,7 @@ impl Server {
             sampler: SamplerConfig::default(),
             seed: None,
             max_tokens: None,
+            ignore_end: false,
             guess: None,
             suffix_first: false,
             reasoning_budget: None,
@@ -655,10 +659,10 @@ impl Server {
     /// Gives a request the server's choices where it has none of its own, once
     /// its prompt is known, which has `len` tokens.
     pub(super) fn settle(&self, job: &mut Job, pool: &Pool, len: usize) -> Result<(), String> {
-        if job.ignore_end {
-            let ends = self.model.tokenizer().end_tokens().iter();
-            let never = ends.map(|&token| (token, f32::NEG_INFINITY));
-            job.options.sampler.logit_bias.extend(never);
+        let ignores_end = *job.ignore_end.get_or_insert(self.ignore_end);
+        if ignores_end {
+            let ends = self.model.tokenizer().end_tokens();
+            job.options.sampler.ban(ends);
         }
         // A model that never ends its answer would keep a context for good.
         if job.options.max_tokens == 0 {

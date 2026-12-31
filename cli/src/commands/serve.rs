@@ -21,7 +21,7 @@ use super::speak::{
 };
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
-    context_option, describe, load_model, overflow_options, sampler_config, session_config,
+    context_option, describe, load_model, overflow_options, sampler_settings, session_config,
 };
 use crate::args::{self, Args, Spec, switch, value};
 use crate::failure::{AGAIN, Failure};
@@ -45,7 +45,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 22] = [
+const SPECS: [Spec; 23] = [
     value(
         "host",
         None,
@@ -82,6 +82,12 @@ const SPECS: [Spec; 22] = [
         "parallel",
         None,
         "Requests answered at once, each in a context of its own (default: 4, and contexts not in use are shared)",
+    ),
+    value(
+        "models-dir",
+        None,
+        "The folder of the models to serve, in which one may have a folder to itself, and which \
+         downloads go to (default: that of 'smallm pull')",
     ),
     value(
         "models-max",
@@ -183,6 +189,15 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
             format!("--unload-after is a number of seconds, or a time such as 10m, not '{time}'")
         })?,
     };
+
+    if let Some(dir) = args.get("models-dir") {
+        let dir = PathBuf::from(dir);
+        if !dir.is_dir() {
+            let message = format!("--models-dir: there is no folder {}", dir.display());
+            return Err(Failure::never(message));
+        }
+        models::choose_dir(dir);
+    }
 
     // Clients name the model in requests. The file name is what people know
     // it by.
@@ -451,7 +466,8 @@ pub fn open_model(
         None => outetts(args, model, &path)?,
     };
     (server.overflow, server.keep) = overflow_options(args)?;
-    server.sampler = sampler_config(args, model)?;
+    server.sampler = sampler_settings(args, model)?;
+    server.ignore_end = args.has("ignore-eos");
     server.seed = args.count("seed")?;
     server.max_tokens = args.count("max-tokens")?.filter(|most| *most > 0);
     server.guess = super::guess_option(args)?;
@@ -759,5 +775,18 @@ mod tests {
         assert!(args.has("no-mmproj"));
         assert!(session_config(&args).is_ok());
         assert_eq!(parallel(&parse(&["-np", "-1"])), Ok(None));
+        let args = parse(&[
+            "--models-dir",
+            "models",
+            "--sleep-idle-seconds",
+            "600",
+            "--ignore-eos",
+            "--keep",
+            "-1",
+        ]);
+        assert_eq!(args.get("models-dir"), Some("models"));
+        assert_eq!(args.get("unload-after"), Some("600"));
+        assert!(args.has("ignore-eos"));
+        assert_eq!(overflow_options(&args).unwrap().1, Some(usize::MAX));
     }
 }

@@ -120,7 +120,8 @@ pub const CONTEXT_SPECS: [Spec; 2] = [
     value(
         "keep",
         None,
-        "Tokens at the start that 'middle' keeps (default: the system prompt and first question)",
+        "Tokens at the start that 'middle' keeps, -1 for the whole prompt (default: the system \
+         prompt and first question)",
     ),
 ];
 
@@ -209,12 +210,15 @@ pub fn overflow_options(args: &Args) -> Result<(Overflow, Option<usize>), String
             format!("--overflow is one of {}, not '{name}'", names.join(", "))
         })?,
     };
-    Ok((overflow, args.number("keep")?))
+    // Below zero stands for the whole prompt, as in llama.cpp.
+    let keep: Option<i64> = args.number("keep")?;
+    let keep = keep.map(|tokens| usize::try_from(tokens).unwrap_or(usize::MAX));
+    Ok((overflow, keep))
 }
 
 /// Sampling options. Where the model file recommends a setting, that is the
 /// default, else the built-in one in parentheses.
-pub const SAMPLER_SPECS: [Spec; 27] = [
+pub const SAMPLER_SPECS: [Spec; 28] = [
     value(
         "temp",
         None,
@@ -336,6 +340,11 @@ pub const SAMPLER_SPECS: [Spec; 27] = [
         "logit-bias",
         None,
         "Add to a token's logit, as TOKEN+BIAS or TOKEN-BIAS (-inf bans it). Repeatable",
+    ),
+    switch(
+        "ignore-eos",
+        None,
+        "Go on where the model would end its answer, up to --max-tokens",
     ),
     value(
         "frequency-penalty",
@@ -626,10 +635,20 @@ pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
     })
 }
 
-/// Reads the sampling options. A setting not given on the command line or
-/// in the settings file takes the value the model file recommends, if any,
-/// else the built-in default. Without a seed, each run draws its own.
+/// Reads the sampling options for answers to the command line.
 pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, String> {
+    let mut config = sampler_settings(args, model)?;
+    if args.has("ignore-eos") {
+        config.ban(model.tokenizer().end_tokens());
+    }
+    Ok(config)
+}
+
+/// Reads the sampling options but for `--ignore-eos`, which a request may have another word
+/// on. A setting not given on the command line or in the settings file takes the value the
+/// model file recommends, if any, else the built-in default. Without a seed, each run draws
+/// its own.
+pub fn sampler_settings(args: &Args, model: &Model) -> Result<SamplerConfig, String> {
     let defaults = SamplerConfig::from_model_file(model.gguf());
     let clock_seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -669,6 +669,9 @@ goes on where it was. The model answers to the name that it was asked for by, an
 of its file. A copy shares its space on the drive with the original. Only programs on the
 same machine may do all this, or those that have the key of `--api-key`. With `--manage`
 everyone may, which a server in a container needs, since its clients come from outside.
+`--models-dir` names another folder of models. One may have a folder to itself in there,
+as llama.cpp's server wants it for a model with encoders or in several files, and has its
+name then.
 
 **Models that nobody uses.** A model stays loaded until another one takes its place. With
 `--unload-after 10m` it also goes when nobody has used it for ten minutes, and the next

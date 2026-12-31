@@ -15,7 +15,7 @@
 //! in somebody's browser never may.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smallm::json::Json;
@@ -161,15 +161,15 @@ impl Hub {
         let (Some(source), Some(name)) = both else {
             return refuse(out, 400, "the request needs a source and a destination");
         };
-        let path = match self.own_path_of(source) {
-            Ok(path) => path,
+        let (dir, path) = match self.own_path_of(source) {
+            Ok(both) => both,
             Err((status, message)) => return refuse(out, status, &message),
         };
         let Some(name) = file_name(name) else {
             let message = "a model's name has letters, digits and - _ . in it";
             return refuse(out, 400, message);
         };
-        let copied = models::copy(&path, &name);
+        let copied = models::copy(dir, &path, &name);
         self.look_again();
         match copied {
             Ok(_) => send_json(out, 200, &status("success")),
@@ -182,13 +182,13 @@ impl Hub {
         let Some(name) = named(body, &["model", "name"]) else {
             return refuse(out, 400, "the request has no model");
         };
-        let path = match self.own_path_of(name) {
-            Ok(path) => path,
+        let (dir, path) = match self.own_path_of(name) {
+            Ok(both) => both,
             Err((status, message)) => return refuse(out, status, &message),
         };
         // Not every system deletes a file that is in use.
         self.forget(&path);
-        let deleted = models::delete(&path);
+        let deleted = models::delete(dir, &path);
         self.look_again();
         match deleted {
             Ok(()) => {
@@ -199,15 +199,15 @@ impl Hub {
         }
     }
 
-    /// The file of the model `name` in the folder of this server. It takes the whole name,
-    /// as there may be others that begin like it.
-    fn own_path_of(&self, name: &str) -> Result<PathBuf, (u16, String)> {
-        if self.folder().is_none() {
+    /// The folder of this server, and the file of the model `name` in it. It takes the
+    /// whole name, as there may be others that begin like it.
+    fn own_path_of(&self, name: &str) -> Result<(&Path, PathBuf), (u16, String)> {
+        let Some(folder) = self.folder() else {
             let message = "this server was started for certain models, and keeps those";
             return Err((400, message.to_string()));
-        }
+        };
         let missing = || (404, format!("model '{name}' not found"));
-        self.path_of(name, false).ok_or_else(missing)
+        Ok((folder, self.path_of(name, false).ok_or_else(missing)?))
     }
 }
 
@@ -258,8 +258,6 @@ fn received(sha256: Option<&str>, size: u64, here: u64) -> Json {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::super::hub::Open;
     use super::*;
 

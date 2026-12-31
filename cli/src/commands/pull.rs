@@ -909,9 +909,10 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
         .positional(0)
         .ok_or("which model? Usage: smallm rm <model>")?;
     // Only downloaded models are removed, never an arbitrary path.
-    let path = models::resolve_in(&models::models_dir(), name)?;
+    let dir = models::models_dir();
+    let path = models::resolve_in(&dir, name)?;
     // Its encoder of images goes with it.
-    let files = models::all_files(&path);
+    let files = models::all_files(&dir, &path);
     // Ask first, as uninstall does. Without a terminal to ask on, only
     // --yes deletes.
     if !args.has("yes") {
@@ -937,7 +938,7 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
             return Ok(());
         }
     }
-    models::delete(&path)?;
+    models::delete(&dir, &path)?;
     println!(
         "removed {}",
         path.file_name()

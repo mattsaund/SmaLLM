@@ -209,7 +209,7 @@ impl Server {
             ("max_tokens", most.clone()),
             ("n_predict", most),
             ("n_keep", options.keep.map_or(count(0), count)),
-            ("ignore_eos", Json::Bool(job.ignore_end)),
+            ("ignore_eos", Json::Bool(job.ignore_end == Some(true))),
             ("stream", Json::Bool(job.stream)),
             ("logit_bias", Json::Array(biases.collect())),
             ("n_probs", count(options.probabilities.unwrap_or(0))),

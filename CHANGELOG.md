@@ -137,6 +137,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - `smallm serve` has a name for its model (`--alias`), several keys (`--api-key a,b` and
   `--api-key-file`), a limit for answers to requests without one (`--max-tokens`) and
   `--no-mmproj`. `-c 0` is all of the context that a model was trained with.
+- `smallm serve --models-dir` serves the models of another folder, where one may have a
+  folder to itself, as llama.cpp's server wants it. All other commands find such models
+  too. `--ignore-eos` goes on where a model would end its answer, and `--keep -1` keeps
+  the whole prompt when the context is full.
 - `smallm run` takes its prompt after `-p` too, as llama.cpp's programs do, and `-e`
   reads `\n` in it as the end of a line.
 - One model that loads no longer keeps a server of several from answering for the

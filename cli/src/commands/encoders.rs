@@ -49,8 +49,8 @@ fn find_by(path: &Path, fits: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
         return Some(own);
     }
     let folder = folder_of(path);
-    let is_alone = models::list(folder).len() == 1;
-    let files = encoder_files(folder);
+    let is_alone = models::in_folder(folder).len() == 1;
+    let files = models::encoder_files(folder);
     let names: Vec<String> = files.iter().map(|file| name_of(file)).collect();
     let order = by_name(&name_of(path), &names, is_alone);
     let mut files = order.into_iter().map(|at| &files[at]);
@@ -67,17 +67,6 @@ fn name_of(path: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
-}
-
-/// The mmproj files in `folder`, by name.
-fn encoder_files(folder: &Path) -> Vec<PathBuf> {
-    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    let mut files: Vec<PathBuf> = entries
-        .map(|entry| entry.path())
-        .filter(|file| models::is_encoder_file(&name_of(file)) && file.is_file())
-        .collect();
-    files.sort();
-    files
 }
 
 /// Which of the `files` may be the encoders of `model`, by their names, the
@@ -277,7 +266,7 @@ pub fn path(
         None if needed => {
             let kind_name = kind.name();
             // One that would fit has the name of another model.
-            let mut files = encoder_files(folder_of(&beside)).into_iter();
+            let mut files = models::encoder_files(folder_of(&beside)).into_iter();
             Err(match files.find(|file| fits(file, model, kind)) {
                 Some(file) => format!(
                     "no encoder of {kind_name}s with the name of the model was found next to it. \

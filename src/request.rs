@@ -165,8 +165,9 @@ pub struct Job {
     pub count: usize,
     /// Send the prompt back before the answer, as plain completions can ask.
     pub echo: bool,
-    /// Go on when the model ends its answer, up to the limit.
-    pub ignore_end: bool,
+    /// Whether to go on when the model ends its answer, up to the limit. `None` leaves it
+    /// to the server.
+    pub ignore_end: Option<bool>,
     /// The context to use, out of those that a server keeps.
     pub slot: Option<usize>,
     /// How much of some of the model's LoRA adapters is added, over the
@@ -703,7 +704,7 @@ impl Job {
             options,
             count,
             echo: kind == Kind::Text && flag("echo"),
-            ignore_end: flag("ignore_eos"),
+            ignore_end: body.get("ignore_eos").and_then(Json::as_bool),
             slot: whole("id_slot"),
             lora: match body.get("lora") {
                 None | Some(Json::Null) => Vec::new(),
@@ -1750,7 +1751,7 @@ mod tests {
                 .remove(0)
         };
         let job = read("");
-        assert_eq!((job.slot, job.keep, job.ignore_end), (None, None, false));
+        assert_eq!((job.slot, job.keep, job.ignore_end), (None, None, None));
         let options = job.options;
         assert!(!options.fresh && !options.ids && !options.prompt_only);
         assert_eq!((options.indent, options.time_limit), (0, None));
@@ -1761,7 +1762,7 @@ mod tests {
         );
         assert_eq!(
             (job.slot, job.keep, job.ignore_end),
-            (Some(2), Some(5), true)
+            (Some(2), Some(5), Some(true))
         );
         let options = job.options;
         assert!(options.fresh && options.ids);

@@ -1,16 +1,28 @@
 //! Where downloaded models live, and how a model name becomes a file.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use smallm::gguf::{Part, parts};
 
 use crate::commands::pull;
 
+/// The folder that the command line chose.
+static CHOSEN: OnceLock<PathBuf> = OnceLock::new();
+
+/// Has `dir` be the folder for models until the program ends.
+pub fn choose_dir(dir: PathBuf) {
+    let _ = CHOSEN.set(dir);
+}
+
 /// The folder downloaded models are kept in.
 ///
-/// `SMALLM_MODELS`, then the `models` setting, override the default, which
-/// follows each system's convention for application data.
+/// `--models-dir`, `SMALLM_MODELS`, then the `models` setting, override the
+/// default, which follows each system's convention for application data.
 pub fn models_dir() -> PathBuf {
+    if let Some(dir) = CHOSEN.get() {
+        return dir.clone();
+    }
     if let Some(dir) = std::env::var_os("SMALLM_MODELS").filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
@@ -45,7 +57,8 @@ pub fn default_models_dir() -> PathBuf {
 /// One downloaded model.
 pub struct Entry {
     /// The file name without its `.gguf` extension, and without the number
-    /// of a part when the model is in several files.
+    /// of a part when the model is in several files. A model that has a folder
+    /// to itself is called like that.
     pub name: String,
     /// The file, or the first of several.
     pub path: PathBuf,
@@ -81,16 +94,40 @@ pub fn files(path: &Path) -> Vec<PathBuf> {
     parts(path).unwrap_or_else(|| vec![path.to_path_buf()])
 }
 
-/// The files of the model at `path`, and that of its encoders if it is beside it.
-pub fn all_files(path: &Path) -> Vec<PathBuf> {
+/// The files of the model at `path`, and those of its encoders. A model that has a
+/// folder in `dir` to itself has all encoders that are in there.
+pub fn all_files(dir: &Path, path: &Path) -> Vec<PathBuf> {
     let mut all = files(path);
-    all.extend(Some(encoders_beside(path)).filter(|file| file.is_file()));
+    match own_folder(dir, path) {
+        Some(folder) => all.extend(encoder_files(&folder)),
+        None => all.extend(Some(encoders_beside(path)).filter(|file| file.is_file())),
+    }
     all
 }
 
-/// Deletes the model at `path` with its encoders.
-pub fn delete(path: &Path) -> Result<(), String> {
-    for file in all_files(path) {
+/// The folder in `dir` that the model at `path` has to itself, if it has one.
+fn own_folder(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let folder = path.parent().filter(|folder| *folder != dir)?;
+    (in_folder(folder).len() == 1).then(|| folder.to_path_buf())
+}
+
+/// The mmproj files in `folder`, by name.
+pub fn encoder_files(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let is_one = |file: &PathBuf| {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        is_encoder_file(&name) && file.is_file()
+    };
+    let mut files: Vec<PathBuf> = entries.map(|entry| entry.path()).filter(is_one).collect();
+    files.sort();
+    files
+}
+
+/// Deletes the model at `path` with its encoders, and the folder in `dir` that it had to
+/// itself unless something else is in there.
+pub fn delete(dir: &Path, path: &Path) -> Result<(), String> {
+    let folder = own_folder(dir, path);
+    for file in all_files(dir, path) {
         match std::fs::remove_file(&file) {
             // A download that was cut off has fewer.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -99,19 +136,37 @@ pub fn delete(path: &Path) -> Result<(), String> {
             }
         }
     }
+    // This only deletes one that is empty.
+    let _ = folder.map(std::fs::remove_dir);
     Ok(())
 }
 
-/// Gives the model at `path` a second name in its folder, and its encoders with it. Both
-/// share the space on the drive where the file system can do that. Returns the new file.
-pub fn copy(path: &Path, name: &str) -> Result<PathBuf, String> {
+/// Gives the model at `path` a second name in `dir`, and its encoders with it. Both share
+/// the space on the drive where the file system can do that. Returns the new file.
+///
+/// The copy of a model that has a folder to itself gets one as well, since that has its name.
+pub fn copy(dir: &Path, path: &Path, name: &str) -> Result<PathBuf, String> {
+    if list(dir).iter().any(|model| model.name == name) {
+        return Err(format!("there is a model named {name} already"));
+    }
+    if own_folder(dir, path).is_some() {
+        let folder = dir.join(name);
+        let into = |file: PathBuf| (folder.join(file.file_name().unwrap_or_default()), file);
+        let new = folder.join(path.file_name().unwrap_or_default());
+        std::fs::create_dir(&folder)
+            .map_err(|error| format!("could not make {}: {error}", folder.display()))?;
+        let pairs: Vec<_> = all_files(dir, path).into_iter().map(into).collect();
+        return share(&pairs).map(|()| new).inspect_err(|_| {
+            let _ = std::fs::remove_dir(&folder);
+        });
+    }
     let named = |file: &Path| {
         let old = file.file_name().unwrap_or_default().to_string_lossy();
         let new = match Part::parse(&old) {
             Some(part) => format!("{name}{}", &old[part.name.len()..]),
             None => format!("{name}.gguf"),
         };
-        path.with_file_name(new)
+        dir.join(new)
     };
     let new = named(path);
     let mut pairs: Vec<(PathBuf, PathBuf)> = files(path)
@@ -122,12 +177,12 @@ pub fn copy(path: &Path, name: &str) -> Result<PathBuf, String> {
     if encoders.is_file() {
         pairs.push((encoders_beside(&new), encoders));
     }
-    if list(path.parent().unwrap_or(Path::new(".")))
-        .iter()
-        .any(|model| model.name == name)
-    {
-        return Err(format!("there is a model named {name} already"));
-    }
+    share(&pairs).map(|()| new)
+}
+
+/// Gives files a second name each, of pairs of the new and the old one: all of them, or
+/// none if there is an error.
+fn share(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     for (at, (to, from)) in pairs.iter().enumerate() {
         let linked = std::fs::hard_link(from, to);
         if let Err(error) = linked.or_else(|_| std::fs::copy(from, to).map(drop)) {
@@ -138,11 +193,34 @@ pub fn copy(path: &Path, name: &str) -> Result<PathBuf, String> {
             return Err(format!("could not write {}: {error}", to.display()));
         }
     }
-    Ok(new)
+    Ok(())
 }
 
-/// The models in `dir`, sorted by name.
+/// The models in `dir` and in the folders in it, sorted by name.
+///
+/// llama.cpp's server wants a model with encoders or in several files in a folder of its
+/// own there, and calls it like that. Where a folder has several models, each is called
+/// like its file.
 pub fn list(dir: &Path) -> Vec<Entry> {
+    let mut models = in_folder(dir);
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for folder in entries.map(|entry| entry.path()) {
+        let name = folder.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with('.') || !folder.is_dir() {
+            continue;
+        }
+        let mut own = in_folder(&folder);
+        if let [only] = &mut own[..] {
+            only.name = name.into_owned();
+        }
+        models.extend(own);
+    }
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    models
+}
+
+/// The models whose files are in `dir` itself, sorted by name.
+pub fn in_folder(dir: &Path) -> Vec<Entry> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -309,6 +387,56 @@ mod tests {
             assert!(path.ends_with("big-Q4_0-00001-of-00003.gguf"), "{name}");
             assert_eq!(files(&path).len(), 3);
         }
+    }
+
+    #[test]
+    fn a_model_may_have_a_folder_to_itself() {
+        let dir = TempDir::new("folders");
+        for folder in ["sees", "parts", "many", "none", ".hidden"] {
+            std::fs::create_dir(dir.0.join(folder)).unwrap();
+        }
+        for (name, bytes) in [
+            ("top.gguf", 1),
+            ("sees/gemma-Q4_0.gguf", 10),
+            ("sees/mmproj-F16.gguf", 3),
+            ("parts/x-00001-of-00002.gguf", 1),
+            ("parts/x-00002-of-00002.gguf", 2),
+            ("many/a.gguf", 1),
+            ("many/b.gguf", 1),
+            ("none/notes.txt", 1),
+            (".hidden/c.gguf", 1),
+        ] {
+            dir.add(name, bytes);
+        }
+        let names =
+            || -> Vec<String> { list(&dir.0).into_iter().map(|model| model.name).collect() };
+        assert_eq!(names(), ["a", "b", "parts", "sees", "top"]);
+        assert_eq!(list(&dir.0)[2].bytes, 3);
+        let find = |name: &str| resolve_in(&dir.0, name).unwrap();
+        let sees = find("sees");
+        assert_eq!(all_files(&dir.0, &sees).len(), 2);
+
+        // Its copy sees as well, since it has a folder too. Others become files.
+        let copied = copy(&dir.0, &sees, "looks").unwrap();
+        assert_eq!(copied, dir.0.join("looks/gemma-Q4_0.gguf"));
+        assert_eq!(all_files(&dir.0, &copied).len(), 2);
+        assert!(
+            copy(&dir.0, &sees, "looks")
+                .unwrap_err()
+                .contains("already")
+        );
+        assert_eq!(copy(&dir.0, &find("a"), "c").unwrap(), dir.0.join("c.gguf"));
+        assert_eq!(names(), ["a", "b", "c", "looks", "parts", "sees", "top"]);
+
+        // The folder goes with its model, unless there is more in it.
+        delete(&dir.0, &sees).unwrap();
+        assert!(!dir.0.join("sees").exists());
+        delete(&dir.0, &find("a")).unwrap();
+        dir.add("parts/notes.txt", 1);
+        delete(&dir.0, &find("parts")).unwrap();
+        assert!(dir.0.join("parts/notes.txt").exists());
+        // The other one in there has it to itself now.
+        assert_eq!(names(), ["c", "looks", "many", "top"]);
     }
 
     #[test]
