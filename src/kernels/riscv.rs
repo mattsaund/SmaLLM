@@ -334,6 +334,7 @@ fn table(unit: Unit) -> Kernels {
         widen_rows_q4,
         gemm,
         to_panel: scalar::to_panel,
+        gemm_q8: None,
         quantize,
         mul_f32,
         mul_f16,

@@ -414,8 +414,9 @@ photo.jpg "What is in it?"` answers about a PNG or JPEG file, and in a chat
 images of chats: OpenAI's `image_url` parts as data URLs, and Ollama's
 `images`. Images on the web are not fetched. The next question about an image
 does not encode it again, as long as its conversation is in one of the server's
-contexts. Encoders keep their rows as floats against quantized weights, where
-llama.cpp rounds them to 8 bits and loses some rows of most encoders that way.
+contexts. Encoders keep their rows as floats against quantized weights, or as
+whole numbers of 16 bits on ARM, where llama.cpp rounds them to 8 bits and loses
+some rows of most encoders that way.
 
 An encoder next to a model is found by its name. `mmproj-Qwen3-VL-2B-F16.gguf`
 belongs to `Qwen3-VL-2B-Instruct-Q4_K_M.gguf`, whoever made the two files, and

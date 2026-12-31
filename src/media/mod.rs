@@ -48,7 +48,7 @@
 //! | `kimi.rs`      | Kimi-VL's, K2.5's and K3.1's MoonViT, a 2D rope.     |
 //! | `paddle.rs`    | PaddleOCR-VL's and dots.ocr's, with a 2D rope.       |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
-//! | `gemm.rs`      | Many rows times a matrix, the rows kept as floats.   |
+//! | `gemm.rs`      | Many rows times a matrix, as good as with floats.    |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
 //! | `qwen3a.rs`    | Qwen3-ASR's and Fish Realtime's encoders of sounds.  |

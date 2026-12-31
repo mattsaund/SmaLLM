@@ -68,6 +68,7 @@ const fn kernels(name: &'static str, tile_dot: TileDot, tile_dot4: TileDot4) -> 
         widen_rows_q4,
         gemm,
         to_panel,
+        gemm_q8: None,
         quantize,
         mul_f32: mul_floats::<F32>,
         mul_f16: mul_floats::<F16>,

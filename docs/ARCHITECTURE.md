@@ -1394,8 +1394,7 @@ These models run a few rows at a time, 12 in the depth decoder and 6 a frame
 in the codec, against weights in Q8_0. Their multiply turns each row of the
 weights into floats once and takes its dot products with every row there,
 since the packed matrix multiply of the encoders costs more than the
-products when there are so few rows. The rows stay floats, as the encoders'
-do.
+products when there are so few rows. The rows stay floats.
 
 Pocket TTS writes no tokens. Its transformer reads a voice, the text and
 `<|audio_bos|>`, and each hidden state after the model's last norm goes
@@ -1701,6 +1700,18 @@ row of a photo or a sound under 0.95 of the float row, LLaVA 1.5's at
 reason, in files twice the size. The step runs at about 90 percent of what a
 core can do, which makes up for the floats: photos and sounds are read faster
 than llama.cpp reads them ([BENCHMARKS.md](BENCHMARKS.md#speed)).
+
+On ARM a matrix in Q8_0 stays in bytes, where the processor has a dot product
+of bytes (`kernels/gemm_q8.rs`). That makes four times as many products in an
+instruction as a multiply-add of floats. A row gets whole numbers of 16 bits,
+with a step for each 256 inputs that is a 32,512th of the largest of them. Each
+number is split into a high and a low byte. The weights meet the high bytes, the
+sums move up by a byte, and the weights meet the low bytes. What comes out is
+the sum for the 16-bit numbers, to the bit, in two thirds of the time of the
+floats. Next to what the weights lost when they became Q8_0, the rows lose
+little: a cosine of 0.98904 to the row of the unrounded encoder becomes 0.98848
+for the worst row of MobileVLM's photo, and for the row in the middle it stays
+at 0.99986.
 
 Attention takes the same steps as the maps, against keys and values packed the
 same way (`media/vit.rs`). A group of queries comes with the keys it can see:

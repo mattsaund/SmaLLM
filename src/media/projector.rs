@@ -310,7 +310,8 @@ impl Projector {
     ///
     /// Maps of quantized weights take the matrix multiply of `gemm.rs`, which
     /// turns their blocks into floats as it packs them, so the rows meet them
-    /// as floats. The engine's multiply would round the rows to 8 bits first,
+    /// as floats. On ARM they meet maps in Q8_0 as numbers of 16 bits, which
+    /// is as good. The engine's multiply would round the rows to 8 bits first,
     /// as llama.cpp does. That is faster, but it leaves rows of most encoders
     /// far from what floats give, as errors grow through the blocks: one row
     /// of a photo ends at -0.02 of the float row through LLaVA 1.5's Q8_0
@@ -797,13 +798,14 @@ pub(crate) mod tests {
         assert_eq!(out, [4.5, 9.5, 2.5, 4.5]);
     }
 
-    /// Rows meet quantized maps as floats. Rounded to 8 bits in groups of
-    /// 32, as llama.cpp rounds them, a group with one value far above the
-    /// rest would lose the rest: here each is a few hundredths of the
-    /// largest one's step. Both routes are tried, the engine's for a few
-    /// rows and the ViT's matrix multiply for many.
+    /// Rows meet quantized maps as floats, or as numbers of 16 bits, which is
+    /// as good. Rounded to 8 bits in groups of 32, as llama.cpp rounds them, a
+    /// group with one value far above the rest would lose the rest: here each
+    /// is less than half of the largest one's step. Both routes are tried, the
+    /// projector's and the ViT's.
     #[test]
     fn rows_meet_quantized_maps_as_floats() {
+        use super::super::gemm;
         use crate::tensor::f16::{f16_to_f32, f32_to_f16};
         let (cols, outputs) = (64, 3);
         let value = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 64.0;
@@ -831,7 +833,7 @@ pub(crate) mod tests {
             let x: Vec<f32> = (0..n * cols)
                 .map(|i| match i % 32 {
                     0 => 1000.0,
-                    _ => value(i * 3 + 1) / 4.0,
+                    _ => value(i * 3 + 1) * 4.0,
                 })
                 .collect();
             let (mut engine, mut vit) = (vec![0.0; n * outputs], vec![0.0; n * outputs]);
@@ -842,9 +844,11 @@ pub(crate) mod tests {
                     let terms = (0..cols)
                         .map(|i| f64::from(x[r * cols + i]) * f64::from(held[o * cols + i]));
                     let expected: f64 = terms.clone().sum();
-                    // What floats can be off by. The small values lost to 8
-                    // bits come to tenths, many times this.
-                    let allowed = 1e-5 * terms.map(f64::abs).sum::<f64>();
+                    // What floats can be off by, and 16 bits, which is 0.4 at
+                    // most. The small values lost to 8 bits come to about 6.
+                    let (row, weights) = (&x[r * cols..][..cols], &held[o * cols..][..cols]);
+                    let rounding = gemm::rounding(&projector, row, weights);
+                    let allowed = 1e-5 * terms.map(f64::abs).sum::<f64>() + f64::from(rounding);
                     for got in [engine[r * outputs + o], vit[r * outputs + o]] {
                         let error = (f64::from(got) - expected).abs();
                         assert!(error < allowed, "{n} rows: {got} for {expected}");

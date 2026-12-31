@@ -1,6 +1,7 @@
 //! Checks the scalar kernels against the plain definition of each operation,
 //! and every other backend against the scalar kernels.
 
+use super::gemm_q8::{BLOCK, GROUP, Q8Block, SPLIT_ROWS};
 use super::*;
 use crate::tensor::f16::{bf16_to_f32, e4m3_to_f32, f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{Tile, dequantize_row};
@@ -1428,6 +1429,44 @@ fn kernel_speed() {
         line.push_str(&format!("  {} {picos:>5.2}", kernels.name));
     }
     println!("{line}");
+
+    // The same for a matrix in Q8_0 with whole numbers, and what making a row and a
+    // panel ready takes for each input.
+    for kernels in available() {
+        let Some(gemm) = kernels.gemm_q8 else {
+            continue;
+        };
+        let rounds = 20000;
+        let picos = |start: std::time::Instant, count: usize| {
+            start.elapsed().as_secs_f64() * 1e12 / (rounds * count) as f64
+        };
+        let mut split = vec![0i8; SPLIT_ROWS * 2 * depth];
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            std::hint::black_box(gemm.split(&a[..depth], &mut split[..2 * depth]));
+        }
+        let of_split = picos(start, depth);
+        let row = random_weights(&mut rng, TensorType::Q8_0, depth, 1.0);
+        let mut panel = vec![Q8Block::EMPTY; depth / BLOCK];
+        let start = std::time::Instant::now();
+        for at in 0..rounds {
+            gemm.pack([&row; GROUP], &mut panel, at % (GEMM_COLS / GROUP));
+            std::hint::black_box(&mut panel);
+        }
+        let of_pack = picos(start, GROUP * depth);
+        let mut c = [0.0f32; SPLIT_ROWS * GEMM_COLS];
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            let steps = &[1e-4; SPLIT_ROWS];
+            gemm.multiply(&split, 2 * depth, steps, &panel, &mut c, GEMM_COLS);
+            std::hint::black_box(&mut c);
+        }
+        let of_product = picos(start, SPLIT_ROWS * GEMM_COLS * depth);
+        println!(
+            "  gemm step in Q8_0  {} {of_product:>5.2}, a row {of_split:.0}, a panel {of_pack:.0}",
+            kernels.name
+        );
+    }
 
     // Reading a prompt passes a whole batch of activations by each tile. For
     // wide matrices they no longer fit the nearest caches. Picoseconds per

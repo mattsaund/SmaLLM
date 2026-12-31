@@ -592,6 +592,48 @@ reads of Qwen3). The kernel has no error to report, and a trace of its block lay
 that each request waits at the card. A start that takes four seconds longer than the
 others is no fault of the program, so look at the middle of several.
 
+### Encoders of images and sounds
+
+Milliseconds for a photo of 640 by 488 pixels or 11 seconds of speech, on four
+threads, the best of two or three runs. llama.cpp b13642's time is the one that
+its `llama-mtmd-cli` prints:
+
+| Encoder | Reads a | SmaLLM 0.8.4 | Now | llama.cpp |
+|---|---|---|---|---|
+| LFM2.5-Audio 1.5B (Q8_0) | sound | 230 | **144** | 251 |
+| Qwen3-ASR 0.6B (Q8_0) | sound | 672 | **470** | 607 |
+| Gemma 4 E2B (Q8_0) | sound | 952 | **561** | 784 |
+| LFM2-VL 450M (Q8_0) | photo | 2,758 | **1,890** | 2,292 |
+| Gemma 4 E2B (Q8_0) | photo | 6,605 | **4,741** | 5,234 |
+| Qwen3-VL 2B (Q8_0) | photo | 13,297 | **8,673** | 10,973 |
+| HunyuanOCR (Q8_0) | photo | 16,757 | **11,650** | 25,068 |
+| MiniCPM-V 4.6 (Q8_0) | photo | 18,496 | **12,610** | 26,756 |
+| LightOnOCR 2 1B (Q8_0) | photo | 24,029 | **16,188** | 18,729 |
+| InternVL3 1B (Q8_0) | photo | 51,434 | **34,720** | 48,745 |
+| Gemma 3n E2B (F16) | photo | 14,742 | **12,078** | 61,612 |
+
+Two changes made that. The step for floats loads a tile's weights for four steps of
+each row together, since a Cortex-A76 starts two multiply-adds in a cycle and each
+takes four to finish. That is the whole gain for F16. A matrix in Q8_0 stays in
+bytes, and the rows get whole numbers of 16 bits in place of floats, which
+[ARCHITECTURE.md](ARCHITECTURE.md#seeing) explains. A product of a weight and an
+input takes a Cortex-A76 at 2 GHz 41 picoseconds in place of 63, and a Cortex-A55
+195 in place of 206.
+
+The 16 bits cost little next to the 8 bits of the weights. These are the cosines of
+the worst row and of the one in the middle to those of the encoder in F16, for the
+photo. MiniCPM-V's worst row loses the most:
+
+| Encoder | Floats | 16 bits |
+|---|---|---|
+| MobileVLM | 0.98904, 0.999863 | 0.98848, 0.999864 |
+| MobileVLM V2 | 0.97417, 0.999826 | 0.97414, 0.999827 |
+| Gemma 4 E2B | 0.99201, 0.999843 | 0.99204, 0.999844 |
+| InternVL3 1B | 0.99390, 0.999932 | 0.99384, 0.999933 |
+| Qwen3-VL 2B | 0.97143, 0.999686 | 0.97134, 0.999689 |
+| MiniCPM-V 4.6 | 0.92750, 0.999890 | 0.91876, 0.999890 |
+| LightOnOCR 2 1B | 0.4163, 0.999925 | 0.4110, 0.999925 |
+
 ### Its GPU
 
 The VideoCore VII is a V3D 7.1.7 (16 QPUs in 4 slices, 4 TMUs, 960 MHz),
@@ -703,12 +745,9 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   (`forward/rows.rs`). MiniCPM3 4B generates 3 percent faster at 2,048
   tokens and 6 at 4,096 on 4 threads, and on 8 threads 25 percent faster at
   4,096 and 47 at 8,192. Still to measure on a board.
-- **Encoders on boards.** Since 0.8.0 the encoders of images and sounds keep
-  their rows as floats against quantized weights, which takes about twice
-  the time of 8-bit rows on x86, and likely more on a Cortex-A76, whose 8-bit
-  dot products run at four times its float rate. A second 8-bit pass over
-  what rounding leaves out came within 0.9998 of floats on x86 and may be
-  the faster way there. Not yet measured on a board.
+- **Encoders on x86 keep their rows as floats** against every format. Whole numbers
+  of 16 bits, which ARM has for Q8_0 (see "Encoders of images and sounds" above),
+  would fit AVX2's multiply-add of such numbers, for about 1.5 times the products.
 - **RWKV's low-rank maps** take about 13 percent of single-threaded prompt
   time, because their rows are short floats that the engine's float route
   handles one dot product at a time.

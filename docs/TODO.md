@@ -64,9 +64,10 @@ The leads in speed, memory and size have to hold. These come first:
       as llama.cpp rounds them: LLaVA 1.5's at -0.02, Pixtral's at -0.04, Llama 4's at 0.08. Floats only for the
       rows with outliers did not do (Pixtral stayed at 0.96 with 85 percent of its rows in floats), nor floats
       for only some kinds of maps. Floats take 1.4 to 3.3 times as long as 8-bit rows on x86, about 2 for images.
-- [ ] On ARM, try a second 8-bit pass over what rounding leaves out, in place of floats. It came within 0.9998 of
-      floats on x86 but took longer there. 8-bit dot products are four times the float rate on a Cortex-A76.
-- [ ] Measure the encoders again on the Orange Pi with float rows.
+- [x] On ARM, whole numbers of 16 bits in place of floats against Q8_0, in two passes of 8-bit dot products.
+      Nearly as close to the encoder in F16 as floats are. With a faster step for floats, a Raspberry Pi 5 takes 28 to
+      41 percent less time than with 0.8.4 for files in Q8_0, and is ahead of llama.cpp with all 11 encoders measured.
+- [ ] The same on x86, with AVX2's multiply-add of 16-bit numbers.
 - [x] MiniCPM-V 4.6's: SigLIP with a merger of 2 by 2 patches inside it, after the block the file names, and
       MiniCPM-OCR's merger after it. Its rows agree with llama.cpp's to 0.999999 on the same weights in floats.
       Rounded to 8 bits its rows end 0.9994 from exact on the text, one row of the photo at 0.89.

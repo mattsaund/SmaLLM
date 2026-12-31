@@ -129,6 +129,7 @@ SmaLLM/
 │   │   ├── scalar.rs        portable kernels, the reference for the rest
 │   │   ├── x86.rs           AVX2 kernels
 │   │   ├── arm.rs           NEON kernels
+│   │   ├── gemm_q8.rs       encoders' rows times a matrix in Q8_0, with whole numbers of 16 bits
 │   │   ├── riscv.rs         vectors of version 1.0, in inline assembly, for any size of register
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
@@ -308,7 +309,7 @@ SmaLLM/
 │   │   ├── kimi.rs          Kimi-VL's, K2.5's and K3.1's MoonViT, with a 2D rope
 │   │   ├── paddle.rs        PaddleOCR-VL's and dots.ocr's, with a 2D rope
 │   │   ├── vit.rs           the blocks of a vision transformer, which they share
-│   │   ├── gemm.rs          many rows times a matrix of any format, the rows kept as floats
+│   │   ├── gemm.rs          many rows times a matrix of any format, as good as with floats
 │   │   ├── convolve.rs      convolutions over images and over time, for all encoders
 │   │   ├── resize.rs        images made the size an encoder reads, as Pillow and
 │   │   │                    torchvision resize

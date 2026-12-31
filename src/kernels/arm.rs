@@ -22,8 +22,8 @@ use std::arch::asm;
 
 use super::scalar;
 use super::{
-    ActRef, DotQuant, DotQuant4, FloatRows, Kernels, Q4Rows, Q8_GROUP, Q8Rows, RowsQ4Fn, RowsQ8Fn,
-    TileDot, TileDot4, Vectors,
+    ActRef, DotQuant, DotQuant4, FloatRows, GemmQ8, Kernels, Q4Rows, Q8_GROUP, Q8Rows, RowsQ4Fn,
+    RowsQ8Fn, TileDot, TileDot4, Vectors, gemm_q8,
 };
 use crate::tensor::TensorType;
 use crate::tensor::f16::{E4M3, bf16_to_f32};
@@ -38,6 +38,7 @@ pub static KERNELS: Kernels = kernels(
     (dot_rows_q8, dot_rows_q4),
     tile_dot,
     None,
+    None,
 );
 
 /// Kernels for CPUs with the dot product extension.
@@ -48,6 +49,7 @@ pub static KERNELS_DOTPROD: Kernels = kernels(
     (dot_rows_q8_sdot, dot_rows_q4_sdot),
     tile_dot_sdot,
     Some(tile_dot4_sdot),
+    Some(gemm_q8::arm::KERNELS),
 );
 
 /// Builds a kernel table. Only the kernels that multiply bytes differ
@@ -59,6 +61,7 @@ const fn kernels(
     (dot_rows_q8, dot_rows_q4): (RowsQ8Fn, RowsQ4Fn),
     tile_dot: TileDot,
     tile_dot4: Option<TileDot4>,
+    gemm_q8: Option<GemmQ8>,
 ) -> Kernels {
     Kernels {
         name,
@@ -92,6 +95,7 @@ const fn kernels(
         widen_rows_q4: scalar::widen_rows_q4,
         gemm,
         to_panel,
+        gemm_q8,
         quantize,
         mul_f32: mul_floats::<F32>,
         mul_f16: mul_floats::<F16>,
@@ -324,7 +328,7 @@ unsafe fn half(p: *const u8) -> f32 {
 
 /// Reads the four half floats at `p` as four f32 values.
 #[inline(always)]
-unsafe fn halves(p: *const u8) -> float32x4_t {
+pub(super) unsafe fn halves(p: *const u8) -> float32x4_t {
     // SAFETY: the caller guarantees eight readable bytes at `p`. The
     // assembly only touches the two registers it is given.
     unsafe {

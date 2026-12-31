@@ -362,7 +362,8 @@ and of Ollama on all 12 it was measured on.
 Generation is ahead of llama.cpp's release on 28 of 29 models and formats on
 x86, on 13 of 14 on the A733 and level on one, on 7 of 8 on the Raspberry Pi 5,
 and with four clients. Encoders of images and sounds are ahead on all 16 measured on x86,
-1.46 times as fast on average. On NVIDIA's cards it is ahead of the best
+1.46 times as fast on average, and on all 11 on the Raspberry Pi 5, 1.1 to 5.1
+times as fast. On NVIDIA's cards it is ahead of the best
 llama.cpp build on all 12 measurements of plain models, by 3 to 29 percent, and
 of Ollama on all 8, and on 8 of 11 mixtures of experts and hybrids, by up to 38
 percent. Where a card is behind a slow bus, as these are, only the most likely

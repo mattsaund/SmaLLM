@@ -851,8 +851,8 @@ pub(crate) fn convolve(
 
 /// Multiplies the rows of `x`, `cols` floats each, by the maps of
 /// `targets`, each into its output, with the matrix multiply of the
-/// encoders of images (`gemm.rs`). It keeps its sums in registers, and the
-/// rows as floats whatever the weights are stored as.
+/// encoders of images (`gemm.rs`). It keeps its sums in registers, and is as
+/// good as with floats whatever the weights are stored as.
 fn multiply(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Linear, &mut [f32])]) {
     let map = projector.gguf().mapping();
     for (linear, out) in targets.iter_mut() {

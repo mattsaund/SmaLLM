@@ -16,6 +16,7 @@
 //!
 //! [`best`] picks one when the process starts.
 
+pub mod gemm_q8;
 mod scalar;
 
 #[cfg(target_arch = "aarch64")]
@@ -30,6 +31,7 @@ use std::sync::OnceLock;
 
 use crate::tensor::TensorType;
 use crate::tensor::quant::{Tile, dequantize_row};
+use gemm_q8::GemmQ8;
 
 /// A fast `exp` that loops vectorize, for model code outside the kernels:
 /// the Mamba scan and RWKV's decays.
@@ -173,6 +175,9 @@ pub struct Kernels {
     widen_rows_q4: unsafe fn(rows: &Q4Rows, len: usize, out: *mut f32),
     gemm: GemmFn,
     to_panel: ToPanelFn,
+    /// How it multiplies rows by a matrix in `Q8_0`, where that is faster than with
+    /// floats.
+    pub gemm_q8: Option<GemmQ8>,
     quantize: QuantizeFn,
     mul_f32: MulFloats,
     mul_f16: MulFloats,

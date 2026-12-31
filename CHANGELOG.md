@@ -40,9 +40,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   portions that suit the drive. The first answer still waits for most of the file, but
   the one to a prompt of 600 tokens comes after 10.8 seconds in place of 13.2. This is
   for Linux and Android.
-- **ARM boards encode images and sounds in a fifth less time.** A Raspberry Pi 5
-  reads 11 seconds of speech for Qwen3-ASR 0.6B in 0.54 seconds in place of 0.67, and
-  a photo for LFM2-VL 450M in 2.2 in place of 2.8.
+- **ARM boards encode images and sounds in a third less time.** A Raspberry Pi 5
+  reads 11 seconds of speech for Qwen3-ASR 0.6B in 0.47 seconds in place of 0.67, and
+  a photo for LFM2-VL 450M in 1.9 in place of 2.8. The weights of a file in Q8_0 stay
+  in bytes there, and what they are multiplied with gets 16 bits in place of floats.
+  That loses far less than the 8 bits of the weights do.
 - **`smallm convert` makes a GGUF file of a model as Hugging Face has them**, a folder
   with `.safetensors` files. It is the file that llama.cpp's `convert_hf_to_gguf.py`
   writes, to the byte, without Python: Qwen3 0.6B takes a Raspberry Pi 5 2 seconds in

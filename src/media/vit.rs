@@ -6,8 +6,8 @@
 //! llama.cpp's `mtmd` builds them in `build_vit`, and the names of the
 //! tensors here are its names.
 //!
-//! The multiplies are the matrix multiply of `gemm.rs`, which keeps the
-//! rows as floats whatever the weights are stored as ([`multiply`]).
+//! The multiplies are the matrix multiply of `gemm.rs`, which is as good as
+//! with floats whatever the weights are stored as ([`multiply`]).
 //! Attention splits into units of a head and a few queries, one unit per
 //! thread at a time.
 
@@ -911,11 +911,12 @@ fn clamped(
 
 /// Multiplies the rows of `x`, `cols` wide, by each map of `targets`, with
 /// the matrix multiply of `gemm.rs`. It turns quantized weights into floats
-/// as it packs them, so the rows meet every map as floats. The engine's
-/// multiply would round the rows to 8 bits for quantized weights, as
-/// llama.cpp does, which leaves rows of most encoders far from what floats
-/// give ([`Projector::multiply_in`]). A few rows of a matrix of floats go
-/// to the engine, which keeps them as floats and needs no packing.
+/// as it packs them, so the rows meet every map as floats, or as numbers of
+/// 16 bits where those are faster. The engine's multiply would round the
+/// rows to 8 bits for quantized weights, as llama.cpp does, which leaves
+/// rows of most encoders far from what floats give
+/// ([`Projector::multiply_in`]). A few rows of a matrix of floats go to the
+/// engine, which keeps them as floats and needs no packing.
 pub(crate) fn multiply(
     projector: &Projector,
     x: &[f32],

@@ -1606,7 +1606,8 @@ pub(super) mod tests {
 
     /// A few rows meet quantized maps as the matrix multiply of `gemm.rs`
     /// makes them meet: Q8_0, which is turned into floats here, and Q4_0,
-    /// which the general decoder turns. Q8_0's rows are ggml's floats.
+    /// which the general decoder turns. Q8_0's rows are ggml's floats. The
+    /// matrix multiply may round what meets those to 16 bits.
     #[test]
     fn a_few_rows_meet_quantized_maps_as_the_matrix_multiply_does() {
         use crate::tensor::f16::f32_to_f16;
@@ -1633,9 +1634,9 @@ pub(super) mod tests {
         });
         let map = projector.gguf().mapping();
         let q8 = projector.linear("q8", outputs, cols).unwrap();
-        let (mut ours, mut general) = (vec![0.0f32; cols], vec![0.0f32; cols]);
-        for row in 0..outputs {
-            row_of(map, &q8.matrix, row, &mut ours);
+        let (mut ours, mut general) = (vec![0.0f32; outputs * cols], vec![0.0f32; cols]);
+        for (row, ours) in ours.chunks_mut(cols).enumerate() {
+            row_of(map, &q8.matrix, row, ours);
             read_row(map, &q8.matrix, row, &mut general);
             assert_eq!(ours, general, "row {row}");
         }
@@ -1646,9 +1647,16 @@ pub(super) mod tests {
                 let (mut few, mut packed) = (vec![0.0f32; n * outputs], vec![0.0f32; n * outputs]);
                 multiply(&projector, &x, cols, &mut [(&linear, &mut few)]);
                 gemm::multiply(&projector, map, &x, cols, &linear, &mut packed);
-                for (a, b) in few.iter().zip(&packed) {
+                for (at, (a, b)) in few.iter().zip(&packed).enumerate() {
+                    let rounding = match name {
+                        "q8" => {
+                            let weights = &ours[at % outputs * cols..][..cols];
+                            gemm::rounding(&projector, &x[at / outputs * cols..][..cols], weights)
+                        }
+                        _ => 0.0,
+                    };
                     assert!(
-                        (a - b).abs() < 1e-4 * (1.0 + b.abs()),
+                        (a - b).abs() < 1e-4 * (1.0 + b.abs()) + rounding,
                         "{name} of {n} rows: {a} for {b}"
                     );
                 }
