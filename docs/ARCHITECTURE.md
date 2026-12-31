@@ -140,6 +140,16 @@ test checks every scanner against its expression on thousands of texts.
 Gemma 4 has a family of its own: it splits only at newlines and merges raw
 UTF-8 bytes with spaces written as `▁`.
 
+A model reads best what it was trained on, and a GGUF file only has the name of
+such a family. For some models the name leads to other words than their own
+tokenizer makes, in llama.cpp as well. `pretok_own.rs` has the expressions of
+those, from their `tokenizer.json`, and `amend.rs` has what a file cannot say. The
+chat marks of Phi-3 take the white space after them away, for one. Its chat
+format has a line end after each, which the model has never seen. Where the files
+of a model contradict each other, the model itself was asked. The logarithms of the
+probabilities of four chats add up to -1960 for Phi-3.5 mini with these line ends,
+and to -792 without them.
+
 Eighteen families have tokenizers that compose characters before anything
 else (NFC), so that an `e` and an accent after it are one `é`. `compose.rs`
 does the same, and leaves text that is composed already where it is.

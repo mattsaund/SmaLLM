@@ -13,6 +13,7 @@
 //! written out here, which do the same job several times faster. A test
 //! holds each scanner to the engine.
 
+use super::pretok_own::{OWN, SAME_AS};
 use super::pretok_table::{DEFAULT_PATTERNS, FAMILIES};
 use super::regex::Regex;
 use super::unicode::{is_letter, is_number, is_other, is_punctuation, is_whitespace};
@@ -115,7 +116,7 @@ impl PreTokenizer {
     /// Looks up a family by its `tokenizer.ggml.pre` name. An empty or
     /// unknown name gets the default expressions, as in llama.cpp.
     pub fn for_name(name: &str) -> Result<PreTokenizer> {
-        let family = FAMILIES.iter().find(|family| family.names.contains(&name));
+        let family = family_called(name);
         let patterns = family.map_or(DEFAULT_PATTERNS, |family| family.patterns);
         Ok(PreTokenizer {
             stages: patterns
@@ -130,6 +131,19 @@ impl PreTokenizer {
         })
     }
 
+    /// One that splits text by `expressions`, one after the other.
+    pub fn of(expressions: &[String], ignore_merges: bool) -> Result<PreTokenizer> {
+        let stages = expressions.iter().map(|pattern| Stage::new(pattern));
+        Ok(PreTokenizer {
+            stages: stages.collect::<Result<_>>()?,
+            ignore_merges,
+            add_bos: false,
+            escape_spaces: false,
+            raw_bytes: false,
+            known: true,
+        })
+    }
+
     /// Splits `text` into words. Returns the byte offset where each word
     /// ends, in order. The words cover the text exactly.
     pub fn split(&self, text: &str) -> Vec<usize> {
@@ -137,15 +151,28 @@ impl PreTokenizer {
     }
 }
 
+/// All families. Where llama.cpp's rules are not those of the model's own tokenizer, ours
+/// go first.
+fn all_families() -> impl Iterator<Item = &'static Family> {
+    OWN.iter().chain(&FAMILIES)
+}
+
+/// The family with that name.
+fn family_called(name: &str) -> Option<&'static Family> {
+    let same = SAME_AS.iter().find(|(other, _)| *other == name);
+    let name = same.map_or(name, |(_, same)| same);
+    all_families().find(|family| family.names.contains(&name))
+}
+
 /// The first name of each family whose vocabulary spells text in the letters of GPT-2.
 pub(crate) fn families() -> impl Iterator<Item = &'static str> {
-    let usual = FAMILIES.iter().filter(|family| !family.raw_bytes);
+    let usual = all_families().filter(|family| !family.raw_bytes);
     usual.map(|family| family.names[0])
 }
 
 /// Whether there is a family with that name.
 pub(crate) fn is_family(name: &str) -> bool {
-    FAMILIES.iter().any(|family| family.names.contains(&name)) || name == "default"
+    family_called(name).is_some() || name == "default"
 }
 
 /// The family that splits all of `texts` where `expressions` do, one after the other,
@@ -170,7 +197,7 @@ pub(crate) fn family_that_splits(
     let fits = |family: &&Family| {
         family.ignore_merges == ignores_merges && !family.raw_bytes && !family.escape_spaces
     };
-    let family = FAMILIES.iter().filter(fits).find(splits_so)?;
+    let family = all_families().filter(fits).find(splits_so)?;
     Some(family.names[0])
 }
 
@@ -445,11 +472,7 @@ mod tests {
     }
 
     fn family(name: &str) -> &'static [&'static str] {
-        FAMILIES
-            .iter()
-            .find(|family| family.names.contains(&name))
-            .unwrap()
-            .patterns
+        family_called(name).unwrap().patterns
     }
 
     /// Splits `text` and returns the words as strings.
@@ -559,6 +582,40 @@ mod tests {
     }
 
     #[test]
+    fn falcon3_parts_punctuation_from_the_spaces_before_it() {
+        let falcon = stages(family("falcon3"));
+        assert_eq!(
+            words(&falcon, "x = [\n    -12, (y)\n]"),
+            [
+                "x", " ", "=", " ", "[", "\n    ", "-", "1", "2", ",", " ", "(", "y", ")", "\n",
+                "]"
+            ]
+        );
+        let h1 = stages(family("falcon-h1"));
+        assert_eq!(words(&h1, "a\n    }"), ["a", "\n", "    ", "}"]);
+        assert_eq!(
+            words(&h1, "getName(12)"),
+            ["get", "Name", "(", "1", "2", ")"]
+        );
+    }
+
+    #[test]
+    fn laguna_keeps_the_line_ends_of_windows_whole() {
+        let laguna = stages(family("laguna"));
+        assert_eq!(
+            words(&laguna, "Done!\r\n\r\n1. b\nc"),
+            ["Done", "!", "\r\n\r\n", "1", ".", " b", "\n", "c"]
+        );
+    }
+
+    #[test]
+    fn cohere_groups_digits_from_the_end_of_a_number() {
+        let cohere = stages(family("cohere2moe"));
+        assert_eq!(words(&cohere, "1234567 b"), ["1", "234", "567", " b"]);
+        assert_eq!(words(&cohere, "2026\u{5e74}"), ["202", "6", "\u{5e74}"]);
+    }
+
+    #[test]
     fn names_map_to_families() {
         let llama = PreTokenizer::for_name("llama-bpe").unwrap();
         assert!(llama.ignore_merges && llama.add_bos && llama.known);
@@ -569,6 +626,8 @@ mod tests {
         let inkling = PreTokenizer::for_name("inkling2").unwrap();
         assert!(inkling.ignore_merges && !inkling.add_bos && inkling.known);
         assert_eq!(family("inkling2"), family("gpt-4o"));
+        assert_eq!(family("gigachat"), family("gpt-4o"));
+        assert!(!PreTokenizer::for_name("youtu").unwrap().ignore_merges);
         assert_eq!(family("qwen4"), family("qwen35"));
         assert!(PreTokenizer::for_name("default").unwrap().known);
         assert!(!PreTokenizer::for_name("something-new").unwrap().known);
@@ -576,7 +635,7 @@ mod tests {
 
     #[test]
     fn every_family_compiles() {
-        for family in &FAMILIES {
+        for family in all_families() {
             for pattern in family.patterns {
                 if let Err(error) = Stage::new(pattern) {
                     panic!("{:?}: {error}", family.names);
@@ -636,8 +695,7 @@ mod tests {
             "    \n    \n",
             "a\u{a0}b\u{3000}c\u{2028}d",
         ];
-        let families = FAMILIES
-            .iter()
+        let families = all_families()
             .map(|family| family.patterns)
             .chain([DEFAULT_PATTERNS]);
         for patterns in families {

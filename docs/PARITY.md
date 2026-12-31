@@ -307,7 +307,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Weights stored times a Hadamard matrix (Bonsai 2) | Any matrix, on the CPU | In eight architectures, on GPUs too | For some models |
 | Decision models | The same 18 kinds, with images and sounds | 18 kinds, some with videos | No |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
-| Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2, Carbon's for DNA. Composes characters (NFC) for all 18 families whose own tokenizers do | Same, but composes for one of those 18 | Same |
+| Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2, Carbon's for DNA. Composes characters (NFC) for all 18 families whose own tokenizers do. Splits the text of Falcon 3 and H1, GigaChat, Laguna, Youtu, Cohere's Tiny Aya and North, Granite 3, Phi-3 and Phi-4 as in training | Same, but composes for one of those 18, and makes other tokens for the rest at some places | Same |
 | Embeddings | BERT, nomic-bert, Jina's, ModernBERT, EuroBERT, NeoBERT, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling | The same | Yes |
 | Reranking | Yes | Yes | No |
 

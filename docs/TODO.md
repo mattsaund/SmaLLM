@@ -301,6 +301,9 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] A half-precision key/value cache, allocated as the context fills
 - [x] SentencePiece and byte-level BPE tokenizers for every word splitting family llama.cpp knows, RWKV's, and
       the encoder tokenizers WordPiece and Unigram, matching it token for token on its test texts
+- [x] The tokens of the models' own tokenizers where llama.cpp's rules make others, as for Falcon 3, Granite 3's chat
+      models and Phi-3. All 93 vocabularies that its converter knows were compared with Hugging Face's library on 416
+      texts, and so were 88 models.
 - [x] Sixteen chat formats, recognized from the model file
 - [x] Embedding and reranking models, from the command line and the server
 - [x] Reasoning output separated from the answer in the chat, in pipes and in the server, by marks that are read

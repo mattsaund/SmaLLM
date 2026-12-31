@@ -56,6 +56,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **`smallm imatrix` finds out which weights matter most.** It runs a model over a text
   and writes an importance matrix, with which the smaller types lose less.
   llama.cpp reads it too.
+- **Prompts have the tokens that the models were trained with.** All vocabularies that
+  llama.cpp's converter knows were compared with Hugging Face's library. Phi-3 no longer
+  gets the line ends after its chat marks, which it has never seen, and Granite 3's chat
+  models get the usual tokens for an empty line before a number. Falcon 3 and Falcon-H1
+  read code with the spaces they know, and GigaChat, Laguna, Youtu and Cohere's Tiny Aya
+  and North split words as their own tokenizers do. Phi-4's marks take the white space
+  around them away, and `</s>` is text for Qwen, as in HTML.
 - **Threads follow the cores.** When a program gets fewer cores while it runs, by
   `taskset`, a container or a core that is switched off, fewer threads take part.
   Those that shared a core waited for each other in every loop. In the library

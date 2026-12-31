@@ -151,12 +151,14 @@ SmaLLM/
 │   │   └── fbank.rs         Kaldi's filter banks, which speaker encoders read
 │   ├── tokenizer/           text to tokens and back
 │   │   ├── mod.rs           the Tokenizer type, special tokens
+│   │   ├── amend.rs         what GGUF files leave out of the vocabularies of Phi and Granite
 │   │   ├── compose.rs       characters composed (NFC), and which models do that
 │   │   ├── dna.rs           the Carbon models' pieces of DNA, beside BPE
 │   │   ├── infill.rs        the tokens and prompts that have a model fill a gap in code
 │   │   ├── merge.rs         the pair merging loop both kinds share
 │   │   ├── pretok.rs        word splitting: fast scanners and the families
 │   │   ├── pretok_table.rs  each BPE family's rules, from tools/gen_pretok.py
+│   │   ├── pretok_own.rs    those of models that llama.cpp splits in another way
 │   │   ├── regex.rs         the regular expressions those rules are written in
 │   │   ├── vocab.rs         vocabulary lookup without copying it
 │   │   ├── wordpiece.rs     WordPiece, the tokenizer of BERT models
@@ -588,6 +590,7 @@ SmaLLM/
 │   └── reference/           makes the golden files from llama.cpp
 │       ├── ref.c            the llama.cpp side of the golden tests
 │       ├── golden.sh        runs ref over the models
+│       ├── own_tokens.py    the tokens of the models that llama.cpp splits text for in other ways
 │       ├── jinja.py         renders chat templates with Python's jinja2
 │       ├── tiny.py          tiny random models of many architectures, to
 │       │                    compare the engines on

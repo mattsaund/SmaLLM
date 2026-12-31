@@ -576,18 +576,57 @@ fn byte_of(letter: char) -> Option<u8> {
     }
 }
 
+/// How a `tokenizer.json` splits text into words.
+struct Splitter {
+    /// Its expressions, one after the other. `None` if it does it with something else.
+    expressions: Option<Vec<String>>,
+    /// Whether a word that is a token is not looked at any further.
+    ignores_merges: bool,
+}
+
+impl Splitter {
+    fn of(tokenizer: &Json) -> Splitter {
+        let model = tokenizer.get("model");
+        let ignores = model.and_then(|model| model.get("ignore_merges"));
+        Splitter {
+            expressions: expressions_in(tokenizer.get("pre_tokenizer")),
+            ignores_merges: ignores.and_then(Json::as_bool).unwrap_or(false),
+        }
+    }
+
+    /// The tokens of `text`, which are those of `words`, split in this way.
+    ///
+    /// Vocabularies with the same tokens may split text in different ways. So the ways that
+    /// have a name are only tried where the file does it with something else than
+    /// expressions, and then it is one list of tokens for each.
+    fn readings(&self, words: &mut Tokenizer, text: &str) -> Result<Vec<Vec<u32>>> {
+        if let Some(expressions) = &self.expressions {
+            if words.split_by(expressions, self.ignores_merges).is_ok() {
+                return Ok(vec![words.encode(text, false, true)]);
+            }
+        }
+        let families = families().map(|family| {
+            words.split_like(family)?;
+            Ok(words.encode(text, false, true))
+        });
+        families.collect()
+    }
+
+    /// The way with a name that splits a few difficult texts as this one does.
+    fn known(&self) -> Option<&'static str> {
+        let expressions = self.expressions.as_ref()?;
+        family_that_splits(expressions, self.ignores_merges, &[checks::TEXT, MORE])
+    }
+}
+
 /// The name of the way in which a BPE vocabulary splits text into words, and whether it
 /// is a guess. `facts` has the rest of the vocabulary.
 fn family_of(facts: &Facts, tokenizer: &Json, around: Option<[bool; 2]>) -> Result<(String, bool)> {
-    // llama.cpp's converter knows many vocabularies by the tokens of one text. With the
-    // right way of splitting it, these are the same here.
+    // llama.cpp's converter knows many vocabularies by the tokens of one text.
     let file = Gguf::from_bytes(facts.header().bytes())?;
     let mut words = Tokenizer::from_gguf(&file)?;
-    let mut splits = Vec::new();
-    for family in families() {
-        words.split_like(family)?;
-        splits.push(words.encode(checks::TEXT, false, true));
-    }
+    let splitter = Splitter::of(tokenizer);
+    let readings = splitter.readings(&mut words, checks::TEXT)?;
     // The test has the tokens around the text in it. Some vocabularies differ in nothing
     // else, so those that Hugging Face's library puts there are tried first.
     let ends = [words.bos(), words.eos()].map(|id| id.into_iter().collect::<Vec<u32>>());
@@ -610,7 +649,7 @@ fn family_of(facts: &Facts, tokenizer: &Json, around: Option<[bool; 2]>) -> Resu
         (&none, &ends[1]),
         (&ends[0], &ends[1]),
     ] {
-        for tokens in &splits {
+        for tokens in &readings {
             let mut hash = Sha256::new();
             hash.update(format!("{:?}", [&before[..], tokens, after].concat()).as_bytes());
             let hash = hash.finish();
@@ -621,16 +660,8 @@ fn family_of(facts: &Facts, tokenizer: &Json, around: Option<[bool; 2]>) -> Resu
         }
     }
     // It is a new vocabulary, but the expressions may be those of a known one.
-    let expressions = expressions_in(tokenizer.get("pre_tokenizer"));
-    let ignores = tokenizer
-        .get("model")
-        .and_then(|model| model.get("ignore_merges"));
-    let ignores = ignores.and_then(Json::as_bool).unwrap_or(false);
-    let known = match &expressions {
-        Some(expressions) => family_that_splits(expressions, ignores, &[checks::TEXT, MORE]),
-        None => None,
-    };
-    known.map(|name| (name.to_string(), true)).ok_or_else(|| {
+    let known = splitter.known().map(|name| (name.to_string(), true));
+    known.ok_or_else(|| {
         Error::unsupported(
             "a vocabulary that splits text into words in a way of its own. If it is one of those \
              that llama.cpp has a name for, --pre NAME says which one",
@@ -674,6 +705,8 @@ fn tokens_around(tokenizer: &Json) -> (Vec<u32>, Vec<u32>) {
 /// The expressions with which a `tokenizer.json` splits text, one after the other.
 /// `None` if it does that in another way.
 fn expressions_in(splitter: Option<&Json>) -> Option<Vec<String>> {
+    // Those of Unicode, and the symbols of ASCII.
+    const PUNCTUATION: &str = r"[\p{P}$+<=>^`|~]";
     const OF_GPT2: &str =
         r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
     let splitter = splitter?;
@@ -705,6 +738,45 @@ fn expressions_in(splitter: Option<&Json>) -> Option<Vec<String>> {
             true => Some(vec![r"\p{N}".to_string()]),
             false => Some(vec![r"\p{N}+".to_string()]),
         },
+        "Punctuation" => match splitter.get("behavior").and_then(Json::as_str) {
+            Some("Contiguous") => Some(vec![format!("{PUNCTUATION}+")]),
+            Some("Isolated") | None => Some(vec![PUNCTUATION.to_string()]),
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::testing::Builder;
+
+    /// StableLM 2 has the tokens of DBRX, which splits numbers into three digits at a time.
+    /// It splits them into single ones, and its file says so.
+    #[test]
+    fn the_expressions_of_the_file_go_before_the_known_ones() {
+        let mut builder = Builder::new();
+        builder
+            .string("tokenizer.ggml.model", "gpt2")
+            .strings("tokenizer.ggml.tokens", &[b"3", b"33", b"333"])
+            .strings("tokenizer.ggml.merges", &[b"3 3", b"33 3"]);
+        let file = Gguf::from_bytes(builder.build()).unwrap();
+        let mut words = Tokenizer::from_gguf(&file).unwrap();
+        let mut read = |splitter: &str| {
+            let text = format!(r#"{{"pre_tokenizer": {splitter}}}"#);
+            let splitter = Splitter::of(&Json::parse(&text).unwrap());
+            splitter.readings(&mut words, "333333").unwrap()
+        };
+        let by = |expression: &str| {
+            format!(
+                r#"{{"type": "Split", "pattern": {{"Regex": "{expression}"}}, "behavior": "Isolated"}}"#
+            )
+        };
+        assert_eq!(read(&by(r"\\p{N}{1,3}")), [vec![2, 2]]);
+        assert_eq!(read(&by(r"\\p{N}")), [vec![0; 6]]);
+        // This one may be any of the known ones.
+        let all = read(r#"{"type": "UnicodeScripts"}"#);
+        assert!(all.contains(&vec![2, 2]) && all.contains(&vec![0; 6]));
     }
 }

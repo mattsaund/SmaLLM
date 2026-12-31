@@ -76,7 +76,11 @@ of all 71 families llama.cpp knows, Gemma 4's, RWKV's World tokenizer, and
 the encoder tokenizers WordPiece (BERT) and Unigram (T5, XLM-RoBERTa). The
 Carbon models' too, which has a token for every six bases of DNA.
 llama.cpp's own tokenizer test texts pass on every vocabulary it ships that
-uses one of these, and on RWKV's.
+uses one of these, and on RWKV's. Where its rules are not those of the tokenizer
+that a model was trained with, SmaLLM follows the model: for Falcon 3 and
+Falcon-H1, GigaChat, Laguna, Youtu, Cohere's Tiny Aya and North, the chat models of
+Granite 3, the chat marks of Phi-3 and Phi-4, which take the white space next to
+them away, and `</s>` in Qwen's vocabulary, which is text there.
 
 **Weights.** F32, F16, BF16, F8_E4M3, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
 Q4_K, Q5_K, Q6_K, the i-quants IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,

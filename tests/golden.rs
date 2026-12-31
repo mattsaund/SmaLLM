@@ -16,7 +16,9 @@
 //! name is listed in `SMALLM_TEST_REQUIRE` (comma separated), which is how
 //! CI makes sure it never passes by skipping everything.
 //!
-//! The golden files are written by `tools/reference/golden.sh`. Speech is
+//! The golden files are written by `tools/reference/golden.sh`. Where a model
+//! was trained with other tokens than llama.cpp gives it, their lines come from
+//! the model's own tokenizer (`tools/reference/own_tokens.py`). Speech is
 //! checked the same way, with the files in `golden/speech`, sounds that
 //! models hear with those in `golden/hear`, what models write while they
 //! listen with those in `golden/live`, and the prompts that speech models'

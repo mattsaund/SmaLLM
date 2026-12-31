@@ -23,12 +23,14 @@
 //!
 //! The vocabulary is never copied out of the model file. See `vocab.rs`.
 
+mod amend;
 mod compose;
 mod dna;
 mod infill;
 mod merge;
 mod plamo;
 mod pretok;
+mod pretok_own;
 mod pretok_table;
 mod regex;
 mod rwkv;
@@ -83,6 +85,10 @@ mod attr {
     pub const USER_DEFINED: u8 = 8;
     pub const UNUSED: u8 = 16;
     pub const BYTE: u8 = 32;
+    /// The white space before the token belongs to it.
+    pub const TAKES_BEFORE: u8 = 64;
+    /// The white space after the token belongs to it.
+    pub const TAKES_AFTER: u8 = 128;
     /// Tokens matched as whole strings before any other tokenization.
     pub const SPECIAL: u8 = CONTROL | USER_DEFINED | UNKNOWN;
 }
@@ -190,6 +196,9 @@ pub struct Tokenizer {
     /// Soprano's family: white space is one space and letters are
     /// lowercase, and a piece that is no token is the unknown token.
     soprano: bool,
+    /// The bytes that a BPE vocabulary has no token for, if there are any. What stands
+    /// around one is joined as if it was not there, as Hugging Face's library does it.
+    absent: Option<Box<[bool; 256]>>,
     /// The normalization map and settings of a Unigram tokenizer.
     unigram: Option<unigram::Unigram>,
     /// The tokens an RWKV World vocabulary spells with escapes.
@@ -256,6 +265,7 @@ impl Tokenizer {
             composes: false,
             drops_whitespace: false,
             soprano: false,
+            absent: None,
             unigram: None,
             rwkv: None,
             plamo: None,
@@ -453,6 +463,7 @@ impl Tokenizer {
             composes,
             drops_whitespace,
             soprano,
+            absent: None,
             unigram: None,
             rwkv: None,
             plamo: None,
@@ -503,6 +514,7 @@ impl Tokenizer {
         let infill = InfillTokens::find(file, &mut tokenizer);
         tokenizer.infill = infill;
         let mut end_tokens: Vec<u32> = [eos, eot, eom].into_iter().flatten().collect();
+        let own = end_tokens.clone();
         end_tokens.extend(infill.ends());
         let marked: Vec<u32> = END_TOKENS
             .iter()
@@ -527,12 +539,21 @@ impl Tokenizer {
             );
         }
         // And in Gemma 4 and a few other vocabularies, `</s>` is plain text.
-        if has_end("<|tool_response>", &end_tokens)
-            || has_end("<|plamo:eos|>", &end_tokens)
-            || tokenizer.find(b"<rfl:parameter name=\"").is_some()
-        {
-            ordinary.extend(tokenizer.find(b"</s>").map(|id| (id, attr::NORMAL)));
-        }
+        // So it is in Qwen's, whose files say so. No text of theirs was ever
+        // made of that token, and llama.cpp puts it in for the end of a line
+        // that is struck out in HTML.
+        let has_types = file.get_array("tokenizer.ggml.token_type").is_some();
+        let is_plain = |id: u32| {
+            (kind == Kind::Bpe
+                && has_types
+                && tokenizer.attrs[id as usize] == attr::NORMAL
+                && !own.contains(&id))
+                || has_end("<|tool_response>", &end_tokens)
+                || has_end("<|plamo:eos|>", &end_tokens)
+                || tokenizer.find(b"<rfl:parameter name=\"").is_some()
+        };
+        let plain = tokenizer.find(b"</s>").filter(|&id| is_plain(id));
+        ordinary.extend(plain.map(|id| (id, attr::NORMAL)));
         end_tokens.retain(|id| !ordinary.iter().any(|(other, _)| other == id));
         for &id in &end_tokens {
             // An RWKV World model ends a turn with a paragraph break, which
@@ -545,6 +566,7 @@ impl Tokenizer {
         for &(id, flags) in &ordinary {
             tokenizer.attrs[id as usize] = flags;
         }
+        amend::amend(&mut tokenizer)?;
         eot = eot.or_else(|| marked.into_iter().find(|id| end_tokens.contains(id)));
         end_tokens.sort_unstable();
         end_tokens.dedup();
@@ -565,6 +587,14 @@ impl Tokenizer {
         special.sort_by_key(|&id| std::cmp::Reverse(tokenizer.tokens.get(id as usize).len()));
         tokenizer.special = special;
 
+        if kind == Kind::Bpe && !tokenizer.pre.raw_bytes && !soprano {
+            let absent: [bool; 256] = std::array::from_fn(|byte| {
+                let letter = unicode::byte_to_char(byte as u8);
+                let letter = tokenizer.find(letter.encode_utf8(&mut [0; 4]).as_bytes());
+                letter.is_none()
+            });
+            tokenizer.absent = absent.contains(&true).then(|| Box::new(absent));
+        }
         if kind == Kind::SentencePiece || tokenizer.pre.raw_bytes {
             tokenizer.byte_tokens = (0..=255u8)
                 .map(|byte| {
@@ -710,6 +740,13 @@ impl Tokenizer {
     pub(crate) fn split_like(&mut self, family: &str) -> Result<()> {
         self.pre = PreTokenizer::for_name(family)?;
         self.pre_name = family.to_string();
+        Ok(())
+    }
+
+    /// Splits text into words by `expressions`, one after the other, from now on, and takes
+    /// whole words from the vocabulary only if `ignores_merges`.
+    pub(crate) fn split_by(&mut self, expressions: &[String], ignores_merges: bool) -> Result<()> {
+        self.pre = PreTokenizer::of(expressions, ignores_merges)?;
         Ok(())
     }
 
@@ -945,7 +982,8 @@ impl Tokenizer {
             present[byte as usize] = true;
         }
         for &id in &self.special {
-            let needs_trust = self.attrs[id as usize] & (attr::CONTROL | attr::UNKNOWN) != 0;
+            let flags = self.attrs[id as usize];
+            let needs_trust = flags & (attr::CONTROL | attr::UNKNOWN) != 0;
             if needs_trust && trusted.is_empty() {
                 continue;
             }
@@ -969,11 +1007,19 @@ impl Tokenizer {
                         search = at + 1;
                         continue;
                     }
-                    if at > pos {
-                        split.push(Fragment::Text(pos..at));
+                    let before = match flags & attr::TAKES_BEFORE != 0 {
+                        true => pos + without_space(&text[pos..at], str::trim_end),
+                        false => at,
+                    };
+                    if before > pos {
+                        split.push(Fragment::Text(pos..before));
                     }
                     split.push(Fragment::Token(id));
                     pos = at + needle.len();
+                    if flags & attr::TAKES_AFTER != 0 {
+                        let rest = &text[pos..range.end];
+                        pos += rest.len() - without_space(rest, str::trim_start);
+                    }
                     search = pos;
                 }
                 if pos < range.end {
@@ -1060,7 +1106,9 @@ impl Tokenizer {
             } else {
                 // The vocabulary spells every byte as a printable character.
                 let mut utf8 = [0u8; 4];
-                for &byte in raw {
+                let absent = self.absent.as_deref();
+                let is_there = |byte: &&u8| absent.is_none_or(|absent| !absent[**byte as usize]);
+                for &byte in raw.iter().filter(is_there) {
                     word.extend_from_slice(
                         unicode::byte_to_char(byte)
                             .encode_utf8(&mut utf8)
@@ -1154,6 +1202,11 @@ fn score_key(score: f32) -> u32 {
     } else {
         bits | 0x8000_0000
     }
+}
+
+/// How long `text` is once `trim` took white space away.
+fn without_space(text: &[u8], trim: fn(&str) -> &str) -> usize {
+    std::str::from_utf8(text).map_or(text.len(), |text| trim(text).len())
 }
 
 /// Position of the first occurrence of `needle` in `haystack`.

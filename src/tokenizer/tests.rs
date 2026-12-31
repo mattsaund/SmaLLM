@@ -76,6 +76,95 @@ fn small_bpe() -> Tokenizer {
     )
 }
 
+/// Qwen's vocabularies have `</s>` as a piece of text that no merge leads to.
+#[test]
+fn an_end_mark_that_is_plain_text_stays_in_pieces() {
+    let encode = |kind: i32, end: u32| {
+        let tokens = ["<", "/", "s", ">", "</", "</s>", "<|im_end|>"];
+        let tokenizer = bpe(&tokens, &["< /"], "qwen2", |builder| {
+            builder
+                .i32s("tokenizer.ggml.token_type", &[1, 1, 1, 1, 1, kind, 3])
+                .u32("tokenizer.ggml.eos_token_id", end);
+        });
+        (tokenizer.encode("s</s>", false, true), tokenizer.is_end(5))
+    };
+    assert_eq!(encode(1, 6), (vec![2, 4, 2, 3], false));
+    // It ends an answer where the file has it as such a mark.
+    assert_eq!(encode(3, 6), (vec![2, 5], true));
+    assert_eq!(encode(1, 5), (vec![2, 5], true));
+}
+
+/// The chat format of Phi-3 has a line end after each mark, which its own tokenizer takes
+/// away. A GGUF file cannot say that.
+#[test]
+fn the_marks_of_phi3_take_the_white_space_after_them_away() {
+    let tokenizer = sentencepiece(
+        &[
+            ("<unk>", 0.0, 2),
+            ("<s>", 0.0, 3),
+            ("a", -1.0, 1),
+            ("\n", -1.0, 1),
+            ("<|user|>", 0.0, 3),
+            ("<|end|>", 0.0, 3),
+            ("<|placeholder6|>", 0.0, 3),
+            ("<|endoftext|>", 0.0, 3),
+        ],
+        |builder| {
+            builder.bool("tokenizer.ggml.add_space_prefix", false);
+        },
+    );
+    let read = |text: &str| tokenizer.encode(text, false, true);
+    assert_eq!(read("<|user|>\na\n<|end|>\n<|user|> \n\n"), [4, 2, 3, 5, 4]);
+    // Not all of them do.
+    assert_eq!(read("<|endoftext|>\na"), [7, 3, 2]);
+    // White space that a user wrote goes with it, but a mark that they wrote is text.
+    let parts = [("<|user|>\n", true), ("\na<|end|>\n", false)];
+    let tokens = tokenizer.encode_parts(&parts, false);
+    assert_eq!(tokens[..2], [4, 2]);
+    assert_eq!(tokens.last(), Some(&3));
+    assert!(!tokens.contains(&5));
+}
+
+/// Those of Phi-4 do it on both sides.
+#[test]
+fn the_marks_of_phi4_take_the_white_space_around_them_away() {
+    let tokens = ["a", "\u{10a}", "<|im_start|>", "<|im_sep|>", "<|dummy_85|>"];
+    let tokenizer = bpe(&tokens, &[], "gpt-2", |builder| {
+        builder.i32s("tokenizer.ggml.token_type", &[1, 1, 3, 3, 3]);
+    });
+    let read = |text: &str| tokenizer.encode(text, false, true);
+    assert_eq!(read("a\n<|im_start|>\na\n<|im_sep|>\n\n"), [0, 2, 0, 3]);
+    assert_eq!(read("a\na"), [0, 1, 0]);
+}
+
+/// Granite's chat models split text like GPT-2, and the first base model does not.
+#[test]
+fn granites_chat_models_keep_the_line_ends_before_a_number_apart() {
+    let tokens = ["1", "\u{10a}", "\u{10a}\u{10a}", "<|start_of_role|>"];
+    let read = |n: usize| {
+        let tokenizer = bpe(&tokens[..n], &["\u{10a} \u{10a}"], "refact", |_| {});
+        tokenizer.encode("\n\n1", false, false)
+    };
+    assert_eq!(read(3), [2, 0]);
+    assert_eq!(read(4), [1, 1, 0]);
+}
+
+/// Hugging Face's library leaves bytes that have no token out before it joins the others.
+#[test]
+fn a_byte_without_a_token_keeps_nothing_apart() {
+    let tokens = ["a", "\u{10a}", "\u{10a}\u{10a}"];
+    let read = |more: &[&str]| {
+        let tokens: Vec<&str> = tokens.iter().chain(more).copied().collect();
+        let tokenizer = bpe(&tokens, &["\u{10a} \u{10a}"], "llama-bpe", |builder| {
+            builder.u32("tokenizer.ggml.unknown_token_id", 0);
+        });
+        tokenizer.encode("a\r\n\r\na", false, false)
+    };
+    assert_eq!(read(&[]), [0, 2, 0]);
+    // The token of the byte 0x0D.
+    assert_eq!(read(&["\u{10d}"]), [0, 3, 1, 3, 1, 0]);
+}
+
 #[test]
 fn sentencepiece_merges_by_score() {
     let tokenizer = small_sentencepiece();
@@ -579,7 +668,8 @@ fn dna_is_cut_into_pieces_of_six_bases() {
     assert_eq!(read("CCCCC"), [9, 1]);
     // Twelve letters, of which a fifth may stand for one of several bases.
     assert_eq!(read("CCCCCCACGTAN"), [12, 16, 14, 13]);
-    assert_eq!(read("ACNCCCCCCCC"), [0, 1, 9, 9]);
+    // This vocabulary has no N, so what stands around it is joined.
+    assert_eq!(read("ACNCCCCCCCC"), [0, 9, 9, 1]);
     // Groups are put together where they hold twelve bases.
     let groups = "CCC CCC\tACG TAC C CCCCC x";
     assert_eq!(read(groups), [12, 16, 15, 16, 13, 11]);

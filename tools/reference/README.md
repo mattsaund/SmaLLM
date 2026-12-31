@@ -8,6 +8,7 @@ side of that comparison.
 | `ref.c` | A small program on the llama.cpp library: tokens, greedy generation, raw logits and memory. |
 | `speed.py` | Compares the speed of SmaLLM, llama.cpp and Ollama. |
 | `golden.sh` | Runs `ref` over a table of models and writes `tests/golden/*.golden`. |
+| `own_tokens.py` | Writes the token lines of a golden file with the model's own tokenizer, where llama.cpp departs from it. |
 | `quant.c` | Quantizes test rows with ggml and expands them again, for `tests/golden/quant`. |
 | `encode.c` | Packs test rows into the blocks of every format with ggml, with and without an importance matrix, for `tests/golden/encode.bin`. |
 | `stbi.c` | Decodes images with llama.cpp's `stb_image`, for `tests/golden/images`. |
@@ -370,8 +371,10 @@ weighs the phonemes of the parts of a word like "ALL-CAPS-WORD" by their
 length, as misaki does, and with bytes it stressed the wrong part. The
 engine's `int` of a text reads 32 bits, so 3000000000 was "zero". With the
 patch strings are measured in characters and `int` reads 64 bits, and
-SmaLLM writes every prompt of `tests/golden/tts` as the patched build does.
-Three of Kokoro's 272 differ without it.
+SmaLLM writes every prompt of `tests/golden/tts` as the patched build does,
+but for four of Kokoro's 272. Those have numbers that do not fit in 64 bits
+either. Python's `int` reads them, and so does SmaLLM. Their lines have the
+words that jinja2 makes of the template.
 
 The tokenizers of 18 BPE families compose characters before anything else
 (NFC), Qwen's and GPT-NeoX's among them, as the `normalizer` of their
@@ -379,6 +382,26 @@ The tokenizers of 18 BPE families compose characters before anything else
 all of them, and for files that ask for it. `texts/mixed.txt` has an `é` that is
 written as two characters, so the token lines of their golden files are the
 patched build's.
+
+Some models split text in other ways than llama.cpp has them. The token lines of
+these golden files come from the models' own tokenizers:
+
+- Qwen 2.5 0.5B, Qwen3 0.6B and Carbon 500M, for which `</s>` is a text like any
+  other. llama.cpp takes it for a mark that ends an answer.
+- Falcon-H1 0.5B, which parts signs from the spaces before them.
+- Hunyuan 0.5B, whose vocabulary has no carriage return. Its tokenizer leaves the
+  byte out before it joins the others, and llama.cpp after.
+
+After `golden.sh`, `own_tokens.py` writes these lines again, from the
+`tokenizer.json` of the model's repository:
+
+```sh
+python3 tools/reference/own_tokens.py \
+    tests/golden/Qwen3-0.6B-Q4_K_M.golden Qwen3-0.6B/tokenizer.json
+```
+
+Carbon's repository has no such file. Its text goes through Qwen's vocabulary, so
+its line has what Qwen's has there.
 
 The patch fits b13642. Build it beside the release's libraries and point the
 harness at it:
