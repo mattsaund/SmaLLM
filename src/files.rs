@@ -39,21 +39,44 @@ pub fn partial(path: &Path) -> PathBuf {
 /// Until then the new one is [`partial`]. One that a break has left is written
 /// over the next time.
 pub fn replace(path: &Path, write: &mut dyn FnMut(&mut dyn Write) -> Result<()>) -> Result<u64> {
-    let partial = partial(path);
+    replace_all(&[path.to_path_buf()], &mut |_, out| write(out))
+}
+
+/// The same for files that belong together, all of them in one folder. `write` gets the
+/// number of each one, from 0. Those that were there stay until all of the new ones are
+/// on the drive. Returns their size together.
+pub fn replace_all(
+    paths: &[PathBuf],
+    write: &mut dyn FnMut(usize, &mut dyn Write) -> Result<()>,
+) -> Result<u64> {
     let mut written = || -> Result<u64> {
-        let file = File::create(&partial)?;
-        let mut out = BufWriter::with_capacity(AT_ONCE, Steps::to(&file));
-        write(&mut out)?;
-        out.flush()?;
-        file.sync_all()?;
-        let size = file.metadata()?.len();
-        std::fs::rename(&partial, path)?;
+        let mut size = 0;
+        for (number, path) in paths.iter().enumerate() {
+            let file = File::create(partial(path))?;
+            let mut out = BufWriter::with_capacity(AT_ONCE, Steps::to(&file));
+            write(number, &mut out)?;
+            out.flush()?;
+            file.sync_all()?;
+            size += file.metadata()?.len();
+        }
+        // A break from here on leaves too few files, which everybody notices. New ones
+        // beside old ones would look like a whole.
+        for old in paths.iter().skip(1).filter(|path| path.exists()) {
+            std::fs::remove_file(old)?;
+        }
+        for path in paths {
+            std::fs::rename(partial(path), path)?;
+        }
         Ok(size)
     };
     let size = written().inspect_err(|_| {
-        let _ = std::fs::remove_file(&partial);
+        for path in paths {
+            let _ = std::fs::remove_file(partial(path));
+        }
     })?;
-    sync_folder_of(path)?;
+    if let Some(path) = paths.first() {
+        sync_folder_of(path)?;
+    }
     Ok(size)
 }
 
@@ -136,6 +159,21 @@ mod tests {
         std::fs::write(folder.join("context.bin.part"), b"ha").unwrap();
         replace(&path, &mut whole("a third")).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"a third");
+
+        // Of several, all are replaced or none.
+        let all = [path.clone(), folder.join("more.bin")];
+        let mut number = |number: usize, out: &mut dyn Write| -> Result<()> {
+            Ok(out.write_all(&vec![b'0' + number as u8; 3 + number])?)
+        };
+        assert_eq!(replace_all(&all, &mut number).unwrap(), 7);
+        let failed = replace_all(&all, &mut |number, out| match number {
+            0 => Ok(out.write_all(b"new")?),
+            _ => Err(Error::invalid("enough")),
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "enough");
+        assert_eq!(std::fs::read(&all[0]).unwrap(), b"000");
+        assert_eq!(std::fs::read(&all[1]).unwrap(), b"1111");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

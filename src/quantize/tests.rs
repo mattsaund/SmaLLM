@@ -279,6 +279,37 @@ impl Model {
         file.build()
     }
 
+    /// The same in three files, as `llama-gguf-split` cuts it. If the first one is
+    /// `bare`, it only has the metadata.
+    fn parts(&self, bare: bool) -> Vec<Vec<u8>> {
+        let whole = Gguf::from_bytes(self.file()).unwrap();
+        let tensors = whole.tensors();
+        let each = tensors.len().div_ceil(if bare { 2 } else { 3 });
+        let mut own: Vec<&[TensorInfo]> = tensors.chunks(each).collect();
+        if bare {
+            own.insert(0, &[]);
+        }
+        let write = |(number, own): (usize, &&[TensorInfo])| {
+            let mut header = Header::new();
+            for (key, value) in whole.entries().filter(|_| number == 0) {
+                header.set(key, value);
+            }
+            header.set("split.no", Value::U16(number as u16));
+            header.set("split.count", Value::U16(3));
+            header.set("split.tensors.count", Value::I32(tensors.len() as i32));
+            for tensor in *own {
+                header.add(&tensor.name, &tensor.dims, tensor.type_id, tensor.size);
+            }
+            let mut file = header.bytes();
+            for tensor in *own {
+                file.extend(&whole.mapping().as_slice()[tensor.offset..][..tensor.size]);
+                file.resize(file.len() + header.zeros_after(tensor.size), 0);
+            }
+            file
+        };
+        own.iter().enumerate().map(write).collect()
+    }
+
     /// An importance matrix for it. The tables of tokens are not in it, since
     /// nothing is multiplied with them, and no token has chosen the last expert.
     fn importance(&self) -> Vec<u8> {
@@ -452,13 +483,78 @@ fn files_are_those_of_llama_quantize() {
         }
     }
     std::fs::remove_dir_all(&folder).unwrap();
-    assert_eq!(golden.len(), tries().len());
+    let whole = golden
+        .iter()
+        .filter(|(what, _)| !what.contains(" in parts"));
+    assert_eq!(whole.count(), tries().len());
     assert!(
         wrong.is_empty(),
         "{} differ:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// What a model in several files is told, and whether the first of them has no tensors.
+const IN_PARTS: [(&str, bool); 3] = [
+    ("--keep-split", false),
+    ("--keep-split", true),
+    ("--keep-split --prune-layers 3,12", false),
+];
+
+/// What `golden` calls the new file with the number `number` of these.
+fn name_of_part((option, bare): (&str, bool), number: usize) -> String {
+    let first = if bare { "bare" } else { "full" };
+    format!("llama in parts, the first {first}, {option}: {number}")
+}
+
+/// The files of a model in parts, in `folder`. Returns the first one.
+fn write_parts(folder: &Path, bare: bool) -> PathBuf {
+    for (index, part) in LLAMA.parts(bare).iter().enumerate() {
+        std::fs::write(
+            folder.join(format!("old-{:05}-of-00003.gguf", index + 1)),
+            part,
+        )
+        .unwrap();
+    }
+    folder.join("old-00001-of-00003.gguf")
+}
+
+/// A model in several files becomes as many again, if that is asked for.
+#[test]
+fn parts_are_those_of_llama_quantize() {
+    let folder = folder("quantized-parts");
+    let pool = ThreadPool::new(2);
+    let golden = golden();
+    for way in IN_PARTS {
+        let file = Gguf::open(write_parts(&folder, way.1)).unwrap();
+        let mut options = Options::new(Mix::Q4KM);
+        options.keep_parts = true;
+        if way.0.contains("prune") {
+            options.without = vec![3, 12];
+        }
+        let plan = Plan::new(&file, &options).unwrap();
+        let size = plan.write(&folder.join("new.gguf"), &pool, &mut |_| {});
+        assert_eq!(size.unwrap(), plan.file_size());
+        for number in 1..=3 {
+            let path = folder.join(format!("new-{number:05}-of-00003.gguf"));
+            let sum = checksum(&std::fs::read(path).unwrap());
+            let name = name_of_part(way, number);
+            assert!(
+                golden.contains(&(name.clone(), sum.clone())),
+                "{name} {sum}"
+            );
+        }
+        // They are a whole again, and the same as one file but for the order.
+        let new = Gguf::open(folder.join("new-00002-of-00003.gguf")).unwrap();
+        options.keep_parts = false;
+        let one = Plan::new(&file, &options).unwrap();
+        assert_eq!(new.tensors().len(), one.changes().len());
+        for change in one.changes() {
+            assert_eq!(new.tensor(&change.name).unwrap().type_id, change.to);
+        }
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 /// Models of one's own are quantized too, also where nothing here can run them.
@@ -523,6 +619,18 @@ fn record() {
             }
             writeln!(text, "{name} {sum}").unwrap();
             let _ = std::fs::remove_file(folder.join("new.gguf"));
+        }
+    }
+    for way in IN_PARTS {
+        write_parts(&folder, way.1);
+        let mut command = Command::new(&program);
+        command.current_dir(&folder).args(way.0.split_whitespace());
+        command.args(["old-00001-of-00003.gguf", "new.gguf", "Q4_K_M", "2"]);
+        assert!(command.output().unwrap().status.success());
+        for number in 1..=3 {
+            let path = folder.join(format!("new-{number:05}-of-00003.gguf"));
+            let sum = checksum(&std::fs::read(path).unwrap());
+            writeln!(text, "{} {sum}", name_of_part(way, number)).unwrap();
         }
     }
     std::fs::remove_dir_all(&folder).unwrap();

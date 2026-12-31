@@ -687,8 +687,7 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       of nine small models check (`src/quantize/tests.rs`).
 - [x] `smallm imatrix` measures how much each column of the weights matters, as `llama-imatrix` does. Each program
       reads the files of the other.
-- [ ] The rest of quantizing: types for a size that was asked for (`--target-size`), and a new file in as many parts as
-      the old one (`--keep-split`).
+- [ ] The rest of quantizing: types for a size that was asked for (`--target-size`).
 - [x] `smallm convert` makes a GGUF file of a model in Hugging Face's format, and quantizes it in the same step if
       asked to. It knows 65 families. The files are those of llama.cpp's `convert_hf_to_gguf.py` to the byte
       (`src/convert/tests.rs`).

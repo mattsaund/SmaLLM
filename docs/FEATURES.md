@@ -531,9 +531,10 @@ smallm quantize model-F16.gguf Q4_K_M --dry-run       # what every tensor would 
 It knows the 36 types of llama.cpp's `llama-quantize` and takes the same options in the
 same order. The files are the same too, to the byte, as those that `llama-quantize`
 writes on an x86 PC. Any computer will do for it: weights are read, packed and written
-in pieces, which takes 5 to 24 MB of memory for a model of any size. `smallm quantize
---help` has the rest: types for single tensors by their names, layers to leave out, and
-metadata to change.
+in pieces, which takes 5 to 24 MB of memory for a model of any size. A model in several
+files becomes one, or as many again with `--keep-split`. `smallm quantize --help` has the
+rest: types for single tensors by their names, layers to leave out, and metadata to
+change.
 
 An importance matrix says how much each column of the weights matters. The bits go
 where they count then, and the types below 3 bits need one. `smallm imatrix` makes it. It

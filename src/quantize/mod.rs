@@ -25,11 +25,11 @@ mod search;
 mod tests;
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::files;
-use crate::gguf::{Gguf, Header, TensorInfo, Value};
+use crate::gguf::{self, Gguf, Header, TensorInfo, Value};
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::pulse;
@@ -48,8 +48,10 @@ pub(crate) const FORMATS_VERSION: u32 = 2;
 /// How a model is to be written.
 pub struct Options {
     pub mix: Mix,
-    /// Every tensor stays as it is. What a model has in several files becomes one.
+    /// Every tensor stays as it is.
     pub copy: bool,
+    /// A model that has several files gets as many again. Otherwise they become one.
+    pub keep_parts: bool,
     /// Every matrix gets the type that most weights get in the mix.
     pub pure: bool,
     /// Whether weights that have few bits already are packed again.
@@ -76,6 +78,7 @@ impl Options {
         Options {
             mix,
             copy: false,
+            keep_parts: false,
             pure: false,
             again: false,
             keep_output: false,
@@ -162,6 +165,8 @@ pub struct Change {
     pub error: f32,
     /// Which tensor of the old file it is.
     source: usize,
+    /// Which of the new files it is in.
+    part: usize,
 }
 
 impl Change {
@@ -177,7 +182,8 @@ pub struct Plan<'a> {
     /// The weights of its tensors, which may be elsewhere.
     weights: &'a dyn ReadRows,
     options: &'a Options,
-    header: Header<'a>,
+    /// What each new file begins with. It is one, unless the parts of the old one are kept.
+    headers: Vec<Header<'a>>,
     changes: Vec<Change>,
     /// The first tensor that would come out as nonsense, since nothing says which
     /// of its weights matter.
@@ -201,22 +207,31 @@ impl<'a> Plan<'a> {
             file,
             weights,
             options,
-            header: Header::new(),
+            headers: vec![Header::new()],
             changes: Vec::new(),
             lacks_importance: None,
         };
         plan.set_metadata()?;
         plan.choose_types()?;
+        let parts = plan.changes.iter().map(|change| change.part + 1);
+        let parts = parts.max().unwrap_or(1);
+        plan.headers.resize_with(parts, Header::new);
         for change in &plan.changes {
-            plan.header
-                .add(&change.name, &change.dims, change.to, change.new_size);
+            plan.headers[change.part].add(&change.name, &change.dims, change.to, change.new_size);
+        }
+        // Only the first one has the metadata. The others just number themselves.
+        for (number, header) in plan.headers.iter_mut().enumerate().filter(|_| parts > 1) {
+            header.set("split.no", Value::U16(number as u16));
+            header.set("split.count", Value::U16(parts as u16));
+            let tensors = plan.changes.len() as i32;
+            header.set("split.tensors.count", Value::I32(tensors));
         }
         Ok(plan)
     }
 
     /// What the new file says of itself: what the old one says, and what is new.
     fn set_metadata(&mut self) -> Result<()> {
-        let (file, options, header) = (self.file, self.options, &mut self.header);
+        let (file, options, header) = (self.file, self.options, &mut self.headers[0]);
         for (key, value) in file.entries() {
             header.set(key, value);
         }
@@ -280,9 +295,14 @@ impl<'a> Plan<'a> {
     /// Decides on the types, in the order that the tensors will have.
     fn choose_types(&mut self) -> Result<()> {
         let options = self.options;
-        let tensors = self.file.tensors();
+        let (tensors, files) = (self.file.tensors(), self.file.mapping().files());
         let mut order: Vec<usize> = (0..tensors.len()).collect();
-        order.sort_by_key(|&index| (layer_of(&tensors[index].name), &tensors[index].name));
+        match options.keep_parts {
+            true => order.sort_by_key(|&index| tensors[index].offset),
+            false => {
+                order.sort_by_key(|&index| (layer_of(&tensors[index].name), &tensors[index].name));
+            }
+        }
         let rename = |index: &usize| Some((*index, self.name_without(&tensors[*index].name)?));
         let order: Vec<(usize, String)> = order.iter().filter_map(rename).collect();
         let names = order.iter().map(|(_, name)| &name[..]);
@@ -318,6 +338,10 @@ impl<'a> Plan<'a> {
                 new_size,
                 error: 0.0,
                 source,
+                part: match options.keep_parts {
+                    true => files.partition_point(|file| file.end <= tensor.offset),
+                    false => 0,
+                },
             });
         }
         Ok(())
@@ -404,9 +428,25 @@ impl<'a> Plan<'a> {
         &self.changes
     }
 
-    /// The size of the new file.
+    /// The size of the new file, or of all of them.
     pub fn file_size(&self) -> u64 {
-        self.header.file_size()
+        self.headers.iter().map(Header::file_size).sum()
+    }
+
+    /// The files that are written when the new one is to be `path`. Parts have their
+    /// numbers at the end of their names, as llama.cpp names them.
+    pub fn paths(&self, path: &Path) -> Vec<PathBuf> {
+        if !self.options.keep_parts {
+            return vec![path.to_path_buf()];
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let own = gguf::Part::parse(&name).map(|part| part.name);
+        let part = gguf::Part {
+            name: own.unwrap_or(name.strip_suffix(".gguf").unwrap_or(&name)),
+            number: 1,
+            count: self.headers.len(),
+        };
+        part.names().map(|name| path.with_file_name(name)).collect()
     }
 
     /// The first tensor that needs an importance matrix, where there is none for
@@ -415,20 +455,33 @@ impl<'a> Plan<'a> {
         self.lacks_importance.map(|index| &self.changes[index])
     }
 
-    /// Writes the new file to `path`, and calls `done` after each tensor. Whatever
-    /// is at `path` stays there until all of it is on the drive. Returns its size.
+    /// Writes the new file to `path`, or its parts to [`paths`](Self::paths), and calls
+    /// `done` after each tensor. Whatever is there stays until all of it is on the drive.
+    /// Returns its size.
     pub fn write(
         &self,
         path: &Path,
         pool: &ThreadPool,
         done: &mut dyn FnMut(&Change),
     ) -> Result<u64> {
-        files::replace(path, &mut |out| self.write_to(out, pool, done))
+        files::replace_all(&self.paths(path), &mut |part, out| {
+            self.write_part(part, out, pool, done)
+        })
     }
 
-    /// The same to anything that takes bytes.
+    /// The same to anything that takes bytes. Parts follow each other.
     pub fn write_to(
         &self,
+        out: &mut dyn Write,
+        pool: &ThreadPool,
+        done: &mut dyn FnMut(&Change),
+    ) -> Result<()> {
+        (0..self.headers.len()).try_for_each(|part| self.write_part(part, out, pool, done))
+    }
+
+    fn write_part(
+        &self,
+        part: usize,
         out: &mut dyn Write,
         pool: &ThreadPool,
         done: &mut dyn FnMut(&Change),
@@ -441,10 +494,11 @@ impl<'a> Plan<'a> {
                 type_name(change.to)
             )));
         }
-        out.write_all(&self.header.bytes())?;
-        for change in &self.changes {
+        let header = &self.headers[part];
+        out.write_all(&header.bytes())?;
+        for change in self.changes.iter().filter(|change| change.part == part) {
             let error = self.write_tensor(change, pool, out)?;
-            let zeros = self.header.zeros_after(change.new_size);
+            let zeros = header.zeros_after(change.new_size);
             out.write_all(&vec![0; zeros])?;
             done(&Change {
                 error,

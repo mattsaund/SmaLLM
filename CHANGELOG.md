@@ -74,7 +74,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **`smallm quantize` writes a model with fewer bits for each weight.** It has all 36
   types of llama.cpp's `llama-quantize`, takes the same options and an importance
   matrix, and writes the same files, to the byte. Weights go through in pieces, so a
-  small computer makes large models smaller too.
+  small computer makes large models smaller too. A model in several files becomes one,
+  or as many again with `--keep-split`.
 - **`smallm imatrix` finds out which weights matter most.** It runs a model over a text
   and writes an importance matrix, with which the smaller types lose less.
   llama.cpp reads it too.

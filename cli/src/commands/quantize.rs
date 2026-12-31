@@ -19,7 +19,7 @@ use crate::term;
 
 const USAGE: &str = "smallm quantize [options] <model> [new.gguf] <type> [threads]";
 
-const SPECS: [Spec; 17] = [
+const SPECS: [Spec; 18] = [
     value(
         "threads",
         Some('t'),
@@ -60,6 +60,11 @@ const SPECS: [Spec; 17] = [
         "allow-requantize",
         None,
         "Round weights a second time that have few bits already. That costs more than doing it once",
+    ),
+    switch(
+        "keep-split",
+        None,
+        "Write a model that comes in several files as several files again. Otherwise it becomes one",
     ),
     switch(
         "pure",
@@ -134,7 +139,7 @@ const TYPES: [(&str, &str); 9] = [
     ),
     (
         "COPY",
-        "Every tensor as it is. A model in several files becomes one file",
+        "Every tensor as it is. A model in several files becomes one",
     ),
 ];
 
@@ -177,7 +182,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         show(&plan);
         return Ok(());
     }
-    let target = target(&path, &wanted)?;
+    let target = target(&path, &wanted, &plan)?;
     // The one in the settings file is for answers, and those take fewer.
     let threads = match args.given("threads") {
         true => args.number("threads")?,
@@ -243,6 +248,7 @@ fn options(args: &Args, mix: Option<Mix>) -> Result<Options, String> {
     let ty = |option: &str| args.get(option).map(type_of).transpose();
     Ok(Options {
         copy: mix.is_none(),
+        keep_parts: args.has("keep-split"),
         pure: args.has("pure"),
         again: args.has("allow-requantize"),
         keep_output: args.has("leave-output-tensor"),
@@ -339,31 +345,33 @@ fn metadata(rule: &str) -> Result<(String, Setting), String> {
 
 /// Where the new file goes. That is never one of the old ones, and one that is there
 /// already is only written over when it was named.
-fn target(path: &Path, wanted: &Wanted<'_>) -> Result<PathBuf, String> {
+fn target(path: &Path, wanted: &Wanted<'_>, plan: &Plan<'_>) -> Result<PathBuf, String> {
     let target = match wanted.output {
         Some(output) => PathBuf::from(output),
-        None => {
-            let target = beside(path, wanted.mix);
-            if target.exists() {
-                return Err(format!(
-                    "{} is there already. Name it before the type to write over it, or name \
-                     another file",
-                    target.display()
-                ));
-            }
-            target
-        }
+        None => beside(path, wanted.mix),
     };
     let whole = |path: &Path| path.canonicalize().ok();
-    let there = whole(&target);
-    if there.is_some() && models::files(path).iter().any(|old| whole(old) == there) {
-        return Err(format!(
-            "{} is the model itself, which stays",
-            target.display()
-        ));
-    }
-    if target.is_dir() {
-        return Err(format!("{} is a folder", target.display()));
+    let old: Vec<PathBuf> = models::files(path)
+        .iter()
+        .filter_map(|old| whole(old))
+        .collect();
+    for new in plan.paths(&target) {
+        if whole(&new).is_some_and(|new| old.contains(&new)) {
+            return Err(format!(
+                "{} is the model itself, which stays",
+                new.display()
+            ));
+        }
+        if new.is_dir() {
+            return Err(format!("{} is a folder", new.display()));
+        }
+        if wanted.output.is_none() && new.exists() {
+            return Err(format!(
+                "{} is there already. Name it before the type to write over it, or name \
+                 another file",
+                new.display()
+            ));
+        }
     }
     Ok(target)
 }
@@ -442,10 +450,12 @@ fn outcome(plan: &Plan<'_>) -> String {
 
 /// Sees to it that a new file that is broken off leaves nothing behind. What was there
 /// before stays.
-pub(super) fn leave_nothing_of(target: &Path) {
-    let partial = files::partial(target);
+pub(super) fn leave_nothing_of(targets: &[PathBuf]) {
+    let partial: Vec<PathBuf> = targets.iter().map(|path| files::partial(path)).collect();
     term::before_the_end(move |status| {
-        let _ = std::fs::remove_file(&partial);
+        for partial in &partial {
+            let _ = std::fs::remove_file(partial);
+        }
         term::leave(status)
     });
 }
@@ -457,7 +467,8 @@ pub(super) fn write(
     pool: &ThreadPool,
     verbose: bool,
 ) -> Result<(), String> {
-    leave_nothing_of(target);
+    let targets = plan.paths(target);
+    leave_nothing_of(&targets);
     let started = Instant::now();
     let mut screen = Screen::new();
     let all = plan.changes().iter().map(|change| change.old_size as u64);
@@ -475,9 +486,13 @@ pub(super) fn write(
     screen.finish();
     written.map_err(|error| format!("{}: {error}", target.display()))?;
     println!("{}", outcome(plan));
+    let more = match targets.len() {
+        1 => String::new(),
+        count => format!(" and {} more", count - 1),
+    };
     println!(
-        "{} written in {:.1} s",
-        target.display(),
+        "{}{more} written in {:.1} s",
+        targets[0].display(),
         started.elapsed().as_secs_f64()
     );
     Ok(())

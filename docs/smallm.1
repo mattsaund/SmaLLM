@@ -821,7 +821,7 @@ Types, with the bits that most weights get:
 For models that were trained with these
 .TP
 \fBCOPY\fR
-Every tensor as it is. A model in several files becomes one file
+Every tensor as it is. A model in several files becomes one
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to work with (default: every core)
@@ -846,6 +846,9 @@ Do not use it for tensors with this in their names. May be given again
 .TP
 \fB\-\-allow\-requantize\fR
 Round weights a second time that have few bits already. That costs more than doing it once
+.TP
+\fB\-\-keep\-split\fR
+Write a model that comes in several files as several files again. Otherwise it becomes one
 .TP
 \fB\-\-pure\fR
 Give all matrices the same type, also those that matter more than others

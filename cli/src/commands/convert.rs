@@ -216,7 +216,7 @@ fn write(
     pool: &ThreadPool,
     verbose: bool,
 ) -> Result<(), String> {
-    packing::leave_nothing_of(target);
+    packing::leave_nothing_of(&[target.to_path_buf()]);
     let started = Instant::now();
     let mut screen = Screen::new();
     screen.begin(model.file_size(), 0);

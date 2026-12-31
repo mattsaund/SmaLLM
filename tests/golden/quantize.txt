@@ -657,3 +657,12 @@ encoders with Q1_0 f130b08fadb287a5
 encoders with TQ2_0 e985314af805ef05
 encoders with TQ1_0 ed7ef2f7be35eb36
 encoders with PTQ1_0 2e7ef46def36ca5a
+llama in parts, the first full, --keep-split: 1 b28f7fa541a599f6
+llama in parts, the first full, --keep-split: 2 1e00397ca6a4df93
+llama in parts, the first full, --keep-split: 3 5d3cce281fc4e65d
+llama in parts, the first bare, --keep-split: 1 ec15f2a95879c01c
+llama in parts, the first bare, --keep-split: 2 9ee01fe4922f78f8
+llama in parts, the first bare, --keep-split: 3 f275cc57a7f6d352
+llama in parts, the first full, --keep-split --prune-layers 3,12: 1 2635d9f4589bc476
+llama in parts, the first full, --keep-split --prune-layers 3,12: 2 7b67e60ebb96fe42
+llama in parts, the first full, --keep-split --prune-layers 3,12: 3 b2e1d2924fee998d
