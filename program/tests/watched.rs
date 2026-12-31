@@ -154,7 +154,8 @@ fn a_job_gets_on_within_a_prompt() {
     let mut lines = String::new();
     for number in 0..2 {
         let prompt = format!("Story {number}. {}", story.repeat(9));
-        let sampling = format!("\"max_tokens\":60,\"temperature\":{number}");
+        // On a slow computer each token takes a run of its own.
+        let sampling = format!("\"max_tokens\":12,\"temperature\":{number}");
         lines += &format!("{{\"prompt\":\"{prompt}\",{sampling}}}\n");
     }
     std::fs::write(&requests, lines).unwrap();

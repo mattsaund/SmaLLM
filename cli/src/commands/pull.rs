@@ -1289,7 +1289,7 @@ mod tests {
 
     /// Bytes that begin like a model.
     fn like_a_model(length: usize) -> Vec<u8> {
-        let rest = (0..length - 4).map(|at| (at * at / 7) as u8);
+        let rest = (0..length as u64 - 4).map(|at| (at * at / 7) as u8);
         b"GGUF".iter().copied().chain(rest).collect()
     }
 

@@ -1949,12 +1949,11 @@ mod tests {
                 others += usize::from(read(&mut session, &prompt, false).0 != fresh);
             }
         }
-        // The portable kernels add in one order, whatever the batch.
+        // The kernels for x86 and ARM add the floats of a long batch in another order. The
+        // portable ones and those for RISC-V have one order for all.
         let is_portable = crate::kernels::best().name == "scalar";
-        assert!(
-            others > 0 || is_portable,
-            "nothing here shows that it matters"
-        );
+        let matters = cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) && !is_portable;
+        assert!(others > 0 || !matters, "nothing here shows that it matters");
     }
 
     /// A cache of 4-bit integers packs a chunk once the next one has some rows.
