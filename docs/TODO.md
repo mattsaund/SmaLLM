@@ -376,7 +376,8 @@ What is left for GPUs and NPUs is at the top of this page.
       portable code: 131 to 25 picoseconds per weight on the i7-14700K.
 - [x] Tile fills for these two, Q1_0, Q4_1 and Q5_1 on both, the last formats that took the portable one. They take
       18 to 45 picoseconds per weight on the i7-14700K, from 516 to 1,070, and prompts come 1.2 to 1.4 times as fast.
-- [ ] Those timed on an ARM board. They ran in an emulator only.
+- [x] Those timed on an ARM board. On a Cortex-A76 at 2.4 GHz a tile that meets four vectors takes 22 picoseconds
+      per weight for each of these formats, as for Q4_0, once it is filled.
 - [x] `--cpus`, to run on a chosen set of CPUs (one cluster) without `taskset`, as llama.cpp's `--cpu-range` does.
       Linux and Android.
 - [x] `--mlock`, opt-in, to keep the weights resident on boards with slow storage. On an SD card, pages dropped
@@ -460,8 +461,9 @@ What is left for GPUs and NPUs is at the top of this page.
       (`--model-draft`). Guessed tokens are evaluated in batches that compute exactly as single tokens do, so the
       answer is the same byte for byte. On Llama 3.2 1B a code edit came out 2.5 times as fast and a JSON list 1.8
       times, and prose no slower (i7-14700K, 8 threads).
-- [ ] Guessing measured on ARM boards, where the arithmetic of a wrong guess costs more. What a guess costs is
-      measured while generating, so it should stop where it does not pay.
+- [x] Guessing measured on ARM boards, where the arithmetic of a wrong guess costs more. What a guess costs is
+      measured while generating, so it stops where it does not pay. On a Raspberry Pi 5 code comes up to 7 percent
+      faster and a story no slower.
 - [x] EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr and Gemma 4's assistant as draft models (`--model-draft`). All are
       checked against llama.cpp on small random models. Real files were tried of DFlash 2 (Muse Glimmer 1.5) and DSpark
       (LFM2.5 1.2B, LFM3 1.7B, MiniCPM5 2B). No small one of LiLiCorr was found.
@@ -470,6 +472,10 @@ What is left for GPUs and NPUs is at the top of this page.
       blocks on GPUs.
 - [x] Up to 15 guesses at a time, and 16 conversations in a batch. Both were bound to 7 rows, since more took the
       prompts' kernels, which round in another way.
+- [ ] The same bits from the prompts' kernels and from those for single tokens on x86 and ARM, as on RISC-V. They
+      multiply the same whole numbers and add their floats in another order, and the next layers' rounding makes more
+      of that. So a prompt that is in the cache already may be answered in other words than one that is read whole,
+      at temperature 0 too, if a small model wavers between two words. `cache_prompt: false` avoids it today.
 - [x] Guessing with a draft model only as far as it pays. With the three DSpark models the answers to six questions take
       12 to 17 percent less time than with a fixed threshold, reckoned from the times of single steps.
 - [x] Multi-token prediction heads as drafters, for Qwen3.5 to 3.8 with and without experts: the block in a model's
@@ -499,7 +505,8 @@ What is left for GPUs and NPUs is at the top of this page.
       perplexity of nine models moves by less than half a percent. At 8,000 tokens Qwen3 0.6B writes 48.0 tokens per
       second with it, 37.8 with 8 bits and 27.6 with 16, and reads the prompt 10 percent slower than with 16
       (i7-14700K, 6 threads).
-- [ ] The 4-bit cache measured on an ARM board.
+- [x] The 4-bit cache measured on an ARM board. After 3,000 tokens a Raspberry Pi 5 generates as fast with it as with
+      16 bits for Qwen3 0.6B and 6 percent slower for Llama 3.2 1B, and reads the prompt 4 to 9 percent slower.
 - [x] Freeing the cache of sliding-window layers past their window (Gemma 2, Gemma 3, Gemma 4, gpt-oss, LFM2,
       Inkling), as llama.cpp does. A context that may still be cut back keeps its window and everything after the
       point where the answer starts. On Gemma 3 270M, 84 MB became 38 MB at 3,964 tokens. High value on boards:
@@ -589,7 +596,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] Generation of models under about 1 GB, 84 to 93 percent of the memory's speed on the desktop. The bus is idle
       while one thread works between the multiplies and while loops start. The other threads could fetch what the
       next multiply reads: at most 10 percent for Qwen3 0.6B and 7 for Llama 3.2 1B.
-- [ ] The prompt batch for expert models on ARM boards, not measured yet (no expert model on the A733).
+- [x] The prompt batch for expert models on ARM boards. Granite 3.1 1B A400M reads 8 percent faster on a Raspberry
+      Pi 5 with the default of 128 than with 64, and 4 percent faster again with 256.
 - [x] RWKV-7's low-rank maps, about 13 percent of single-threaded prompt time, because the float route handles
       their short rows one dot product at a time. Rows of floats meet four vectors at once now, each widened once and
       every vector's sums made in the order of a single one: prompts 5 percent faster on one thread of the i7-14700K,

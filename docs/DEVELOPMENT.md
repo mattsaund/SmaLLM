@@ -34,20 +34,9 @@ engine matches llama.cpp on real models there.
 
 The desktop's numbers against llama.cpp are in the README.
 
-0.6.1 was measured on the A733 (see "0.6.1" below). Still to measure on a
-board:
+0.6.1 was measured on the A733 (see "0.6.1" below), and 0.8.4 on both boards.
+Still to measure on a board:
 
-- Guessing ahead (`--draft-max 0` against the default), on code and on
-  prose. A wrong guess costs arithmetic, which a board has less of next to
-  its memory speed.
-- `--cache-type q8` and `q4` at contexts of several thousand tokens. At 1,500
-  `q8` costs nothing on the A733. `cargo test --release --lib cached_rows_speed
-  -- --ignored --nocapture` times what each type takes to be written and read.
-- Long prompts, whose tokens go through the cache together since 0.8.4
-  (`src/model/forward/attend.rs`). `cargo test --release --lib attention_speed --
-  --ignored --nocapture` times that against one token at a time. The desktop
-  gains 1.5 to 2.5 times. 8 or more tokens take the new way on every processor,
-  so a core where it loses would need a limit of its own.
 - Models in 16-bit and 32-bit floats, whose kernels were rewritten for 0.8.3.
   Prompts read twice as fast on the desktop. For a generated token the NEON
   kernels take two rows at a time (`lone_rows` in `src/kernels/arm.rs`), a
@@ -529,6 +518,44 @@ What the power supply loses comes on top:
 On the A733 the first guess, its two Cortex-A76 cores, is the right one. The search
 costs 2 percent there of the first 64 tokens of SmolLM2 135M, and 0.2 of 256.
 
+### Long contexts, batches and guesses
+
+All on four threads, the best of three runs.
+
+**A smaller key/value cache.** Tokens per second for a prompt of 3,000, and for 64
+generated after it. Eight bits take 56 percent of the memory of sixteen, and four
+bits 29:
+
+| Cache | Qwen3 0.6B | Llama 3.2 1B |
+|---|---|---|
+| `f16` | 120.7 / 14.1 | 98.7 / 12.3 |
+| `q8` | 119.5 / 15.0 | 97.5 / 12.0 |
+| `q4` | 110.3 / 14.0 | 94.6 / 11.6 |
+
+**The tokens of a prompt go through the cache together.** `attention_speed` times
+that on one core. It is 1.2 to 2.0 times as fast as one token after the other with
+64 positions in the cache, and 1.7 to 5.3 times with 4,096, for four shapes of
+attention and all three types of cache. So no core needs a limit of its own here.
+
+**A prompt's batch.** Tokens per second for a prompt of 512:
+
+| Batch | Granite 3.1 1B A400M | Llama 3.2 1B |
+|---|---|---|
+| 32 | 172.5 | 116.0 |
+| 64 | 195.5 | 126.3 |
+| 128 | 210.4 | 130.0 |
+| 256 | 218.7 | 125.8 |
+
+The defaults are 128 for models with experts and 64 for others.
+
+**Guessing ahead** is never slower here. Tokens per second for 200 tokens, without
+guesses and with them. The code was a class to write again with comments:
+
+| Model | Code | A story |
+|---|---|---|
+| Qwen3 0.6B | 27.8, 28.3 | 28.5, 29.1 |
+| Llama 3.2 1B | 14.8, 15.9 | 14.9, 14.9 |
+
 ### Cold starts from an SD card
 
 A board that has just started has nothing of a model in memory. The Pi's card reads
@@ -713,8 +740,8 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
    and 128 for models with experts, whose batch is split among the experts
    its tokens are routed to. Where prompts have more than 8 threads both are
    twice as large, which was measured on x86, where 20 threads found too
-   little to share out. The dense default was measured on the A733,
-   the expert one only on x86. Time `-b 32`, `64`,
+   little to share out. The dense default was measured on the A733, and
+   both on the Raspberry Pi 5. Time `-b 32`, `64`,
    `128` and `256` on an expert model on a board, alternating and starting
    each run at the same temperature, and watch the memory `bench` reports.
 6. **Memory.** `smallm bench` prints what the process holds. Compare with
@@ -729,9 +756,6 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
   A733's two A76 cores (41.5 against 44.5 tokens per second; it was 3.6
   times slower), and 2 to 8 percent on all eight. See "After the NEON work"
   above for what is left.
-- **NEON kernels not timed yet.** Those of the ternary formats TQ1_0 and
-  TQ2_0, and the tile fills of these, Q1_0, Q4_1 and Q5_1, were tested in an
-  emulator only. `kernel_speed` times them on a board.
 - **Row kernels for four vectors** exist for floats, Q4_K, Q6_K and the
   32-weight block formats (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4). The
   other formats unpack a row once per vector when several requests run
