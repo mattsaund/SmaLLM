@@ -30,7 +30,8 @@ pub const CHECK_WEIGHTS: Spec = value(
     "A file with the checksums of the model's files, as 'cksum -a crc32b' prints them. It is made \
      from what is on the drive if it is not there. The model is held against it at the start, and \
      then checked in memory, so that nothing counts that was made with a bit of it flipped. This \
-     is for computers whose memory does not correct errors, and for models on the CPU",
+     is for computers whose memory does not correct errors, and for models on the CPU. A name \
+     without a folder is looked for where the program runs, and then next to this file",
 );
 
 /// The file with the checksums of a model.
@@ -63,8 +64,11 @@ impl Weights {
         };
         let mut listed = Vec::new();
         for (sum, name) in lines {
-            let map = Mapping::open(Path::new(name));
-            let map = Arc::new(map.map_err(|error| Failure::from(format!("{name}: {error}")))?);
+            let place = place_of(name, path);
+            let map = Mapping::open(&place).map_err(|error| {
+                Failure::from(format!("{shown} has a line for {name}: {error}"))
+            })?;
+            let map = Arc::new(map);
             if sum_of(&map) != sum {
                 eprintln!("smallm: {name} is damaged in memory. It is read from the drive again");
                 let reason = match map.read_again() {
@@ -79,7 +83,7 @@ impl Weights {
                     )));
                 }
             }
-            listed.push(whole_path(Path::new(name)));
+            listed.push(whole_path(&place));
         }
         Ok(Weights {
             path: path.to_path_buf(),
@@ -127,6 +131,19 @@ impl Weights {
             }
         }
         Ok(Integrity::of(files))
+    }
+}
+
+/// Where the file is that the list at `list` names. As with `cksum -c`, that is
+/// seen from the folder that the program runs in. A name that is not found there
+/// may be that of a file next to the list. Whichever it is, it only counts if the
+/// program opens the same file.
+fn place_of(name: &str, list: &Path) -> PathBuf {
+    let here = PathBuf::from(name);
+    let beside = list.parent().unwrap_or(Path::new("")).join(name);
+    match !here.exists() && beside.exists() {
+        true => beside,
+        false => here,
     }
 }
 
@@ -183,6 +200,16 @@ mod tests {
         assert!(watch(&[&second]).unwrap().holds());
         let relative = folder.join("..").join(folder.file_name().unwrap());
         assert!(watch(&[&relative.join("c.gguf")]).is_ok());
+
+        // Names without a folder are those of files next to the list, wherever the
+        // program runs. One that is nowhere is named with the list it came from.
+        std::fs::write(&list, "1200128334 4 c.gguf\n").unwrap();
+        assert!(watch(&[&second]).unwrap().holds());
+        std::fs::write(&list, "1200128334 4 d.gguf\n").unwrap();
+        let failure = watch(&[&second]).err().unwrap();
+        let named = format!("{} has a line for d.gguf: ", list.display());
+        assert!(!failure.again && failure.message.starts_with(&named));
+        std::fs::write(&list, &text).unwrap();
 
         // A bit that is another one on the drive too stays so.
         let mut damaged = bytes.clone();

@@ -670,7 +670,9 @@ smallm serve model.gguf --check-weights model.sum
 ```
 
 `model.sum` has the checksums of the model's files, as `cksum -a crc32b` prints
-them. If it is not there, the first run makes it, from what is on the drive.
+them. If it is not there, the first run makes it, from what is on the drive. A name
+in it without a folder is looked for where the program runs, and then next to
+`model.sum`.
 
 - **At each start** the files are held against it, before anything is read from
   them. One that does not fit is read from the drive again.
