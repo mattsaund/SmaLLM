@@ -88,6 +88,7 @@ mod sys {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::time::Duration;
 
         #[test]
         fn a_message_arrives_and_none_waits() {
@@ -111,9 +112,22 @@ mod sys {
             std::fs::remove_file(&path).unwrap();
             notifier.send("X_COUNT=4");
             let watcher = UnixDatagram::bind(&path).unwrap();
-            notifier.send("X_COUNT=5");
-            let len = watcher.recv(&mut message).unwrap();
-            assert_eq!(&message[..len], b"X_COUNT=5");
+            watcher
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            // illumos may bring it a message that waited for the old one, and Haiku an
+            // empty one. The new ones follow.
+            let mut others = 0;
+            loop {
+                notifier.send("X_COUNT=5");
+                let len = watcher.recv(&mut message).unwrap();
+                if &message[..len] == b"X_COUNT=5" {
+                    break;
+                }
+                others += 1;
+                let text = message[..len].escape_ascii();
+                assert!(others < 5 && cfg!(not(target_os = "linux")), "{text}");
+            }
             let _ = std::fs::remove_file(&path);
         }
 

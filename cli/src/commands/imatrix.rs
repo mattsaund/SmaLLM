@@ -254,9 +254,10 @@ mod tests {
 
     #[test]
     fn the_new_file_is_named_after_the_model() {
-        let name = |path: &str| beside(Path::new(path)).display().to_string();
-        assert_eq!(name("a/Model-1B-F16.gguf"), "a/Model-1B-F16.imatrix");
-        assert_eq!(name("m-00001-of-00003.gguf"), "m.imatrix");
+        // As paths, since Windows has another separator.
+        let is_named = |path: &str, name| assert_eq!(beside(Path::new(path)), Path::new(name));
+        is_named("a/Model-1B-F16.gguf", "a/Model-1B-F16.imatrix");
+        is_named("m-00001-of-00003.gguf", "m.imatrix");
     }
 
     #[test]

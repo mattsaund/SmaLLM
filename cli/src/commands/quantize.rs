@@ -528,20 +528,20 @@ mod tests {
 
     #[test]
     fn the_new_type_takes_the_place_of_the_old_one_in_the_name() {
-        let named = |path: &str, mix| beside(Path::new(path), mix).display().to_string();
+        // As paths, since Windows has another separator.
+        let is_named = |path: &str, mix, name| {
+            assert_eq!(beside(Path::new(path), mix), Path::new(name));
+        };
         let q4 = Some(Mix::Q4KM);
-        assert_eq!(
-            named("m/Qwen3-0.6B-F16.gguf", q4),
-            "m/Qwen3-0.6B-Q4_K_M.gguf"
-        );
-        assert_eq!(named("qwen-fp16.gguf", q4), "qwen-Q4_K_M.gguf");
-        assert_eq!(named("Kimi.bf16.gguf", q4), "Kimi-Q4_K_M.gguf");
-        assert_eq!(named("Kimi-Q8_0.gguf", Some(Mix::Q6K)), "Kimi-Q6_K.gguf");
+        is_named("m/Qwen3-0.6B-F16.gguf", q4, "m/Qwen3-0.6B-Q4_K_M.gguf");
+        is_named("qwen-fp16.gguf", q4, "qwen-Q4_K_M.gguf");
+        is_named("Kimi.bf16.gguf", q4, "Kimi-Q4_K_M.gguf");
+        is_named("Kimi-Q8_0.gguf", Some(Mix::Q6K), "Kimi-Q6_K.gguf");
         // The number is that of the model, although 1 is also F16.
-        assert_eq!(named("Llama-3.1.gguf", q4), "Llama-3.1-Q4_K_M.gguf");
+        is_named("Llama-3.1.gguf", q4, "Llama-3.1-Q4_K_M.gguf");
         let part = "Big-F16-00001-of-00003.gguf";
-        assert_eq!(named(part, q4), "Big-Q4_K_M.gguf");
-        assert_eq!(named(part, None), "Big-F16.gguf");
+        is_named(part, q4, "Big-Q4_K_M.gguf");
+        is_named(part, None, "Big-F16.gguf");
     }
 
     #[test]

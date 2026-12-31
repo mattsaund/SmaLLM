@@ -190,7 +190,7 @@ mod tests {
         }
 
         /// Flips a bit of the byte at `at`, on the drive as well.
-        #[cfg_attr(target_os = "openbsd", allow(dead_code))]
+        #[cfg_attr(any(target_os = "openbsd", target_vendor = "apple"), allow(dead_code))]
         fn flip(&self, at: usize) {
             let byte = std::fs::read(&self.0).unwrap()[at] ^ 16;
             let mut file = OpenOptions::new().write(true).open(&self.0).unwrap();
@@ -209,9 +209,10 @@ mod tests {
         Arc::new(Mapping::open(&model.0).unwrap())
     }
 
-    // OpenBSD keeps what is written to a file apart from what is mapped of it, so there
-    // is no way for a test to change the memory of a model there.
-    #[cfg(not(target_os = "openbsd"))]
+    // OpenBSD keeps what is written to a file apart from what is mapped of it. Apple's
+    // systems leave a private mapping as the file was when it was made. So there is no way
+    // for a test to change the memory of a model there.
+    #[cfg(not(any(target_os = "openbsd", target_vendor = "apple")))]
     #[test]
     fn a_flipped_bit_of_a_model_is_noticed() {
         let models = [Model::new("a"), Model::new("b")];
