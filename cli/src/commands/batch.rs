@@ -34,7 +34,7 @@ const LAST_SAVE: Duration = Duration::from_secs(2);
 /// How many times a request may get nowhere when the command line does not say.
 const TRIES: usize = 3;
 
-const SPECS: [Spec; 8] = [
+const SPECS: [Spec; 9] = [
     value(
         "parallel",
         None,
@@ -52,6 +52,13 @@ const SPECS: [Spec; 8] = [
          more of its answer than before, until the request gets an error (default: 3)",
     ),
     value(
+        "context-space",
+        None,
+        "Megabytes of the drive for what the model has come to in requests that an earlier run \
+         had begun. The next run goes on from there and does not read their prompts again, which \
+         may take longer than the power lasts (default: what it takes, 0 for none)",
+    ),
+    value(
         "sum",
         None,
         "A file that says what the results have to be, once every request has its own: their \
@@ -66,7 +73,7 @@ const SPECS: [Spec; 8] = [
 
 /// Options that change how fast the answers come and not what they are. The
 /// others belong to the job.
-const HARMLESS: [&str; 14] = [
+const HARMLESS: [&str; 15] = [
     "threads",
     "threads-batch",
     "cpus",
@@ -78,6 +85,7 @@ const HARMLESS: [&str; 14] = [
     "model-draft",
     "save-every",
     "tries",
+    "context-space",
     "sum",
     "check-weights",
     "stall-limit",
@@ -113,7 +121,9 @@ pub fn help() -> String {
          the results are those of a job that was never broken off, to the byte.\n\
          The number of threads may be another one each time. Until the job is\n\
          done, <results>.journal keeps what is not in the results yet, and a\n\
-         checksum of each result that is. One that was damaged is made again.\n\n\
+         checksum of each result that is. One that was damaged is made again.\n\
+         For requests that were broken off <results>.context-N keeps what the\n\
+         model has come to, so their prompts need not be read again.\n\n\
          The program ends with one of these, or by a crash, after which the same\n\
          command goes on too:\n\n\
          \x20 0    every request has its result\n\
@@ -177,6 +187,8 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         tries: number(&args, "tries")?.unwrap_or(TRIES).max(1),
         sum: args.get("sum").map(PathBuf::from),
         checks: weights.is_some(),
+        contexts: number::<u64>(&args, "context-space")?
+            .map_or(u64::MAX, |megabytes| megabytes.saturating_mul(1 << 20)),
     };
     term::before_the_end(|status| {
         WATCH.stopping();
@@ -203,7 +215,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     server.model_id = id;
     if let Some(weights) = weights {
         let integrity = weights.watch(open_files())?;
-        opened.guard(Box::new(move || integrity.holds()));
+        opened.guard(Arc::new(move || integrity.holds()));
     }
     drop(loading);
     WATCH.ready();

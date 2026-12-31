@@ -27,8 +27,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use smallm::model::IsWhole;
 use smallm::{files, pulse};
 
+use super::contexts::Contexts;
 use super::journal::{Head, Journal, Notes, Past};
 use super::request::{Line, Lines};
 use super::{Plan, lock, reply, sum};
@@ -82,12 +84,13 @@ pub struct Book {
     at_work: Vec<AtWork>,
     /// What earlier runs left of requests that are still to be begun.
     pasts: BTreeMap<usize, Past>,
+    /// Where the contexts of requests are kept that were begun before.
+    contexts: Contexts,
+    /// Requests whose contexts go once their results are safe.
+    spent: Vec<usize>,
     /// How to check the model, if what is made counts only after that.
     guard: Option<Guard>,
 }
-
-/// Tells whether the model is whole in memory.
-pub type IsWhole = Box<dyn Fn() -> bool + Send>;
 
 struct Guard {
     is_whole: IsWhole,
@@ -199,14 +202,18 @@ impl Book {
             waiting,
             at_work: Vec::new(),
             pasts,
+            contexts: Contexts::of(plan),
+            spent: Vec::new(),
             guard: None,
         };
         book.catch_up().map_err(system)?;
+        book.contexts.clean(|number| !book.has(number));
         Ok(book)
     }
 
     /// Has `is_whole` check the model from now on. It is whole at this time.
     pub fn guard(&mut self, is_whole: IsWhole) {
+        self.contexts.guard(&is_whole);
         self.guard = Some(Guard {
             is_whole,
             checked: Instant::now(),
@@ -263,11 +270,14 @@ impl Book {
     }
 
     /// Takes note that work on request `number` begins. `seed` is for its
-    /// answers. Gives where their tokens go, with those that are there already.
+    /// answers, and no other request has it. Gives where their tokens go, with
+    /// those that are there already.
     pub fn begin(&mut self, number: usize, seed: u64) -> io::Result<Arc<InJob>> {
-        let past = self.pasts.remove(&number).unwrap_or_default();
+        let past = self.pasts.remove(&number);
+        let context = self.contexts.of_request(number, seed, past.is_some());
+        let past = past.unwrap_or_default();
         let label = format!("request {}", number + 1);
-        let job = Arc::new(InJob::new(label, seed, past.answers));
+        let job = Arc::new(InJob::new(label, seed, past.answers, context));
         self.journal.begun(number)?;
         self.at_work.push(AtWork {
             number,
@@ -280,7 +290,11 @@ impl Book {
     /// Takes the result of request `number`, a line without its end.
     pub fn finish(&mut self, number: usize, result: String) -> io::Result<()> {
         let made = Made::new(result);
-        self.at_work.retain(|work| work.number != number);
+        let done = self.at_work.iter().position(|work| work.number == number);
+        let done = done.map(|at| self.at_work.swap_remove(at));
+        if done.is_some_and(|work| work.job.context.is_some()) {
+            self.spent.push(number);
+        }
         self.pasts.remove(&number);
         if number != self.written() {
             self.journal.result(number, made.result())?;
@@ -311,7 +325,18 @@ impl Book {
     pub fn sync(&mut self) -> io::Result<()> {
         self.sync_results()?;
         self.note_news()?;
-        self.journal.sync()
+        self.journal.sync()?;
+        self.let_go();
+        Ok(())
+    }
+
+    /// Deletes the contexts of requests whose results are safe.
+    fn let_go(&mut self) {
+        // With a guard, results count once the model was checked.
+        if self.guard.is_none() || !self.journal.is_doubtful() {
+            let spent = self.spent.drain(..);
+            spent.for_each(|number| self.contexts.delete(number));
+        }
     }
 
     /// The same, and has all of it count, for which the model may have to be
@@ -323,7 +348,9 @@ impl Book {
         if self.journal.is_doubtful() && self.guard.as_ref().is_some_and(is_time) {
             self.check_model()?;
         }
-        self.journal.sync()
+        self.journal.sync()?;
+        self.let_go();
+        Ok(())
     }
 
     /// The same, before the program ends with `status`, as it was asked to.
@@ -334,10 +361,13 @@ impl Book {
             self.check_model()?;
         }
         self.journal.stopped(status)?;
-        self.journal.sync()
+        self.journal.sync()?;
+        self.let_go();
+        Ok(())
     }
 
-    /// Writes the tokens that came since the last time into the journal.
+    /// Writes the tokens that came since the last time into the journal, and
+    /// which contexts were saved.
     fn note_news(&mut self) -> io::Result<()> {
         for work in &mut self.at_work {
             for (answer, record) in work.job.records().iter().enumerate() {
@@ -345,6 +375,17 @@ impl Book {
                     self.journal.wrote(work.number, answer, from, &tokens)?;
                     work.tries = 0;
                 }
+            }
+            let Some(context) = &work.job.context else {
+                continue;
+            };
+            if context.take_news() {
+                self.journal.kept(work.number)?;
+                work.tries = 0;
+            }
+            if let Some(trouble) = context.take_trouble() {
+                let label = &work.job.label;
+                eprintln!("{label}: its context is not kept from here on: {trouble}");
             }
         }
         Ok(())
@@ -355,7 +396,11 @@ impl Book {
     /// as this run may end like those.
     pub fn in_doubt(&self) -> Option<bool> {
         let doubtful = self.at_work.iter().filter(|work| work.tries > 0);
-        let news = |work: &AtWork| work.job.records().iter().any(|record| record.has_news());
+        let news = |work: &AtWork| {
+            let context = work.job.context.as_ref();
+            context.is_some_and(|context| context.has_news())
+                || work.job.records().iter().any(|record| record.has_news())
+        };
         doubtful.map(news).reduce(|any, news| any || news)
     }
 
@@ -421,6 +466,7 @@ impl Book {
                 number + 1
             )));
         }
+        self.contexts.clean(|_| false);
         if let Some(path) = &self.sum {
             let all = self.done.iter().copied().fold(Sum::default(), Sum::then);
             sum::write(path, &self.name, all)?;

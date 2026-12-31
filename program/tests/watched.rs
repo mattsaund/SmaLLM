@@ -136,6 +136,93 @@ fn a_job_that_is_killed_again_and_again_has_the_same_results() {
     assert!(!Path::new(&format!("{broken}.journal")).exists());
 }
 
+/// Where the power never lasts until a prompt is read, a job gets to its end all
+/// the same: what the model has come to is on the drive.
+#[test]
+fn a_job_gets_on_within_a_prompt() {
+    let Some(model) = model().filter(|_| starts()) else {
+        return;
+    };
+    let model = model.to_str().unwrap();
+    let folder = Folder::new("prompt");
+    let (requests, whole, broken) = (
+        folder.path("requests.jsonl"),
+        folder.path("whole.jsonl"),
+        folder.path("broken.jsonl"),
+    );
+    let story = "Once upon a time, there was a little girl named Lily. She had a red ball. ";
+    let mut lines = String::new();
+    for number in 0..2 {
+        let prompt = format!("Story {number}. {}", story.repeat(9));
+        let sampling = format!("\"max_tokens\":60,\"temperature\":{number}");
+        lines += &format!("{{\"prompt\":\"{prompt}\",{sampling}}}\n");
+    }
+    std::fs::write(&requests, lines).unwrap();
+    let run = |results: &str| {
+        // It reads slowly, in small batches, and saves as often as it may.
+        let often = ["--save-every", "0.01", "--tries", "3", "--batch", "8"];
+        let how = ["--device", "cpu", "--parallel", "1", "--threads", "1"];
+        let mut command = smallm(&["batch", model, &requests, results]);
+        command.args(often).args(how);
+        command
+    };
+    assert_eq!(run(&whole).status().unwrap().code(), Some(0));
+    let results = std::fs::read_to_string(&whole).unwrap();
+    assert_eq!(results.matches("\"status_code\":200").count(), 2);
+
+    // Each run ends as soon as it has saved something. A request that gets
+    // nowhere is given up after three of them, so each has to get on.
+    let size = |name: &str| std::fs::metadata(folder.path(name)).map_or(0, |of| of.len());
+    let sizes = || [0, 1].map(|number| size(&format!("broken.jsonl.context-{number}")));
+    let (mut kills, mut most) = (0, 0);
+    // Requests that were begun. The first run of each saves only that.
+    let mut begun = Vec::new();
+    loop {
+        let before = sizes();
+        let mut job = Running(run(&broken).spawn().unwrap());
+        let ended = loop {
+            if let Some(status) = job.0.try_wait().unwrap() {
+                break Some(status);
+            }
+            let journal = std::fs::read_to_string(folder.path("broken.jsonl.journal"));
+            let journal = journal.unwrap_or_default();
+            let is_new = |number: &usize| {
+                !begun.contains(number) && journal.contains(&format!("{{\"begun\":{number}}}"))
+            };
+            if let Some(number) = [0, 1].into_iter().find(is_new) {
+                begun.push(number);
+                break None;
+            }
+            if sizes()
+                .iter()
+                .zip(&before)
+                .any(|(now, before)| now > before)
+            {
+                break None;
+            }
+            std::thread::sleep(Duration::from_micros(300));
+        };
+        most = most.max(sizes().into_iter().max().unwrap_or(0));
+        if let Some(status) = ended {
+            assert_eq!(status.code(), Some(0));
+            break;
+        }
+        kills += 1;
+        assert!(kills < 5000, "it gets nowhere");
+    }
+    println!("{kills} kills, contexts of up to {most} bytes");
+    assert!(kills > 2 && most > 0);
+    assert_eq!(std::fs::read_to_string(&broken).unwrap(), results);
+    assert_eq!(sizes_left(&folder), 0);
+}
+
+/// How many contexts a job has left behind.
+fn sizes_left(folder: &Folder) -> usize {
+    let files = std::fs::read_dir(&folder.0).unwrap().flatten();
+    let names = files.map(|file| file.file_name().to_string_lossy().into_owned());
+    names.filter(|name| name.contains("context")).count()
+}
+
 #[test]
 fn the_status_says_whether_to_try_again() {
     if !starts() {

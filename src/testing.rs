@@ -398,6 +398,8 @@ pub(crate) struct TinyModel {
     pub seed: u64,
     /// Texts of some control tokens, instead of plain words.
     pub controls: Vec<(usize, &'static str)>,
+    /// Texts of some plain words.
+    pub words: Vec<(usize, &'static str)>,
     /// More settings of the file, texts, numbers and flags, by their whole
     /// names.
     pub texts: Vec<(&'static str, &'static str)>,
@@ -545,6 +547,7 @@ impl TinyModel {
             ssm_norms: false,
             seed: 1,
             controls: Vec::new(),
+            words: Vec::new(),
             texts: Vec::new(),
             numbers: Vec::new(),
             flags: Vec::new(),
@@ -1260,10 +1263,11 @@ impl TinyModel {
                 0 => "<unk>".to_string(),
                 1 => "<s>".to_string(),
                 2 => "</s>".to_string(),
-                _ => match self.control(id) {
-                    Some(text) => text.to_string(),
-                    None => format!("w{id}"),
-                },
+                _ => {
+                    let mut named = self.controls.iter().chain(&self.words);
+                    let named = named.find(|(named, _)| *named == id);
+                    named.map_or_else(|| format!("w{id}"), |(_, text)| text.to_string())
+                }
             })
             .collect();
         let refs: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();

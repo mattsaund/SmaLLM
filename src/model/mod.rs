@@ -53,6 +53,7 @@ mod given;
 mod head_norm;
 mod hyper;
 mod inkling;
+mod kept;
 mod kv;
 mod matmul;
 mod media;
@@ -98,6 +99,7 @@ pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
 pub(crate) use encoder::{Stack, StackShape};
 pub use head_norm::HeadNorm;
+pub use kept::{IsWhole, Keeping, Kept};
 pub use kv::CacheType;
 pub(crate) use matmul::{ActScratch, Engine, Target};
 pub use media::{

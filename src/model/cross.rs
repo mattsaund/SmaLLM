@@ -169,7 +169,7 @@ impl Encoded {
     pub fn save_to(&self, out: &mut Writer<'_>) -> Result<()> {
         out.u64(self.tokens.len() as u64)?;
         out.u32s(&self.tokens)?;
-        self.kv.save_to(out)
+        self.kv.save_to(0, out)
     }
 
     /// Reads what [`save_to`](Self::save_to) wrote, of at most `limit`

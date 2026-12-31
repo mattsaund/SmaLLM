@@ -162,6 +162,7 @@ SmaLLM/
 │   │   ├── conv.rs          short convolution state, with rollback
 │   │   ├── recurrent.rs     recurrent block states, with saved copies
 │   │   ├── state.rs         saves a context to a file and loads it
+│   │   ├── kept.rs          a context on the drive that grows with the one in memory
 │   │   ├── rwkv.rs          RWKV blocks: time and channel mixing with a state
 │   │   ├── inkling.rs       Inkling 2's weights
 │   │   ├── hyper.rs         the weights of hyper-connections
@@ -231,6 +232,7 @@ SmaLLM/
 │   │   ├── plain.rs         small models, plain math and damaged files, for tests
 │   │   ├── tests.rs         the forward pass against a slow oracle
 │   │   ├── tests/adapters.rs  LoRA adapters and control vectors, against merged weights
+│   │   ├── tests/kept.rs    contexts that were kept, in parts and with damage
 │   │   ├── tests/media.rs   media in a context, against the oracle
 │   │   ├── tests/streams.rs  models with hyper-connections, against one of their own
 │   │   ├── tests/unusual.rs  the models with parts of their own
@@ -376,6 +378,7 @@ SmaLLM/
 │   │   ├── stream.rs        token bytes to text, stop strings
 │   │   ├── rail.rs          keeps an answer to a grammar
 │   │   ├── record.rs        the tokens of an answer, for one that is broken off and goes on
+│   │   ├── left.rs          goes on from the context that an earlier run left
 │   │   └── guess.rs         guesses tokens ahead (speculative decoding)
 │   ├── speech.rs            text to speech: OuteTTS's prompt and codes
 │   ├── speech/
@@ -424,6 +427,7 @@ SmaLLM/
 │       │   ├── reply.rs     a response of the server as a line of results
 │       │   ├── book.rs      the results and the journal, kept in step
 │       │   ├── journal.rs   what is kept beside the results while a job runs
+│       │   ├── contexts.rs  what the model has come to in requests begun before
 │       │   ├── sum.rs       says what the results have to be, once they are done
 │       │   ├── lock.rs      keeps two programs from working on the same job
 │       │   └── tests.rs     jobs broken off at every kind of moment

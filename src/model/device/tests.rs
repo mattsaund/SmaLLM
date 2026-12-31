@@ -715,6 +715,57 @@ fn contexts_are_saved_and_loaded() {
     }
 }
 
+/// What is kept of a context in parts comes back on the same device to the last
+/// bit, and goes on elsewhere too.
+#[test]
+#[ignore = "needs a GPU"]
+fn contexts_come_back_from_their_parts() {
+    let Some(info) = device() else { return };
+    let part = |session: &Session, since: usize| {
+        let mut part = Vec::new();
+        let sum = session.save_part(since, b"", &mut part).unwrap();
+        part.extend(sum.to_le_bytes());
+        part
+    };
+    for arch in ["llama", "gemma2", "deepseek2", "lfm2", "granitehybrid"] {
+        if arch == "deepseek2" && !gpu::has(&info, Feature::Latent) {
+            continue;
+        }
+        let mut tiny = match arch {
+            "deepseek2" => latent(TensorType::F32),
+            arch => TinyModel::new(arch, TensorType::F32),
+        };
+        if arch == "gemma2" {
+            tiny.window = 40;
+        }
+        let model = Arc::new(Model::from_bytes(tiny.build()).unwrap());
+        let tokens = random_tokens(&model, 640);
+        let gpu = || Some(info.clone());
+        for (from, to) in [(gpu(), gpu()), (gpu(), None), (None, gpu())] {
+            let same = from.is_some() && to.is_some();
+            let what = format!("{arch}, on a GPU {} and {}", from.is_some(), to.is_some());
+            let mut first = session(&model, 64, from);
+            let mut other = session(&model, 64, to);
+            // Within a tile of 16 rows, within a page of 256, and on the edges.
+            let mut since = 0;
+            for end in [5, 64, 250, 256, 300, 513, 600, 601, 607] {
+                first.eval(&tokens[since..end]).unwrap();
+                let part = part(&first, since);
+                other.restore_part(&mut &part[..]).unwrap();
+                since = end;
+            }
+            other.catch_up();
+            for step in [&tokens[607..608], &tokens[608..609], &tokens[609..]] {
+                first.eval(step).unwrap();
+                other.eval(step).unwrap();
+                let off = difference(first.logits(), other.logits());
+                let most = if same { 0.0 } else { 0.01 };
+                assert!(off <= most, "{what}: off by {off}");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn layers_may_be_split_between_devices() {

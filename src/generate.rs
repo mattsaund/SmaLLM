@@ -16,6 +16,7 @@
 mod calls;
 mod channels;
 mod guess;
+mod left;
 mod marks;
 mod rail;
 mod record;
@@ -29,7 +30,7 @@ use crate::chat::{Format, Marks, Message, ToolCall};
 use crate::error::{Error, Result};
 use crate::grammar::Grammar;
 use crate::media::{self, Attachment};
-use crate::model::{Prompt, Session};
+use crate::model::{Applied, Kept, Prompt, Session};
 use crate::pulse;
 use crate::sampler::{Sampler, SamplerConfig, Step};
 use crate::tokenizer::Tokenizer;
@@ -147,6 +148,12 @@ pub struct Options {
     /// off, are gone through again, several at a time, and the answer goes on
     /// after them. All of its text is reported, that of an earlier run too.
     pub record: Option<Arc<Record>>,
+    /// Where the context is kept while the answer is made. What an earlier run
+    /// of the same request left there is gone on from, without reading the
+    /// prompt or the answer again. Not with a model whose encoder reads the
+    /// prompt. With [`probabilities`](Options::probabilities), it is kept while
+    /// the prompt is read and no longer.
+    pub kept: Option<Arc<Kept>>,
     /// End the answer where a line after its first begins with fewer blanks
     /// than this, for filling in code that is indented.
     pub indent: usize,
@@ -694,11 +701,49 @@ pub(crate) fn run_prompt_beside(
     let options = Options {
         // A guess would run past the place where a token is not next.
         guess: Some(0),
+        kept: None,
         ..options.clone()
     };
     let result = run_loop(session, prompt, &options, Some(aside), on_piece);
     session.rest();
     result
+}
+
+/// Cuts the context back to what `prompt` shares with it, as far as it was read
+/// with the adapters as `applied` has them. Returns how much that is. The last
+/// token of a prompt is always evaluated, to get fresh logits. Media is kept
+/// whole or not at all.
+fn shared_start(
+    session: &mut Session,
+    prompt: &Prompt,
+    applied: &Applied,
+    options: &Options,
+) -> usize {
+    let end = prompt.len() - 1;
+    let shared = session
+        .tokens()
+        .iter()
+        .zip(prompt.tokens())
+        .take_while(|(have, want)| have == want && !options.fresh)
+        .count()
+        .min(applied.same(session.applied()))
+        .min(end);
+    // The last token may be read by itself, and the batch before it ends there.
+    let shared = match options.exact {
+        true => session.whole(shared, end),
+        false => shared,
+    };
+    session.truncate(prompt.floor(shared));
+    // Where embeddings cannot be read again, less of it is left.
+    let reused = prompt.floor(session.tokens().len());
+    session.truncate(reused);
+    // A state that was built again from another place than a batch's start is
+    // not what this prompt would leave.
+    if options.exact && session.whole(reused, end) != reused {
+        session.clear();
+        return 0;
+    }
+    reused
 }
 
 /// [`run_prompt_with`], compiled once, whatever the callback.
@@ -805,37 +850,22 @@ fn run_loop(
         }
     };
 
-    // Keep the part of the context the prompt shares with it, as far as it
-    // was read with the same adapters. The last prompt token is always
-    // evaluated, to get fresh logits. Media is kept whole or not at all.
-    let shared = session
-        .tokens()
-        .iter()
-        .zip(prompt.tokens())
-        .take_while(|(have, want)| have == want && !options.fresh)
-        .count()
-        .min(applied.same(session.applied()))
-        .min(prompt.len() - 1);
-    // The last token of a prompt may be read by itself.
-    let end = prompt.len() - 1;
-    let shared = match options.exact {
-        true => session.whole(shared, end),
-        false => shared,
+    // What an earlier run left of this very answer is all of use.
+    let keeps = options.kept.as_ref().filter(|_| decoder_start.is_none());
+    let left = keeps.and_then(|kept| left::find(kept, session, prompt, &applied));
+    let reused = match &left {
+        Some(_) => session.tokens().len().min(prompt.len()),
+        None => shared_start(session, prompt, &applied, options),
     };
-    session.truncate(prompt.floor(shared));
-    // Where embeddings cannot be read again, less of it is left.
-    let mut reused = prompt.floor(session.tokens().len());
-    session.truncate(reused);
-    // A state that was built again from another place than a batch's start is
-    // not what this prompt would leave.
-    if options.exact && session.whole(reused, end) != reused {
-        session.clear();
-        reused = 0;
-    }
     session.adapt(applied);
     session.start_prompt();
     pulse::reads(prompt.len(), reused);
-    session.eval_prompt(prompt, reused)?;
+    if reused < prompt.len() {
+        session.keep_in(keeps.cloned());
+        let read = session.eval_prompt(prompt, reused);
+        session.keep_in(None);
+        read?;
+    }
     session.start_answer();
     let prompt_time = start.elapsed();
 
@@ -907,13 +937,25 @@ fn run_loop(
     let record = options.record.as_deref();
     // Tokens of the answer, as the record counts them.
     let mut written = 0;
+    // Those that an earlier run left, of which the context has all but the last.
+    let mut known = left.as_ref().map_or(&[][..], |left| &left.tokens);
+    // Whether the context is no longer the prompt and the answer.
+    let mut slid = false;
     let finish = 'answer: loop {
         let full = options.max_tokens > 0 && counted(generated, reasoned) >= options.max_tokens;
         if full || options.prompt_only {
             break Finish::Length;
         }
         guesses.clear();
-        if let Some(token) = pending.take() {
+        if let Some((_, before)) = known.split_last() {
+            // They are like guesses that were evaluated, and all of them right.
+            guesses.extend_from_slice(before);
+        } else if let Some(token) = pending.take() {
+            // How likely the tokens were is not kept, nor what a context dropped.
+            let keeps = keeps.filter(|_| !slid && options.probabilities.is_none());
+            if let Some(kept) = keeps.filter(|kept| kept.is_due()) {
+                kept.save(session, &left::note(prompt.len(), token, &sampler));
+            }
             if session.tokens().len() >= session.n_ctx() {
                 // Make room by dropping the older half of what may go.
                 let len = session.tokens().len();
@@ -922,6 +964,7 @@ fn run_loop(
                     break Finish::Context;
                 }
                 session.shift(start, (len - start) / 2);
+                slid = true;
                 dropped += len - session.tokens().len();
                 if session.tokens().len() == len {
                     break Finish::Context;
@@ -1013,7 +1056,10 @@ fn run_loop(
         let base = session.tokens().len() - guesses.len();
         let mut right = 0;
         let ended = loop {
+            let before = known.get(right).copied();
             let logits = match guesses.len() {
+                // They were looked at in the earlier run.
+                _ if before.is_some() => &[],
                 0 => session.logits(),
                 _ => session.row_logits(right),
             };
@@ -1022,7 +1068,10 @@ fn run_loop(
             let holding = rail.as_mut().filter(|rail| rail.holds(&channels));
             if let Some(holding) = holding.filter(|_| closing.is_empty()) {
                 let around = (&channels, tokenizer);
-                held = holding.sample(&mut sampler, logits, history, around)?;
+                held = match before {
+                    Some(token) => holding.follow(token, around)?,
+                    None => holding.sample(&mut sampler, logits, history, around)?,
+                };
                 if held.is_none() && !holding.is_part() {
                     break Some(Finish::End);
                 }
@@ -1042,7 +1091,8 @@ fn run_loop(
                     token
                 }
                 None => {
-                    let token = held.unwrap_or_else(|| sampler.sample(logits, history));
+                    let picked = held.or(before);
+                    let token = picked.unwrap_or_else(|| sampler.sample(logits, history));
                     sampler.accept();
                     let ends = aside.as_ref().and_then(|aside| aside.ends(token));
                     if ends.unwrap_or_else(|| tokenizer.is_end(token)) {
@@ -1212,10 +1262,15 @@ fn run_loop(
         if !guesses.is_empty() {
             // Take the wrong guesses out of the context.
             session.truncate(base + right);
+        }
+        if let Some(left) = left.as_ref().filter(|_| !known.is_empty()) {
+            left.resume(&mut sampler);
+            known = &[];
+        } else {
             guessed += guesses.len();
             accepted += right;
+            guesser.turned_out(source, guesses.len(), right);
         }
-        guesser.turned_out(source, guesses.len(), right);
         if let Some(finish) = ended {
             break 'answer finish;
         }
@@ -1722,7 +1777,7 @@ mod tests {
     }
 
     /// Answers of every kind that a request may ask for.
-    fn kinds_of_answers() -> Vec<Options> {
+    pub(super) fn kinds_of_answers() -> Vec<Options> {
         let grammar =
             Grammar::parse("root ::= (\"w4w5w6w7\" [0-9] \"w8\" | \"w9w10w11\"){3,20} \"w12\"");
         let grammar = Arc::new(grammar.unwrap());

@@ -279,10 +279,11 @@ impl ConvState {
         first.max(kept).min(self.len)..self.len
     }
 
-    /// Writes the rings and checkpoints. `elsewhere` writes the rings that
-    /// GPUs keep, which follow these.
+    /// Writes the rings, and the checkpoints if they are wanted. `elsewhere`
+    /// writes the rings that GPUs keep, which follow these.
     pub fn save_to<'w>(
         &self,
+        checkpoints: bool,
         out: &mut Writer<'w>,
         elsewhere: Elsewhere<'_, Writer<'w>>,
     ) -> Result<()> {
@@ -296,8 +297,13 @@ impl ConvState {
             out.f32s(&part)?;
         }
         elsewhere(None, out)?;
-        out.u64(self.checkpoints.len() as u64)?;
-        for (position, saved) in &self.checkpoints {
+        let checkpoints = if checkpoints {
+            &self.checkpoints[..]
+        } else {
+            &[]
+        };
+        out.u64(checkpoints.len() as u64)?;
+        for (position, saved) in checkpoints {
             out.u64(*position as u64)?;
             out.f32s(saved)?;
         }
@@ -447,7 +453,8 @@ mod tests {
             feed(&mut state, &[0], from, len, 5);
             let mut file = Vec::new();
             let mut writer = Writer::over(&mut file);
-            state.save_to(&mut writer, &mut |_, _| Ok(())).unwrap();
+            let saved = state.save_to(true, &mut writer, &mut |_, _| Ok(()));
+            saved.unwrap();
             let first = u64::from_le_bytes(file[8..16].try_into().unwrap());
             assert_eq!(first as usize, len.saturating_sub(3 + RECENT));
             let mut back = ConvState::new(&[true], 4, 3);

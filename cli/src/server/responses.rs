@@ -96,6 +96,7 @@ impl Server {
         if let Some(of_job) = &request.job {
             job.options.exact = true;
             job.options.record = Some(of_job.record(0));
+            job.options.kept = of_job.context.clone();
         }
         Ok((body, job))
     }

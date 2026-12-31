@@ -305,20 +305,22 @@ impl RecurrentState {
         self.folded = self.folded.max(keep + discard) - discard;
     }
 
-    /// Writes the states and the saved copies. Guesses are not in the states,
-    /// and are read again from the file's tokens. `elsewhere` writes the part
-    /// that GPUs keep after each, so that the file is the one a session
-    /// without GPUs writes.
+    /// Writes the states, and the saved copies if they are wanted. Guesses are
+    /// not in the states, and are read again from the file's tokens. `elsewhere`
+    /// writes the part that GPUs keep after each, so that the file is the one a
+    /// session without GPUs writes.
     pub fn save_to<'w>(
         &self,
+        copies: bool,
         out: &mut Writer<'w>,
         elsewhere: Elsewhere<'_, Writer<'w>>,
     ) -> Result<()> {
         out.u64(self.folded as u64)?;
         out.f32s(&self.state)?;
         elsewhere(None, out)?;
-        out.u64(self.checkpoints.len() as u64)?;
-        for (index, (position, copy)) in self.checkpoints.iter().enumerate() {
+        let copies = if copies { &self.checkpoints[..] } else { &[] };
+        out.u64(copies.len() as u64)?;
+        for (index, (position, copy)) in copies.iter().enumerate() {
             out.u64(*position as u64)?;
             out.f32s(copy)?;
             elsewhere(Some(index), out)?;

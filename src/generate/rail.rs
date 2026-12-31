@@ -159,18 +159,9 @@ impl Rail {
             self.watch(token, tokenizer)?;
             return Ok(Some(token));
         }
-        // Before the answer has begun, the model may still open its
-        // reasoning. White space between the two is not part of the answer.
-        let mut also = Vec::new();
-        if self.is_ahead() {
-            also.extend(channels.next_of_mark(tokenizer));
-            if channels.is_marking() && !also.is_empty() {
-                return Ok(Some(self.one_of(&also, sampler, logits, history)));
-            }
-            also.extend(channels.markers());
-            if channels.fresh && self.blank {
-                also.extend_from_slice(self.tokens.blanks());
-            }
+        let (also, alone) = self.beside(channels, tokenizer);
+        if alone {
+            return Ok(Some(self.one_of(&also, sampler, logits, history)));
         }
         let mut token = sampler.sample(logits, history);
         if !self.constraint.allows(token) && !also.contains(&token) {
@@ -181,13 +172,56 @@ impl Rail {
             }
             token = sampler.sample(&self.logits, history);
         }
+        self.took(token);
+        Ok(Some(token))
+    }
+
+    /// Follows `token`, which an earlier run of the same answer picked where
+    /// [`sample`](Self::sample) would now. Nothing if none had fit there, and
+    /// the model wrote it freely.
+    pub fn follow(
+        &mut self,
+        token: u32,
+        (channels, tokenizer): (&Channels, &Tokenizer),
+    ) -> Result<Option<u32>> {
+        if self.waiting.is_some() {
+            self.watch(token, tokenizer)?;
+            return Ok(Some(token));
+        }
+        let (also, alone) = self.beside(channels, tokenizer);
+        let fits = also.contains(&token) || self.constraint.allows(token);
+        if fits && !alone {
+            self.took(token);
+        }
+        Ok(fits.then_some(token))
+    }
+
+    /// The tokens that may come beside those of the grammar, and whether no
+    /// others may. Before the answer has begun, the model may still open its
+    /// reasoning. White space between the two is not part of the answer.
+    fn beside(&self, channels: &Channels, tokenizer: &Tokenizer) -> (Vec<u32>, bool) {
+        let mut also = Vec::new();
+        if self.is_ahead() {
+            also.extend(channels.next_of_mark(tokenizer));
+            if channels.is_marking() && !also.is_empty() {
+                return (also, true);
+            }
+            also.extend(channels.markers());
+            if channels.fresh && self.blank {
+                also.extend_from_slice(self.tokens.blanks());
+            }
+        }
+        (also, false)
+    }
+
+    /// Takes note of a token that was picked.
+    fn took(&mut self, token: u32) {
         if self.constraint.allows(token) {
             self.constraint.accept(token);
             self.started = true;
         } else if self.tokens.blanks().contains(&token) {
             self.blank = false;
         }
-        Ok(Some(token))
     }
 
     /// Picks one of `tokens`.

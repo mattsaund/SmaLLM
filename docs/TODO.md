@@ -644,6 +644,11 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       results to the bit.
 - [x] Jobs from a file that go on after a crash or a power cut, in the middle of an answer too, with the same results to
       the byte (`smallm batch`). Results that were damaged meanwhile are made again.
+- [x] Such jobs get to their end even where a prompt takes longer to read than the power lasts, since the context of a
+      request that was broken off is kept on the drive as it grows.
+- [ ] The same for what an encoder made of an image or a sound. The next run encodes those of the prompt again, all of
+      them, before it goes on from the context. On four efficiency cores of an i7-14700K a photo takes ten seconds for
+      Qwen3-VL 2B, so a job with several in one request needs power for longer than all of them take.
 - [x] A check of the model for bits that flip in memory, for jobs and servers on computers without ECC memory
       (`--check-weights`). Not for contexts, and not for what is on a graphics card.
 - [x] A count that moves while anything is computed, in `/health`, `/metrics` and systemd's messages, so that a watcher

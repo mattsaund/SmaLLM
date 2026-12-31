@@ -819,10 +819,14 @@ impl Server {
                 Job::each_from_json(&body, kind, &self.sampler, seed)
             })
             .and_then(|mut jobs| {
+                let one = jobs.len() == 1 && jobs[0].count == 1;
                 for job in &mut jobs {
                     // A stream sends calls of tools while they are written.
                     job.live_calls = job.stream;
-                    job.options.exact = request.job.is_some();
+                    if let Some(of_job) = &request.job {
+                        job.options.exact = true;
+                        job.options.kept = of_job.context.clone().filter(|_| one);
+                    }
                 }
                 self.prepare_each(jobs)
             });

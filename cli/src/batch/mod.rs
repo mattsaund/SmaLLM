@@ -5,6 +5,7 @@
 //! | `request.rs` | The requests, a line each.                              |
 //! | `reply.rs`   | A response of the server as a line of results.          |
 //! | `journal.rs` | What is kept beside the results while the job runs.     |
+//! | `contexts.rs` | What the model has come to in requests begun before.   |
 //! | `book.rs`    | The results and the journal, kept in step.              |
 //! | `sum.rs`     | Says what the results have to be, once they are done.   |
 //! | `lock.rs`    | Keeps two programs from working on the same job.        |
@@ -32,6 +33,7 @@
 //! [`Options::exact`]: smallm::generate::Options::exact
 
 pub mod book;
+mod contexts;
 mod journal;
 mod lock;
 pub mod reply;
@@ -47,13 +49,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use smallm::json::Json;
+use smallm::model::IsWhole;
 use smallm::pulse;
 
 use crate::failure::{AGAIN, Failure};
 use crate::server::http::InJob;
 use crate::term;
 use crate::watch::{Kind, WATCH, Working};
-use book::{Book, IsWhole};
+use book::Book;
 use request::{Line, Lines, digest};
 
 /// How many requests may be done before one that others wait for.
@@ -85,6 +88,9 @@ pub struct Plan {
     /// Whether what is made counts only once the model was found whole after it
     /// ([`Opened::guard`]).
     pub checks: bool,
+    /// The most bytes of the drive for the contexts of requests that an earlier
+    /// run had begun. Zero keeps none.
+    pub contexts: u64,
 }
 
 /// Answers a request. Gives its line of results, and whether that is an answer

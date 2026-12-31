@@ -8,6 +8,7 @@
 //! | `{"job": J, "time": T}`                          | The first two lines, both the same: which job this is, and when it began. With `"checks": true` only what was checked counts. |
 //! | `{"begun": N}`                                   | Work on request N begins.                |
 //! | `{"request": N, "answer": A, "from": F, "tokens": [...]}` | The tokens of answer A from place F on. |
+//! | `{"context": N}`                                 | More of the context of request N was saved (`contexts.rs`). |
 //! | `{"result": N, "line": L}`                       | The result of request N, which waits for those before it. |
 //! | `{"done": N, "crc": C, "bytes": B}`              | The result of request N went into the file. This is the checksum of its line there. |
 //! | `{"whole": true}`                                | The model was whole in memory after all that stands above was made. |
@@ -39,8 +40,8 @@ const LONGEST: u64 = 4 << 20;
 /// What a journal says about a request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Past {
-    /// How many times in a row it was begun, and the program ended before a
-    /// token was written.
+    /// How many times in a row it was begun, and the program ended before it
+    /// got any further.
     pub tries: usize,
     /// The tokens of each of its answers.
     pub answers: Vec<Vec<u32>>,
@@ -155,6 +156,8 @@ fn read(text: &[u8]) -> Option<Notes> {
         } else if let Some(request) = of("begun") {
             pasts.entry(request).or_default().tries += 1;
             begun.push(request);
+        } else if let Some(request) = of("context") {
+            pasts.entry(request).or_default().tries = 0;
         } else if let (Some(request), Some(times)) = (of("tried"), of("times")) {
             pasts.entry(request).or_default().tries = times;
         } else if let (Some(request), Some(answer), Some(from)) =
@@ -284,6 +287,11 @@ impl Journal {
         self.add(&tokens(request, answer, from, written))
     }
 
+    /// Says that more of the context of `request` was saved.
+    pub fn kept(&mut self, request: usize) -> io::Result<()> {
+        self.add(&Json::object([("context", number(request))]))
+    }
+
     /// Keeps the result of `request` until those before it are there.
     pub fn result(&mut self, request: usize, result: &str) -> io::Result<()> {
         self.doubtful = true;
@@ -376,6 +384,15 @@ mod tests {
         assert_eq!(read_pasts(), pasts);
         journal.begun(4).unwrap();
         assert_eq!(read_pasts()[&4].tries, 2);
+        journal.stopped(143).unwrap();
+        assert_eq!(read_pasts(), pasts);
+        // Nor does one that has saved its context.
+        journal.begun(4).unwrap();
+        journal.begun(6).unwrap();
+        journal.kept(4).unwrap();
+        assert_eq!([4, 6].map(|request| read_pasts()[&request].tries), [0, 1]);
+        let mut journal = Journal::write(&path, &head, &sums, &pasts).unwrap();
+        journal.begun(4).unwrap();
         journal.stopped(143).unwrap();
         assert_eq!(read_pasts(), pasts);
 

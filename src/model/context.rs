@@ -63,9 +63,9 @@ pub(super) struct Context {
 /// batches. So they are what it would have made of them, to the last bit.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Whole {
-    tokens: usize,
+    pub tokens: usize,
     /// The size of the batches. Zero before there was one.
-    batch: usize,
+    pub batch: usize,
 }
 
 impl Whole {
@@ -572,13 +572,18 @@ impl Context {
 
     /// Writes the states. Those of the layers on GPUs come from there, in
     /// the places a session without GPUs writes them.
-    pub fn save_states(&self, out: &mut Writer<'_>) -> Result<()> {
-        self.kv.save_to(out)?;
+    ///
+    /// With `since`, what whoever has the first `since` positions lacks: the
+    /// keys and values of the others, and the states of blocks that have one,
+    /// without the copies for going back.
+    pub fn save_states(&self, since: Option<usize>, out: &mut Writer<'_>) -> Result<()> {
+        self.kv.save_to(since.unwrap_or(0), out)?;
         let devices = &self.kv.devices;
-        self.conv.save_to(out, &mut |_, out| {
+        let copies = since.is_none();
+        self.conv.save_to(copies, out, &mut |_, out| {
             devices.iter().try_for_each(|device| device.save_rings(out))
         })?;
-        self.recurrent.save_to(out, &mut |copy, out| {
+        self.recurrent.save_to(copies, out, &mut |copy, out| {
             let mut devices = devices.iter();
             devices.try_for_each(|device| device.save_recurrent(copy, out))
         })?;
@@ -588,8 +593,9 @@ impl Context {
         }
     }
 
-    /// Reads what [`save_states`](Self::save_states) wrote for `tokens` into
-    /// an empty context of `n_ctx` tokens of a vocabulary of `n_vocab`.
+    /// Reads what [`save_states`](Self::save_states) wrote for `tokens` into a
+    /// context of `n_ctx` tokens of a vocabulary of `n_vocab`. It is empty, or
+    /// has the tokens that the part was written for.
     pub fn restore_states(
         &mut self,
         tokens: Vec<u32>,

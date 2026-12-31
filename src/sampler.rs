@@ -268,6 +268,10 @@ impl SamplerConfig {
     }
 }
 
+/// The bytes of a sampler's [state](Sampler::state): four words and three
+/// floats.
+pub(crate) const STATE: usize = 4 * 8 + 3 * 4;
+
 /// A small, fast random number generator (xoshiro256**).
 #[derive(Clone, Debug)]
 pub struct Rng {
@@ -652,6 +656,32 @@ impl Sampler {
             log_probability: probability.ln(),
             top: top.map(|(token, p)| (token, p.ln())).collect(),
         }
+    }
+
+    /// What the tokens that were used so far have changed. Another sampler with
+    /// the same settings [goes on](Self::go_on_from) from it.
+    pub(crate) fn state(&self) -> [u8; STATE] {
+        let mut state = [0; STATE];
+        let words = self.rng.state.iter().flat_map(|word| word.to_le_bytes());
+        let floats = [self.mu, self.adaptive.0, self.adaptive.1];
+        let floats = floats.into_iter().flat_map(f32::to_le_bytes);
+        let bytes = state.iter_mut().zip(words.chain(floats));
+        bytes.for_each(|(to, from)| *to = from);
+        state
+    }
+
+    /// Goes on from where a sampler with the same settings was.
+    pub(crate) fn go_on_from(&mut self, state: &[u8; STATE]) {
+        let (words, floats) = state.split_at(size_of_val(&self.rng.state));
+        for (word, bytes) in self.rng.state.iter_mut().zip(words.chunks_exact(8)) {
+            *word = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+        }
+        let float = |at: usize| {
+            let bytes = floats[4 * at..][..4].try_into();
+            f32::from_le_bytes(bytes.expect("four bytes"))
+        };
+        self.mu = float(0);
+        self.adaptive = (float(1), float(2));
     }
 
     /// Says that the token picked last was used. A token may be picked again

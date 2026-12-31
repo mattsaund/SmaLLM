@@ -16,6 +16,7 @@ use super::cost::Cost;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
 use super::forward::{Each, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Worker};
+use super::kept::Kept;
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::media::{Layout, Media, Prompt, Span, is_media};
 use super::profile::Profile;
@@ -134,6 +135,8 @@ pub struct Session {
     ran: Option<Batch>,
     /// A small model that guesses this one's next tokens.
     drafter: Option<Box<Drafter>>,
+    /// Where the context is kept while a prompt is read, if anywhere.
+    kept: Option<Arc<Kept>>,
 }
 
 /// The start of a conversation that another can go on from. It shares the
@@ -337,6 +340,7 @@ impl Session {
             top: false,
             ran: None,
             drafter: None,
+            kept: None,
         }
     }
 
@@ -625,6 +629,19 @@ impl Session {
         *self.shared.cost()
     }
 
+    /// Has the context kept while the prompt that comes next is read, or no
+    /// more. Tokens that are read again to go back are not to be kept.
+    pub(crate) fn keep_in(&mut self, kept: Option<Arc<Kept>>) {
+        self.kept = kept;
+    }
+
+    /// Brings the start of a prompt to the drive if it is kept and it is time to.
+    fn keep(&self) {
+        if let Some(kept) = self.kept.as_ref().filter(|kept| kept.is_due()) {
+            kept.save(self, &[]);
+        }
+    }
+
     /// Evaluates tokens of a draft model's context, from rows that it made of
     /// what its target computed. They come at the end of the context, unless
     /// `place` has another position for them, or rotary positions.
@@ -787,11 +804,17 @@ impl Session {
     }
 
     /// Brings a context from a file up to its last token. Recurrent states may
-    /// be a few guesses behind the rest of it.
+    /// be a few guesses behind the rest of it. They are read as guesses again,
+    /// and leave what they did to the last bit.
     pub(super) fn catch_up(&mut self) {
         let len = self.tokens().len();
         let again = self.context_mut().truncate(len);
-        self.read_again(again);
+        let tokens = again.tokens();
+        let are_guesses = !tokens.is_empty() && tokens.len() <= self.max_rows();
+        match are_guesses && !tokens.iter().any(|&token| is_media(token)) {
+            true => self.step(tokens, &[], true, false),
+            false => self.read_again(again),
+        }
     }
 
     /// Reads what a cut-back or a shift left to be read again, as far as it
@@ -938,9 +961,20 @@ impl Session {
         hash
     }
 
-    /// Writes what the model keeps of the context.
-    pub(super) fn save_states(&self, out: &mut Writer<'_>) -> Result<()> {
-        self.context().save_states(out)
+    /// Writes what the model keeps of the context, or what someone lacks who
+    /// has its first `since` tokens.
+    pub(super) fn save_states(&self, since: Option<usize>, out: &mut Writer<'_>) -> Result<()> {
+        self.context().save_states(since, out)
+    }
+
+    /// The start of the context that was read in whole batches.
+    pub(super) fn whole_start(&self) -> Whole {
+        self.context().whole
+    }
+
+    /// Puts it back in a context that was restored.
+    pub(super) fn set_whole_start(&mut self, whole: Whole) {
+        self.context_mut().whole = whole;
     }
 
     /// The media in the context.
@@ -975,7 +1009,7 @@ impl Session {
     }
 
     /// Reads what [`save_states`](Self::save_states) wrote for `tokens` into
-    /// an empty context.
+    /// a context that is empty, or has the first ones of them.
     pub(super) fn restore_states(
         &mut self,
         tokens: Vec<u32>,
@@ -1230,6 +1264,9 @@ impl Session {
             let end = placed.end();
             self.run_media(&placed.media, goal_at(end), end == len);
             at = end;
+            if end < len {
+                self.keep();
+            }
         }
         if at < len {
             let tokens = &prompt.tokens()[at..];
@@ -1680,6 +1717,11 @@ impl Session {
             self.follow();
             pulse::has_read(batch.len());
             done += batch.len();
+            // Another run that goes on from here reads the rest in the same
+            // batches.
+            if plain && batch.len() == self.batch && done < tokens.len() {
+                self.keep();
+            }
         }
     }
 

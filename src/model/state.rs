@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use super::adapter::{Applied, Scales};
 use super::config::Config;
+use super::context::Whole;
 use super::media::{Canvas, Layout, Media, Span, is_media};
 use super::session::{NO_TOKEN, Session};
 use crate::checksum::Summed;
@@ -28,6 +29,9 @@ const MAGIC: &[u8; 7] = b"smallm\x00";
 /// The version. Files of the first one have no checksum, and are the same
 /// otherwise.
 const VERSION: u8 = 2;
+
+/// What a part of a context starts with, and the version of its layout.
+const PART: &[u8; 8] = b"smallmp\x01";
 
 /// What it ends with.
 const END: u32 = 0x5d5d_5d5d;
@@ -225,7 +229,41 @@ impl Session {
         writer.out.write_all(note)?;
         writer.u64(self.tokens().len() as u64)?;
         writer.u32s(self.tokens())?;
-        self.save_states(&mut writer)?;
+        self.write_context(None, &mut writer)?;
+        let sum = out.sum.value();
+        Ok(out.around.write_all(&sum.to_le_bytes())?)
+    }
+
+    /// Writes to `out` what the context has come to since it had its first
+    /// `since` tokens, all of it from zero on. [`restore_part`](Self::restore_part)
+    /// adds it to those. Without what the copies are for that some models keep to
+    /// go back to.
+    ///
+    /// Returns the checksum of it, which has to follow it, for a caller who has
+    /// something to look at before the part counts.
+    pub(crate) fn save_part(&self, since: usize, note: &[u8], out: &mut impl Write) -> Result<u64> {
+        if !self.encoded().is_empty() {
+            return Err(Error::unsupported("parts of what a decoder writes"));
+        }
+        let mut out = Summed::new(out);
+        let mut writer = Writer::over(&mut out);
+        writer.u8s(PART)?;
+        writer.u64(self.fingerprint().0)?;
+        writer.u64(note.len() as u64)?;
+        writer.u8s(note)?;
+        writer.u64(self.tokens().len() as u64)?;
+        writer.u64(since as u64)?;
+        writer.u32s(&self.tokens()[since..])?;
+        let whole = self.whole_start();
+        writer.u64(whole.tokens as u64)?;
+        writer.u64(whole.batch as u64)?;
+        self.write_context(Some(since), &mut writer)?;
+        Ok(out.sum.value())
+    }
+
+    /// Writes what a context has beside its tokens. `since` is for a part.
+    fn write_context(&self, since: Option<usize>, writer: &mut Writer<'_>) -> Result<()> {
+        self.save_states(since, writer)?;
         if !self.model().adapters().is_empty() {
             writer.u32(ADAPTED)?;
             let runs = self.applied().runs();
@@ -239,16 +277,16 @@ impl Session {
             writer.f32s(encoded.map_or(&[], |scales| scales))?;
         }
         let media = self.media_spans();
+        let before = media.partition_point(|span| span.start < since.unwrap_or(0));
+        let media = &media[before..];
         if !media.is_empty() {
             writer.u32(MEDIA)?;
             writer.u64(media.len() as u64)?;
             for span in media {
-                save_media(&mut writer, span)?;
+                save_media(writer, span)?;
             }
         }
-        writer.u32(END)?;
-        let sum = out.sum.value();
-        Ok(out.around.write_all(&sum.to_le_bytes())?)
+        writer.u32(END)
     }
 
     /// Replaces the context with the one that [`save`](Self::save) wrote,
@@ -273,15 +311,7 @@ impl Session {
                  version of SmaLLM",
             ));
         }
-        let length = reader.u64()?;
-        if length > MAX_NOTE {
-            return Err(damaged());
-        }
-        let mut note = Vec::new();
-        reader.input.take(length).read_to_end(&mut note)?;
-        if note.len() as u64 != length {
-            return Err(damaged());
-        }
+        let note = read_note(&mut reader)?;
         let n_ctx = self.n_ctx();
         let count = reader.u64()?;
         if count > n_ctx as u64 {
@@ -290,43 +320,13 @@ impl Session {
                 needed: usize::try_from(count).unwrap_or(usize::MAX),
             });
         }
-        let mut tokens = vec![0; count as usize];
-        reader.u32s(&mut tokens)?;
-        let n_vocab = self.model().config().n_vocab;
-        let known = |&token: &u32| (token as usize) < n_vocab || is_media(token);
-        if !tokens.iter().all(known) {
-            return Err(damaged());
-        }
+        let tokens = self.read_tokens(&mut reader, Vec::new(), count as usize)?;
         self.reset();
         let restored = self
-            .restore_states(tokens.clone(), &mut reader)
-            .and_then(|()| {
-                let mut kind = reader.u32()?;
-                if kind == ADAPTED {
-                    self.restore_scales(&mut reader)?;
-                    kind = reader.u32()?;
-                }
-                if kind == MEDIA {
-                    let media = self.restore_media(&tokens, &mut reader)?;
-                    self.set_media(media);
-                    kind = reader.u32()?;
-                }
-                match kind {
-                    END => Ok(()),
-                    _ => Err(damaged()),
-                }
-            })
-            .and_then(|()| {
-                if version == 1 {
-                    return Ok(());
-                }
-                let sum = input.sum.value();
-                let mut kept = [0; 8];
-                input.around.read_exact(&mut kept)?;
-                match u64::from_le_bytes(kept) == sum {
-                    true => Ok(()),
-                    false => Err(damaged()),
-                }
+            .read_context(tokens, &mut reader)
+            .and_then(|()| match version {
+                1 => Ok(()),
+                _ => check(&mut input),
             });
         if let Err(error) = restored {
             self.reset();
@@ -334,6 +334,74 @@ impl Session {
         }
         self.catch_up();
         Ok(note)
+    }
+
+    /// Adds what [`save_part`](Self::save_part) wrote, with its checksum after
+    /// it, to a context that has the tokens before it. Returns the note.
+    ///
+    /// After the last part the context has to [catch up](Self::catch_up) before
+    /// anything is evaluated. After an error it is of no use, and has to be
+    /// [emptied](Self::reset).
+    pub(crate) fn restore_part(&mut self, input: &mut impl Read) -> Result<Vec<u8>> {
+        let mut input = Summed::new(input);
+        let mut reader = Reader::over(&mut input);
+        let mut start = [0; 8];
+        reader.u8s(&mut start)?;
+        if start != *PART || reader.u64()? != self.fingerprint().0 {
+            return Err(damaged());
+        }
+        let note = read_note(&mut reader)?;
+        let count = reader.count(self.n_ctx())?;
+        let before = self.tokens().to_vec();
+        if reader.count(count)? != before.len() {
+            return Err(damaged());
+        }
+        let tokens = self.read_tokens(&mut reader, before, count)?;
+        let whole = Whole {
+            tokens: reader.count(count)?,
+            batch: reader.count(usize::MAX)?,
+        };
+        self.read_context(tokens, &mut reader)?;
+        self.set_whole_start(whole);
+        check(&mut input)?;
+        Ok(note)
+    }
+
+    /// Reads tokens that follow `tokens`, until there are `count` of them.
+    fn read_tokens(
+        &self,
+        input: &mut Reader<'_>,
+        mut tokens: Vec<u32>,
+        count: usize,
+    ) -> Result<Vec<u32>> {
+        let first = tokens.len();
+        tokens.resize(count, 0);
+        input.u32s(&mut tokens[first..])?;
+        let n_vocab = self.model().config().n_vocab;
+        let known = |&token: &u32| (token as usize) < n_vocab || is_media(token);
+        match tokens.iter().all(known) {
+            true => Ok(tokens),
+            false => Err(damaged()),
+        }
+    }
+
+    /// Reads what [`write_context`](Self::write_context) wrote for `tokens`.
+    fn read_context(&mut self, tokens: Vec<u32>, reader: &mut Reader<'_>) -> Result<()> {
+        self.restore_states(tokens.clone(), reader)?;
+        let mut kind = reader.u32()?;
+        if kind == ADAPTED {
+            self.restore_scales(reader)?;
+            kind = reader.u32()?;
+        }
+        if kind == MEDIA {
+            let media = self.restore_media(&tokens, reader)?;
+            self.set_media(media);
+            kind = reader.u32()?;
+        }
+        match kind {
+            END => Ok(()),
+            _ => Err(damaged()),
+        }
     }
 
     /// Reads the scales of adapters that [`save`](Self::save) wrote, and puts
@@ -363,12 +431,12 @@ impl Session {
 
     /// Reads the media that [`save`](Self::save) wrote, and checks that it
     /// stands where `tokens` say. Every other number of embeddings in them
-    /// must be [`NO_TOKEN`].
+    /// must be [`NO_TOKEN`]. Returns it after the media that is there already.
     fn restore_media(&self, tokens: &[u32], input: &mut Reader<'_>) -> Result<Vec<Span>> {
         let config = self.model().config();
         let grid = config.places_media();
         let count = input.count(tokens.len())?;
-        let mut spans: Vec<Span> = Vec::with_capacity(count);
+        let mut spans: Vec<Span> = self.media_spans().to_vec();
         for _ in 0..count {
             let start = input.count(tokens.len())?;
             let media = read_media(input, config, tokens.len())?;
@@ -392,6 +460,31 @@ impl Session {
             return Err(damaged());
         }
         Ok(spans)
+    }
+}
+
+/// Reads the checksum that follows what was read, and holds that against it.
+fn check(input: &mut Summed<impl Read>) -> Result<()> {
+    let sum = input.sum.value();
+    let mut kept = [0; 8];
+    input.around.read_exact(&mut kept)?;
+    match u64::from_le_bytes(kept) == sum {
+        true => Ok(()),
+        false => Err(damaged()),
+    }
+}
+
+/// Reads the note that is kept with a context.
+fn read_note(input: &mut Reader<'_>) -> Result<Vec<u8>> {
+    let length = input.u64()?;
+    if length > MAX_NOTE {
+        return Err(damaged());
+    }
+    let mut note = Vec::new();
+    input.input.take(length).read_to_end(&mut note)?;
+    match note.len() as u64 == length {
+        true => Ok(note),
+        false => Err(damaged()),
     }
 }
 

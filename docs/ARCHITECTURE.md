@@ -847,16 +847,16 @@ models tried, more of them made the first ones worse.
 
 ### Answers that go on after a break
 
-A job of `smallm batch` that is broken off goes on in the middle of an answer. For
-that nothing of the model's state is saved, only the tokens that were written. They
-are a few bytes each, where a context takes megabytes. The next run reads the
-prompt again and takes the tokens as guesses, 15 at a time. A guess is checked by
-computing what the model writes there, so the loop comes out in the state it was
-in, with the context, the random draws, the grammar and the text all as they were.
-A token that would not have been written, because the file is damaged or another
-device computes now, is noticed. Llama 3.2 1B goes through its tokens 2.5 times as
-fast as it wrote them, on four efficiency cores of an i7-14700K. They are kept in
-a `Record` (`generate/record.rs`).
+A job of `smallm batch` that is broken off goes on in the middle of an answer. The
+first time nothing of the model's state is saved for that, only the tokens that were
+written. They are a few bytes each, where a context takes megabytes. The next run
+reads the prompt again and takes the tokens as guesses, 15 at a time. A guess is
+checked by computing what the model writes there, so the loop comes out in the state
+it was in, with the context, the random draws, the grammar and the text all as they
+were. A token that would not have been written, because the file is damaged or
+another device computes now, is noticed. Llama 3.2 1B goes through its tokens 2.5
+times as fast as it wrote them, on four efficiency cores of an i7-14700K. They are
+kept in a `Record` (`generate/record.rs`).
 
 The result is the same to the byte, because of three more rules:
 
@@ -884,6 +884,36 @@ checksum of the whole file (`--sum`) is put together from those of its lines
 
 `batch/tests.rs` cuts both files at many places, flips bits in every line of them,
 and compares the results.
+
+### Contexts that outlast the power
+
+Where a prompt takes longer to read than the power lasts, its tokens are no help. So
+once a request was broken off, the next run keeps its context on the drive as it
+grows (`model/kept.rs`), and the one after that goes on from there.
+
+- **Only what is new is written.** A part of the file has the keys and values since
+  the part before it, and the states of recurrent blocks as they are now. Packed
+  chunks of the cache come once more where they have changed. A file that is twice as
+  long as the context is in memory is written anew.
+- **The length of a part is written last**, after its checksum. A part without one was
+  broken off. A drive may not keep that order, and then the checksum is wrong. What
+  comes before such a part counts. With `--check-weights` the length waits for a check
+  of the model too, since nobody would notice what a wrong weight has computed.
+- **Within a prompt a save comes after a whole batch**, so the next run reads the rest
+  in the same batches and with the same last digits.
+- **Within an answer it comes between two steps.** A note says which token is next and
+  what the sampler has come to. All else follows from the tokens, which go through the
+  loop once more without the model (`generate/left.rs`): the text, the reasoning, where
+  the grammar stands, and the calls of tools.
+- **Saves take 5 percent of the time at most.** Each waits 20 times as long as the last
+  one took. The first comes after one batch, and the next ones after twice the time
+  each, up to `--save-every`. So a short run keeps at least half of what it did.
+
+The tests break an answer off at every save, for models of all kinds, and compare it
+with one that ran through. In a test with the real program it was killed every 6
+seconds, on four efficiency cores of an i7-14700K. Two prompts of 2,440 tokens for
+Qwen3 0.6B take longer than that there. The job was done after 9 runs and 53 seconds,
+where it takes 31 in one go, and the results were the same to the byte.
 
 ### A bit that flips in the model
 

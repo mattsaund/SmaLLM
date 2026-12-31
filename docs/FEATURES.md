@@ -533,6 +533,16 @@ few kilobytes, so a power cut takes back no more than that. SIGTERM and Ctrl+C
 save what there is and end the program within milliseconds, plus what the drive
 takes.
 
+**Not even a prompt has to be read in one go.** Where the power lasts for less time
+than that takes, tokens alone would not help. So once a request was broken off, the
+next run keeps its context on the drive as well, in `results.jsonl.context-N`, and
+the one after that goes on from there. That is a file of up to twice the size that
+the context has in memory, and only what is new is added to it. It goes away with
+the result. A job that is never broken off writes none. The power has to last for as
+long as it takes to load the model, to encode the images and sounds of the prompt and
+to read one batch of it, which is 512 tokens unless `--batch` says less.
+`--context-space 500` keeps the files below 500 MB in all, and with 0 there are none.
+
 **A damaged result does not stay.** Each result has a checksum from the moment
 it is made, and `results.jsonl.journal` keeps it until the job is done. All
 results are held against theirs when a job goes on, and once more before it ends.

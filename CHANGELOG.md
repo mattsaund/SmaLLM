@@ -9,9 +9,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   OpenAI's batch files, or a request on each line. It may be stopped, killed or
   lose its power at any time. The same command goes on in the middle of an answer,
   and the results are those of a job that ran through, to the byte. What it keeps
-  for that is a few kilobytes every five seconds. A result that was damaged
-  meanwhile, by a flipped bit say, is found by its checksum and made again, and
-  `--sum FILE` says what the results have to be in the end.
+  for that is a few kilobytes every five seconds. The context of a request that was
+  broken off is kept as well, so a job gets to its end even where a prompt takes
+  longer to read than the power lasts. A result that was damaged meanwhile, by a
+  flipped bit say, is found by its checksum and made again, and `--sum FILE` says
+  what the results have to be in the end.
 - **A bit of the model that flips in memory is found** by jobs and servers with
   `--check-weights model.sum`, on computers whose memory does not correct errors. A
   model with a wrong weight still writes fluent text, and it would stay in memory for

@@ -23,7 +23,7 @@ use crate::pulse;
 const STEP: usize = 8 << 20;
 
 /// What is collected before it is written.
-const AT_ONCE: usize = 1 << 17;
+pub(crate) const AT_ONCE: usize = 1 << 17;
 
 /// Writes the file at `path` anew, as `write` does it. It takes the place of
 /// the old one once it is on the drive. If anything goes wrong, the old one
@@ -36,14 +36,10 @@ pub fn replace(path: &Path, write: &mut dyn FnMut(&mut dyn Write) -> Result<()>)
     name.push(".part");
     let partial = PathBuf::from(name);
     let mut written = || -> Result<u64> {
-        let steps = Steps {
-            file: File::create(&partial)?,
-            since: 0,
-        };
-        let mut out = BufWriter::with_capacity(AT_ONCE, steps);
+        let file = File::create(&partial)?;
+        let mut out = BufWriter::with_capacity(AT_ONCE, Steps::to(&file));
         write(&mut out)?;
-        let steps = out.into_inner().map_err(|error| error.into_error())?;
-        let file = steps.file;
+        out.flush()?;
         file.sync_all()?;
         let size = file.metadata()?.len();
         std::fs::rename(&partial, path)?;
@@ -56,14 +52,20 @@ pub fn replace(path: &Path, write: &mut dyn FnMut(&mut dyn Write) -> Result<()>)
     Ok(size)
 }
 
-/// A file that is brought to the drive while it is written.
-struct Steps {
-    file: File,
+/// Writes to a file, and brings it to the drive meanwhile.
+pub(crate) struct Steps<'f> {
+    file: &'f File,
     /// Bytes since it was the last time.
     since: usize,
 }
 
-impl Write for Steps {
+impl<'f> Steps<'f> {
+    pub fn to(file: &'f File) -> Steps<'f> {
+        Steps { file, since: 0 }
+    }
+}
+
+impl Write for Steps<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let count = self.file.write(bytes)?;
         self.since += count;

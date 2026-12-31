@@ -308,27 +308,10 @@ impl DeviceCache {
         let Some((group, shape, start)) = self.part(layer) else {
             return Ok(());
         };
-        let halves = shape.bytes() as usize / 2;
-        let mut open = lock(&self.device);
-        let seen = open.allocate(shape.bytes(), Place::Readback)?;
         let mut chunks = Vec::with_capacity(pieces.len());
         for (chunk, _) in pieces {
-            let mut values = vec![0u16; halves];
-            if let Some(Some(page)) = group.pages.get(*chunk) {
-                let mut program = Program::new();
-                program.copy(page.span.slice(start, shape.bytes()), seen);
-                open.run(&program)?;
-                // SAFETY: the memory is mapped and as long as this, and the
-                // device is done with it.
-                unsafe {
-                    let from: *const u16 = open.mapped(&seen).cast();
-                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr(), halves);
-                }
-            }
-            chunks.push(values);
+            chunks.push(self.read_back(group, shape, start, *chunk)?);
         }
-        open.free(seen);
-        drop(open);
         for head in 0..shape.heads {
             for ((_, rows), values) in pieces.iter().zip(&chunks) {
                 for part in [head, shape.heads + head]
@@ -344,7 +327,35 @@ impl DeviceCache {
         Ok(())
     }
 
-    /// Reads what [`save`](Self::save) wrote. There is room for it.
+    /// What a layer keeps in one chunk, zeros if that is not there.
+    fn read_back(
+        &self,
+        group: &Group,
+        shape: LayerShape,
+        start: u64,
+        chunk: usize,
+    ) -> Result<Vec<u16>> {
+        let halves = shape.bytes() as usize / 2;
+        let mut values = vec![0u16; halves];
+        if let Some(Some(page)) = group.pages.get(chunk) {
+            let mut open = lock(&self.device);
+            let seen = open.allocate(shape.bytes(), Place::Readback)?;
+            let mut program = Program::new();
+            program.copy(page.span.slice(start, shape.bytes()), seen);
+            open.run(&program)?;
+            // SAFETY: the memory is mapped and as long as this, and the
+            // device is done with it.
+            unsafe {
+                let from: *const u16 = open.mapped(&seen).cast();
+                std::ptr::copy_nonoverlapping(from, values.as_mut_ptr(), halves);
+            }
+            open.free(seen);
+        }
+        Ok(values)
+    }
+
+    /// Reads what [`save`](Self::save) wrote. There is room for it. What else
+    /// is in the same chunks stays.
     pub fn restore(
         &mut self,
         layer: usize,
@@ -354,9 +365,22 @@ impl DeviceCache {
         let Some((group, shape, start)) = self.part(layer) else {
             return Ok(());
         };
-        let mut chunks = vec![vec![0u16; shape.bytes() as usize / 2]; pieces.len()];
+        // Pieces of one chunk go there together.
+        let mut chunks: Vec<(usize, Vec<u16>)> = Vec::new();
+        let mut places = Vec::with_capacity(pieces.len());
+        for (chunk, rows) in pieces {
+            if chunks.last().is_none_or(|(last, _)| last != chunk) {
+                let values = match rows.start {
+                    0 => vec![0; shape.bytes() as usize / 2],
+                    _ => self.read_back(group, shape, start, *chunk)?,
+                };
+                chunks.push((*chunk, values));
+            }
+            places.push(chunks.len() - 1);
+        }
         for head in 0..shape.heads {
-            for ((_, rows), values) in pieces.iter().zip(&mut chunks) {
+            for ((_, rows), &place) in pieces.iter().zip(&places) {
+                let values = &mut chunks[place].1;
                 for part in [head, shape.heads + head]
                     .into_iter()
                     .filter(|part| shape.parts().contains(part))
@@ -370,19 +394,8 @@ impl DeviceCache {
                 }
             }
         }
-        // Pieces of one chunk go there together.
-        let mut whole: Vec<(usize, Vec<u16>)> = Vec::new();
-        for ((chunk, _), values) in pieces.iter().zip(chunks) {
-            match whole.last_mut() {
-                Some((last, sum)) if last == chunk => {
-                    let pairs = sum.iter_mut().zip(values);
-                    pairs.for_each(|(sum, value)| *sum |= value);
-                }
-                _ => whole.push((*chunk, values)),
-            }
-        }
         let mut open = lock(&self.device);
-        for (chunk, values) in whole {
+        for (chunk, values) in chunks {
             if let Some(Some(page)) = group.pages.get(chunk) {
                 let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
                 open.write(&page.span.slice(start, shape.bytes()), &bytes)?;

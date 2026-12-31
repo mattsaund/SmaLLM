@@ -9,6 +9,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
 use smallm::generate::Record;
+use smallm::model::Kept;
 
 /// The largest request head, in bytes.
 const MAX_HEAD: usize = 64 * 1024;
@@ -40,16 +41,24 @@ pub struct InJob {
     pub seed: u64,
     /// The tokens of each answer, as far as they are written.
     answers: Mutex<Vec<Arc<Record>>>,
+    /// Where the context is kept, for a request that gets a single answer.
+    pub context: Option<Arc<Kept>>,
 }
 
 impl InJob {
     /// A request of which `written` are the tokens that an earlier run wrote
     /// of each answer.
-    pub fn new(label: String, seed: u64, written: Vec<Vec<u32>>) -> InJob {
+    pub fn new(
+        label: String,
+        seed: u64,
+        written: Vec<Vec<u32>>,
+        context: Option<Arc<Kept>>,
+    ) -> InJob {
         InJob {
             label,
             seed,
             answers: Mutex::new(written.into_iter().map(Record::new).collect()),
+            context,
         }
     }
 

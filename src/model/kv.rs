@@ -1007,15 +1007,24 @@ impl KvCache {
         }
     }
 
-    /// Writes what every layer holds.
-    pub fn save_to(&self, out: &mut Writer<'_>) -> Result<()> {
+    /// Writes what every layer holds of the positions from `since` on, all of
+    /// it from zero on.
+    pub fn save_to(&self, since: usize, out: &mut Writer<'_>) -> Result<()> {
         out.u64(self.len as u64)?;
         for (layer, shape) in self.layers.iter().enumerate() {
             let device = self.devices.iter().find(|device| device.keeps(layer));
             if shape.n_heads == 0 && device.is_none() {
                 continue;
             }
-            let held = self.held(layer);
+            let mut held = self.held(layer);
+            if since > 0 {
+                let first = self.changed(shape, since);
+                held.iter_mut()
+                    .for_each(|range| range.start = range.start.max(first));
+                if self.windows[layer] > 0 {
+                    held.retain(|range| range.start < range.end);
+                }
+            }
             out.u64(held.len() as u64)?;
             for range in &held {
                 out.u64(range.start as u64)?;
@@ -1043,10 +1052,26 @@ impl KvCache {
         Ok(())
     }
 
-    /// Reads what [`save_to`](Self::save_to) wrote into an empty cache, which must
-    /// come out at `len` positions.
+    /// The first row of a layer that is new or another one since there were
+    /// `since` positions. A chunk that was packed meanwhile has other rows than
+    /// it had, all of them.
+    fn changed(&self, shape: &LayerShape, since: usize) -> usize {
+        let rows = since / shape.ratio;
+        // The one that was the next to be packed then.
+        let next = rows.saturating_sub(PACK_AFTER) / CHUNK_POSITIONS;
+        let head = self.heads[shape.heads()].first();
+        let keys = head.and_then(|head| head.keys.get(next));
+        match keys.is_some_and(|keys| keys.was_packed()) {
+            true => next * CHUNK_POSITIONS,
+            false => rows,
+        }
+    }
+
+    /// Reads what [`save_to`](Self::save_to) wrote after the positions that are
+    /// there already. It must come out at `len` positions.
     pub fn restore_from(&mut self, len: usize, input: &mut Reader<'_>) -> Result<()> {
-        if input.count(len)? != len {
+        let since = self.len;
+        if input.count(len)? != len || since > len {
             return Err(damaged());
         }
         for layer in 0..self.layers.len() {
@@ -1066,12 +1091,16 @@ impl KvCache {
                 }
                 held.push(range);
             }
-            let whole = 0..len / shape.ratio;
-            if self.windows[layer] == 0 && held != std::slice::from_ref(&whole) {
+            // They go on where the rows end that are there, or before that.
+            let first = held.first().map_or(0, |range| range.start);
+            let is_next = first <= since / shape.ratio;
+            if self.windows[layer] == 0
+                && !(is_next && held == std::slice::from_ref(&(first..len / shape.ratio)))
+            {
                 return Err(damaged());
             }
             if let Some(device) = device {
-                device.reserve(0, len)?;
+                device.reserve(since, len)?;
                 let pieces: Vec<_> = held.iter().cloned().flat_map(chunk_rows).collect();
                 device.restore(layer, &pieces, input)?;
             }
@@ -1098,6 +1127,9 @@ impl KvCache {
                                 let values = room(value_dim, true, Role::Values);
                                 head.values[chunk] = Arc::new(Chunk::Q4(Arc::new(values)));
                             }
+                        } else if matches!(&*head.keys[chunk], Chunk::Q4(_)) {
+                            // One that is there in 4 bits is not one of 8 bits.
+                            return Err(damaged());
                         }
                         let keys = Arc::make_mut(&mut head.keys[chunk]);
                         keys.ensure(CHUNK_POSITIONS, shape.head_dim);
@@ -1109,7 +1141,12 @@ impl KvCache {
                 }
             }
             if self.windows[layer] > 0 {
-                self.valid[layer] = held;
+                let valid = &mut self.valid[layer];
+                if let Some(first) = held.first() {
+                    keep_only(valid, 0..first.start);
+                }
+                valid.extend(held);
+                *valid = joined(std::mem::take(valid));
             }
         }
         self.len = len;
@@ -1343,8 +1380,13 @@ fn shifted(ranges: &[Range<usize>], keep: usize, discard: usize) -> Vec<Range<us
         }
     }
     // What was kept before `keep` and what moved to it join up.
-    let mut joined: Vec<Range<usize>> = Vec::with_capacity(moved.len());
-    for range in moved {
+    joined(moved)
+}
+
+/// `ranges`, which are sorted, with those that touch each other made one.
+fn joined(ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let mut joined: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
         match joined.last_mut() {
             Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
             _ => joined.push(range),
@@ -1667,7 +1709,7 @@ mod tests {
         let mut real = Real::new(CacheType::Q4, 900);
         assert_eq!(real.packed(), 3);
         let mut file = Vec::new();
-        real.cache.save_to(&mut Writer::over(&mut file)).unwrap();
+        real.cache.save_to(0, &mut Writer::over(&mut file)).unwrap();
         let mut again = Real::new(CacheType::Q4, 0);
         let mut input = &file[..];
         again

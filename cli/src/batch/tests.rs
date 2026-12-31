@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use super::book::journal_of;
-use super::request::Line;
+use super::book::{Book, journal_of};
+use super::request::{Line, Lines};
 use super::{Done, Job, Plan, open, reply};
 use crate::crc32::Sum;
 use crate::failure::Failure;
@@ -46,6 +46,7 @@ impl Folder {
             tries: 3,
             sum: None,
             checks: false,
+            contexts: u64::MAX,
         }
     }
 }
@@ -467,6 +468,116 @@ fn a_request_that_ends_the_program_is_given_up() {
     assert_eq!(results.lines().count(), 12);
 }
 
+/// A context is kept for a request that was broken off, and for no other. It goes
+/// with the result, and not before that is safe.
+#[test]
+fn contexts_are_kept_for_what_broke_off() {
+    let folder = Folder::new("contexts");
+    let plan = Plan {
+        parallel: 2,
+        // Nothing is saved but where a test says so.
+        save_every: Duration::from_secs(3600),
+        ..folder.plan(12, "a")
+    };
+    let results = plan.results.display().to_string();
+    let of = |number: usize| PathBuf::from(format!("{results}.context-{number}"));
+    let left = || -> Vec<usize> { (0..40).filter(|&number| of(number).exists()).collect() };
+    let mut lines = Lines::open(&plan.requests, &plan.job).unwrap();
+    let lines: Vec<Line> = std::iter::from_fn(|| lines.read().unwrap()).collect();
+    let result = |number: usize, job: &Arc<InJob>| answer(&lines[number], job, &|_| {}).0;
+
+    // The first run begins four, of which one gets its result.
+    let mut book = open(&plan).unwrap().unwrap().book;
+    for number in [0, 1, 4, 5] {
+        let job = book.begin(number, 100 + number as u64).unwrap();
+        assert!(job.context.is_none(), "request {number}");
+        if number == 0 {
+            book.finish(0, result(0, &job)).unwrap();
+        }
+    }
+    book.sync().unwrap();
+    drop(book);
+    // Two were saved, and one of a request that the journal knows nothing of.
+    // The others are of no use.
+    for number in [0, 1, 4, 7] {
+        std::fs::write(of(number), "a context").unwrap();
+    }
+    let partial = PathBuf::from(format!("{}.part", of(1).display()));
+    let notes = PathBuf::from(format!("{results}.context-of-mine"));
+    for file in [&partial, &notes] {
+        std::fs::write(file, "a part").unwrap();
+    }
+
+    let mut book = open(&plan).unwrap().unwrap().book;
+    assert_eq!((book.count(), left()), (1, vec![1, 4, 7]));
+    assert!(!partial.exists() && notes.exists());
+    let context = |book: &mut Book, number: usize| {
+        let job = book.begin(number, 100 + number as u64).unwrap();
+        let path = job.context.as_ref().map(|kept| kept.path().to_path_buf());
+        (path, job)
+    };
+    let mut jobs = Vec::new();
+    for (number, has) in [(1, true), (4, true), (5, true), (7, true), (9, false)] {
+        let (path, job) = context(&mut book, number);
+        assert_eq!(path, has.then(|| of(number)));
+        jobs.push((number, job));
+    }
+    // They stay until the results are on the drive.
+    for (number, job) in jobs.iter().filter(|(number, _)| [1, 7].contains(number)) {
+        book.finish(*number, result(*number, job)).unwrap();
+        assert_eq!(left(), [1, 4, 7]);
+    }
+    book.keep().unwrap();
+    assert_eq!(left(), [4]);
+    drop(book);
+
+    // Without room for them there are none, nor any that were there before.
+    let without = Plan {
+        contexts: 0,
+        ..plan
+    };
+    let mut book = open(&without).unwrap().unwrap().book;
+    assert_eq!(left(), []);
+    assert_eq!(context(&mut book, 4).0, None);
+    drop(book);
+    std::fs::write(of(4), "a context").unwrap();
+    std::fs::remove_file(&without.results).unwrap();
+    std::fs::remove_file(journal_of(&without.results)).unwrap();
+    run(&folder.plan(12, "a"), &slowly).unwrap();
+    assert_eq!(left(), []);
+}
+
+/// With checks of the model, a result is safe once one went well after it.
+#[test]
+fn contexts_wait_for_the_check_of_the_model() {
+    let folder = Folder::new("doubt");
+    let plan = Plan {
+        checks: true,
+        save_every: Duration::from_secs(3600),
+        ..folder.plan(6, "a")
+    };
+    let path = PathBuf::from(format!("{}.context-1", plan.results.display()));
+    let mut opened = open(&plan).unwrap().unwrap();
+    opened.guard(Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(20));
+        true
+    }));
+    std::fs::write(&path, "a context").unwrap();
+    let mut book = opened.book;
+    assert!(book.begin(1, 5).unwrap().context.is_some());
+    book.finish(1, "{}".to_string()).unwrap();
+    // The first check comes at once. It leaves a rest of fifty times as long.
+    book.keep().unwrap();
+    assert!(!path.exists());
+    std::fs::write(&path, "a context").unwrap();
+    assert!(book.begin(1, 5).unwrap().context.is_some());
+    book.finish(1, "{}".to_string()).unwrap();
+    book.keep().unwrap();
+    assert!(path.exists());
+    book.stop(143).unwrap();
+    assert!(!path.exists());
+}
+
 #[test]
 fn two_programs_do_not_work_on_one_job() {
     let folder = Folder::new("two");
@@ -521,7 +632,7 @@ fn what_a_damaged_model_made_does_not_count() {
             }
         };
         let mut opened = open(&plan).unwrap().unwrap();
-        opened.guard(Box::new(is_whole.clone()));
+        opened.guard(Arc::new(is_whole.clone()));
         let answer = |line: &Line, job: &Arc<InJob>| answer_by(&is_whole, line, job, &writes);
         let begun = |begun: &Arc<Job>| drop(job.set(Arc::clone(begun)));
         let failure = opened.run(&plan, begun, &answer).unwrap_err();
