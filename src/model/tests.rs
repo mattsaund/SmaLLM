@@ -6,6 +6,7 @@
 //! in `tests/`.
 
 pub(super) mod adapters;
+mod inputs;
 mod kept;
 mod media;
 mod streams;
@@ -213,6 +214,7 @@ fn relative_error(got: &[f32], expected: &[f64]) -> f64 {
 /// A direct implementation of the model in f64.
 mod oracle {
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::ops::Range;
 
     use super::super::weights::{BesideWeights, ExpertNorm, Norm};
@@ -350,8 +352,51 @@ mod oracle {
             .collect()
     }
 
+    /// What a matrix was multiplied with: how many vectors, their sum and the sum
+    /// of their squares.
+    #[derive(Default)]
+    pub struct Met {
+        pub rows: u64,
+        pub values: Vec<f64>,
+        pub squares: Vec<f64>,
+    }
+
+    thread_local! {
+        /// What every matrix was multiplied with, by its place in the file, while
+        /// somebody wants to know.
+        static MET: RefCell<Option<HashMap<usize, Met>>> = const { RefCell::new(None) };
+    }
+
+    /// What every matrix is multiplied with when all of `tokens` go through all of
+    /// the layers, by its place in the file.
+    pub fn inputs(model: &Model, tokens: &[u32]) -> HashMap<usize, Met> {
+        MET.with(|met| *met.borrow_mut() = Some(HashMap::new()));
+        match model.config().rwkv.is_some() {
+            true => drop(rwkv_logits(model, tokens)),
+            false => drop(states(model, tokens)),
+        }
+        MET.with(|met| met.borrow_mut().take()).unwrap()
+    }
+
+    /// Notes that the matrix whose first row is at `place` is multiplied with `x`.
+    fn meet(place: usize, x: &[f64]) {
+        MET.with(|met| {
+            if let Some(met) = met.borrow_mut().as_mut() {
+                let met = met.entry(place).or_default();
+                met.rows += 1;
+                met.values.resize(x.len(), 0.0);
+                met.squares.resize(x.len(), 0.0);
+                add(&mut met.values, x);
+                let squares: Vec<f64> = x.iter().map(|value| value * value).collect();
+                add(&mut met.squares, &squares);
+            }
+        });
+    }
+
     /// Applies a linear map to one vector.
     fn apply(model: &Model, linear: &Linear, x: &[f64]) -> Vec<f64> {
+        let matrix = &linear.matrix;
+        meet(matrix.offset + linear.first_row * matrix.row_bytes, x);
         (0..linear.rows)
             .map(|r| {
                 let row = row_of(model, &linear.matrix, linear.first_row + r);
@@ -1817,6 +1862,7 @@ mod oracle {
     /// the bound weights.
     fn by_name(model: &Model, name: &str, x: &[f64]) -> Vec<f64> {
         let matrix = tensor(model, name);
+        meet(model.gguf().tensor(name).unwrap().offset, x);
         matrix
             .chunks_exact(x.len())
             .map(|row| row.iter().zip(x).map(|(w, v)| w * v).sum())

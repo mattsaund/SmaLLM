@@ -17,6 +17,7 @@ use super::device::Devices;
 use super::draft::{Drafter, Pick};
 use super::encoder::Stack;
 use super::forward::{Each, Part, Rotary, Sight, Start as RowStart, TOP_TOKENS, Want, Worker};
+use super::inputs::Inputs;
 use super::kept::Kept;
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::media::{Layout, Media, Prompt, Span, axes, is_media};
@@ -817,6 +818,12 @@ impl Session {
     /// The stage timings gathered since profiling was turned on.
     pub fn profile(&self) -> Option<Profile> {
         self.shared.worker().profile()
+    }
+
+    /// Has what goes into each weight matrix added up from now on, or no longer.
+    /// Returns what there was until now. Layers on a GPU leave nothing.
+    pub(crate) fn add_up_inputs(&mut self, on: bool) -> Option<Box<Inputs>> {
+        self.shared.worker().add_up_inputs(on)
     }
 
     /// Scores for the token that follows the context, one per vocabulary

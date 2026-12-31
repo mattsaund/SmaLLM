@@ -47,6 +47,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   types of llama.cpp's `llama-quantize`, takes the same options and an importance
   matrix, and writes the same files, to the byte. Weights go through in pieces, so a
   small computer makes large models smaller too.
+- **`smallm imatrix` finds out which weights matter most.** It runs a model over a text
+  and writes an importance matrix, with which the smaller types lose less.
+  llama.cpp reads it too.
 - **Threads follow the cores.** When a program gets fewer cores while it runs, by
   `taskset`, a container or a core that is switched off, fewer threads take part.
   Those that shared a core waited for each other in every loop. In the library

@@ -477,10 +477,21 @@ smallm quantize model-F16.gguf Q4_K_M --dry-run       # what every tensor would 
 It knows the 36 types of llama.cpp's `llama-quantize` and takes the same options in the
 same order. The files are the same too, to the byte, as those that `llama-quantize`
 writes on an x86 PC. Any computer will do for it: weights are read, packed and written
-in pieces, so 24 MB of memory are enough for a model of any size. `--imatrix` takes
-an importance matrix, which says how much each column of the weights matters. The types
-below 3 bits need one. `smallm quantize --help` has the rest: types for single
-tensors by their names, layers to leave out, and metadata to change.
+in pieces, which takes 5 to 24 MB of memory for a model of any size. `smallm quantize
+--help` has the rest: types for single tensors by their names, layers to leave out, and
+metadata to change.
+
+An importance matrix says how much each column of the weights matters. The bits go
+where they count then, and the types below 3 bits need one. `smallm imatrix` makes it. It
+runs the model over a text and adds up what each matrix is multiplied with:
+
+```sh
+smallm imatrix model-F16.gguf -f text.txt             # writes model-F16.imatrix
+smallm quantize model-F16.gguf IQ4_XS --imatrix model-F16.imatrix
+```
+
+The text should be like what the model is for. Those of llama.cpp's `llama-imatrix`
+work as well, and `llama-quantize` reads these.
 
 **Measuring a model.** `smallm perplexity <model> -f text.txt` says how well a
 model predicts a text. What quantizing cost it shows in the KL divergence, for

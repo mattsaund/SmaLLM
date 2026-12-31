@@ -9,6 +9,7 @@ pub mod diffuse;
 pub mod embed;
 pub mod encoders;
 pub mod image;
+pub mod imatrix;
 pub mod info;
 pub mod perplexity;
 pub mod pull;

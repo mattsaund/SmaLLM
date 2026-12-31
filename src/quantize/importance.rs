@@ -32,89 +32,33 @@ impl Importance {
     /// Reads the file at `path`.
     pub fn read(path: impl AsRef<Path>) -> Result<Importance> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path)?;
-        let mut read = match bytes.starts_with(b"GGUF") {
-            true => Importance::of_gguf(&Gguf::from_bytes(bytes)?)?,
-            false => Importance::of_old_file(&bytes)?,
-        };
-        let is_wrong = |values: &Vec<f32>| values.iter().any(|value| !value.is_finite());
-        if let Some((name, _)) = read.columns.iter().find(|(_, values)| is_wrong(values)) {
-            return Err(Error::format(format!(
-                "the importance matrix has values for {name} that are no numbers"
-            )));
-        }
+        let mut read = Importance::of_sums(Contents::read(path)?);
         read.file = name_of(&path.to_string_lossy());
         Ok(read)
     }
 
-    /// Takes the sums of squares and the counts out of a GGUF file.
-    fn of_gguf(file: &Gguf) -> Result<Importance> {
-        let mut columns = HashMap::new();
-        for sums in file.tensors() {
-            let Some(name) = sums.name.strip_suffix(".in_sum2") else {
-                continue;
-            };
-            let counts = file.tensor(&format!("{name}.counts")).ok_or_else(|| {
-                Error::format(format!(
-                    "the importance matrix has no counts for {name}, so its sums say nothing"
-                ))
-            })?;
-            let (sums, counts) = (floats(file, sums)?, floats(file, counts)?);
-            if counts.is_empty() || sums.is_empty() {
-                continue;
-            }
+    /// Makes means of the sums that a file has.
+    fn of_sums(contents: Contents) -> Importance {
+        let mean = |sums: Sums| {
             // A count for each expert, or one for all of the columns.
-            let each = (sums.len() / counts.len()).max(1);
-            let mut values = Vec::with_capacity(sums.len());
-            for (sums, count) in sums.chunks_exact(each).zip(&counts) {
+            let each = (sums.squares.len() / sums.counts.len()).max(1);
+            let mut values = Vec::with_capacity(sums.squares.len());
+            for (squares, count) in sums.squares.chunks_exact(each).zip(&sums.counts) {
                 let count = count.round();
                 // An expert that no token has chosen. All of its columns are alike.
                 match count > 0.0 {
-                    true => values.extend(sums.iter().map(|sum| sum / count)),
-                    false => values.extend(sums.iter().map(|_| 1.0)),
+                    true => values.extend(squares.iter().map(|sum| sum / count)),
+                    false => values.extend(squares.iter().map(|_| 1.0)),
                 }
             }
-            columns.insert(name.to_string(), values);
-        }
-        if columns.is_empty() {
-            return Err(Error::format("this is a model, not an importance matrix"));
-        }
-        let first = |key: &str| {
-            let array = file.get_array(key)?;
-            let first = array.strings().next()?;
-            Some(name_of(&String::from_utf8_lossy(first)))
+            (sums.name, values)
         };
-        let chunks = file.get_u64("imatrix.chunk_count").unwrap_or(0);
-        Ok(Importance {
+        Importance {
             file: String::new(),
-            dataset: first("imatrix.datasets"),
-            chunks: u32::try_from(chunks).unwrap_or(0),
-            columns,
-        })
-    }
-
-    /// Reads the form that was there before: a count of the matrices, then for each
-    /// one its name, how often it was used, and the sums.
-    fn of_old_file(bytes: &[u8]) -> Result<Importance> {
-        let mut rest = bytes;
-        let count = number(&mut rest).filter(|count| *count > 0);
-        let count = count.ok_or_else(|| Error::format("this is no importance matrix"))?;
-        let mut columns = HashMap::new();
-        for _ in 0..count {
-            let entry = entry(&mut rest);
-            let (name, values) = entry
-                .ok_or_else(|| Error::format("the importance matrix ends too early, or is none"))?;
-            columns.insert(name, values);
+            dataset: contents.datasets.into_iter().next(),
+            chunks: contents.chunks,
+            columns: contents.sums.into_iter().map(mean).collect(),
         }
-        // Later versions of that form end with the text it was made with.
-        let chunks = number(&mut rest).unwrap_or(0);
-        let dataset = text(&mut rest).filter(|name| !name.is_empty());
-        Ok(Importance {
-            file: String::new(),
-            dataset: dataset.map(|name| name_of(&name)),
-            chunks: u32::try_from(chunks).unwrap_or(0),
-            columns,
-        })
     }
 
     /// Forgets those of the matrices for which `keep` says no, by their names.
@@ -141,6 +85,120 @@ impl Importance {
     }
 }
 
+/// What the file of an importance matrix says.
+#[derive(Debug, Default)]
+pub(super) struct Contents {
+    /// The names of the files with the text.
+    pub datasets: Vec<String>,
+    /// How many pieces of text those were.
+    pub chunks: u32,
+    pub sums: Vec<Sums>,
+    /// Whether it is of the older form, which counts chunks and not tokens.
+    pub is_old: bool,
+}
+
+/// What a file has for one matrix, or for those of all experts.
+#[derive(Debug, PartialEq)]
+pub(super) struct Sums {
+    pub name: String,
+    /// The sum of the squares in each column.
+    pub squares: Vec<f32>,
+    /// The sum of the numbers themselves. Not every file has that.
+    pub values: Vec<f32>,
+    /// How many rows were added up, for each expert or for all.
+    pub counts: Vec<f32>,
+}
+
+impl Contents {
+    pub fn read(path: &Path) -> Result<Contents> {
+        let bytes = std::fs::read(path)?;
+        let read = match bytes.starts_with(b"GGUF") {
+            true => Contents::of_gguf(&Gguf::from_bytes(bytes)?)?,
+            false => Contents::of_old_file(&bytes)?,
+        };
+        let is_wrong = |sums: &&Sums| {
+            let mut all = sums.squares.iter().chain(&sums.values).chain(&sums.counts);
+            all.any(|value| !value.is_finite())
+        };
+        match read.sums.iter().find(is_wrong) {
+            Some(sums) => Err(Error::format(format!(
+                "the importance matrix has values for {} that are no numbers",
+                sums.name
+            ))),
+            None => Ok(read),
+        }
+    }
+
+    /// Takes the sums and the counts out of a GGUF file.
+    pub fn of_gguf(file: &Gguf) -> Result<Contents> {
+        let mut all = Vec::new();
+        for squares in file.tensors() {
+            let Some(name) = squares.name.strip_suffix(".in_sum2") else {
+                continue;
+            };
+            let counts = file.tensor(&format!("{name}.counts")).ok_or_else(|| {
+                Error::format(format!(
+                    "the importance matrix has no counts for {name}, so its sums say nothing"
+                ))
+            })?;
+            let values = match file.tensor(&format!("{name}.in_sum")) {
+                Some(values) => floats(file, values)?,
+                None => Vec::new(),
+            };
+            let (squares, counts) = (floats(file, squares)?, floats(file, counts)?);
+            if !counts.is_empty() && !squares.is_empty() {
+                all.push(Sums {
+                    name: name.to_string(),
+                    values: if values.len() == squares.len() {
+                        values
+                    } else {
+                        Vec::new()
+                    },
+                    squares,
+                    counts,
+                });
+            }
+        }
+        if all.is_empty() {
+            return Err(Error::format("this is a model, not an importance matrix"));
+        }
+        let datasets = file.get_array("imatrix.datasets");
+        let names = datasets.iter().flat_map(|array| array.strings());
+        let chunks = file.get_u64("imatrix.chunk_count").unwrap_or(0);
+        Ok(Contents {
+            datasets: names
+                .map(|name| name_of(&String::from_utf8_lossy(name)))
+                .collect(),
+            chunks: u32::try_from(chunks).unwrap_or(0),
+            sums: all,
+            is_old: false,
+        })
+    }
+
+    /// Reads the form that was there before: a count of the matrices, then for each
+    /// one its name, how often it was used, and the sums.
+    fn of_old_file(bytes: &[u8]) -> Result<Contents> {
+        let mut rest = bytes;
+        let count = number(&mut rest).filter(|count| *count > 0);
+        let count = count.ok_or_else(|| Error::format("this is no importance matrix"))?;
+        let mut sums = Vec::new();
+        for _ in 0..count {
+            sums.push(entry(&mut rest).ok_or_else(|| {
+                Error::format("the importance matrix ends too early, or is none")
+            })?);
+        }
+        // Later versions of that form end with the text it was made with.
+        let chunks = number(&mut rest).unwrap_or(0);
+        let dataset = text(&mut rest).filter(|name| !name.is_empty());
+        Ok(Contents {
+            datasets: dataset.iter().map(|name| name_of(name)).collect(),
+            chunks: u32::try_from(chunks).unwrap_or(0),
+            sums,
+            is_old: true,
+        })
+    }
+}
+
 /// The values of a tensor of an importance matrix.
 fn floats(file: &Gguf, tensor: &TensorInfo) -> Result<Vec<f32>> {
     if tensor.ty != Some(TensorType::F32) {
@@ -157,7 +215,7 @@ fn floats(file: &Gguf, tensor: &TensorInfo) -> Result<Vec<f32>> {
 
 /// The name of the file at the end of a path. This goes into the models that are
 /// made with it, and where it was is nobody's business.
-fn name_of(path: &str) -> String {
+pub(super) fn name_of(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next();
     let mut name = name.unwrap_or(path).to_string();
     // llama.cpp has room for so many bytes.
@@ -186,15 +244,19 @@ fn text(rest: &mut &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(take(rest, len)?).into_owned())
 }
 
-/// The name of a matrix and the importance of its columns.
-fn entry(rest: &mut &[u8]) -> Option<(String, Vec<f32>)> {
+/// What the older form has for a matrix.
+fn entry(rest: &mut &[u8]) -> Option<Sums> {
     let name = text(rest)?;
     let calls = number(rest)?;
     let count = usize::try_from(number(rest)?).ok().filter(|n| *n > 0)?;
     let bytes = take(rest, count.checked_mul(4)?)?;
-    let calls = if calls > 0 { calls as f32 } else { 1.0 };
-    let value = |raw: &[u8]| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) / calls;
-    Some((name, bytes.chunks_exact(4).map(value).collect()))
+    let value = |raw: &[u8]| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    Some(Sums {
+        name,
+        squares: bytes.chunks_exact(4).map(value).collect(),
+        values: Vec::new(),
+        counts: vec![calls.max(1) as f32],
+    })
 }
 
 #[cfg(test)]
@@ -221,7 +283,8 @@ mod tests {
         let sums = bytes_of(&[6.0, 3.0, 0.0, 0.0]);
         builder.tensor("b_exps.weight.in_sum2", &[2, 2], 0, sums);
         builder.tensor("b_exps.weight.counts", &[1, 2], 0, bytes_of(&[3.0, 0.0]));
-        let read = Importance::of_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap();
+        let file = Gguf::from_bytes(builder.build()).unwrap();
+        let read = Importance::of_sums(Contents::of_gguf(&file).unwrap());
         assert_eq!(read.of("a.weight"), Some(&[2.0, 0.5][..]));
         assert_eq!(read.of("b_exps.weight"), Some(&[2.0, 1.0, 1.0, 1.0][..]));
         assert_eq!(read.of("c.weight"), None);
@@ -245,20 +308,21 @@ mod tests {
             number(&mut bytes, 2);
             bytes.extend(bytes_of(&values));
         }
-        let short = Importance::of_old_file(&bytes).unwrap();
+        let importance = |bytes: &[u8]| Contents::of_old_file(bytes).map(Importance::of_sums);
+        let short = importance(&bytes).unwrap();
         assert_eq!((short.dataset, short.chunks), (None, 0));
         number(&mut bytes, 7);
         number(&mut bytes, 3);
         bytes.extend(b"txt");
-        let read = Importance::of_old_file(&bytes).unwrap();
+        let read = importance(&bytes).unwrap();
         assert_eq!(read.of("a"), Some(&[1.0, 3.0][..]));
         assert_eq!(read.of("bc"), Some(&[5.0, 7.0][..]));
         assert_eq!((read.dataset.as_deref(), read.chunks), (Some("txt"), 7));
 
         // One that is cut off, and what is none at all.
-        assert!(Importance::of_old_file(&bytes[..20]).is_err());
-        assert!(Importance::of_old_file(b"hello").is_err());
-        assert!(Importance::of_old_file(b"").is_err());
+        assert!(importance(&bytes[..20]).is_err());
+        assert!(importance(b"hello").is_err());
+        assert!(importance(b"").is_err());
     }
 
     #[test]
@@ -266,6 +330,6 @@ mod tests {
         let mut builder = Builder::new();
         builder.tensor("a.weight", &[1], 0, bytes_of(&[1.0]));
         let file = Gguf::from_bytes(builder.build()).unwrap();
-        assert!(Importance::of_gguf(&file).is_err());
+        assert!(Contents::of_gguf(&file).is_err());
     }
 }

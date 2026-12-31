@@ -43,7 +43,8 @@ const SPECS: [Spec; 17] = [
     value(
         "imatrix",
         None,
-        "An importance matrix, a file of llama-imatrix that says which weights matter most",
+        "An importance matrix, a file of 'smallm imatrix' or llama-imatrix that says which \
+         weights matter most",
     ),
     value(
         "include-weights",

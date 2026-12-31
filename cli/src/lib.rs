@@ -47,6 +47,7 @@ Commands:
   rm <model>             Delete a downloaded model
   info <model>           Show what a model is
   quantize <model> [new.gguf] <type>  Write a model with fewer bits for each weight
+  imatrix <model> -f <text>  Find out which weights matter most, for quantize
   bench <model>          Measure speed on this machine
   devices                List the GPUs that models can run on
   perplexity <model>     Measure how well a model predicts a text
@@ -99,6 +100,7 @@ pub fn main() -> ExitCode {
         ("uninstall", true) => show(commands::uninstall::help()),
         ("perplexity", true) => show(commands::perplexity::help()),
         ("quantize", true) => show(commands::quantize::help()),
+        ("imatrix", true) => show(commands::imatrix::help()),
         ("embed", true) => show(commands::embed::embed_help()),
         ("rerank", true) => show(commands::embed::rerank_help()),
         ("speak", true) => show(commands::speak::help()),
@@ -130,6 +132,7 @@ pub fn main() -> ExitCode {
         ("uninstall", false) => commands::uninstall::main(rest),
         ("perplexity", false) => commands::perplexity::main(rest),
         ("quantize", false) => commands::quantize::main(rest),
+        ("imatrix", false) => commands::imatrix::main(rest),
         ("embed", false) => commands::embed::embed(rest),
         ("rerank", false) => commands::embed::rerank(rest),
         ("speak", false) => commands::speak::main(rest),
@@ -208,6 +211,7 @@ mod tests {
             commands::devices::help(),
             commands::perplexity::help(),
             commands::quantize::help(),
+            commands::imatrix::help(),
             commands::embed::embed_help(),
             commands::embed::rerank_help(),
             commands::speak::help(),

@@ -35,6 +35,7 @@ use crate::tensor::{Family, TensorType};
 use crate::threads::ThreadPool;
 
 use super::adapter::Adapters;
+use super::inputs::Inputs;
 use super::weights::Linear;
 
 /// Targets one call can plan without allocating. More are allowed.
@@ -327,6 +328,8 @@ pub(crate) struct ActScratch {
     block256: QuantSet,
     /// The input as folded weights read it ([`Fold`]).
     folded: Vec<f32>,
+    /// Where all inputs are added up, if somebody wants to know them.
+    pub inputs: Option<Box<Inputs>>,
     /// Time spent folding and quantizing, gathered while `timing` is on.
     timing: bool,
     quantize_time: Duration,
@@ -707,6 +710,9 @@ impl Engine<'_> {
     ) {
         let count = x.len() / cols;
         assert_eq!(x.len(), count * cols);
+        if let Some(inputs) = &mut scratch.inputs {
+            inputs.add(x, cols, targets);
+        }
         let inputs = |target: &Target<'_>| target.inputs.clone().unwrap_or(0..count);
 
         // Quantize the input once for each block family in use.

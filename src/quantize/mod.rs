@@ -8,6 +8,7 @@
 //! |---|---|
 //! | `plan.rs` | Which type each tensor gets. |
 //! | `importance.rs` | Reads how much each column of a matrix matters. |
+//! | `measure.rs` | Finds that out, and writes it. |
 //! | `search.rs` | The searches for the scale of a group of weights. |
 //! | `blocks.rs` | Encoders of the formats without a grid. |
 //! | `grids.rs` | Encoders of IQ1, IQ2 and IQ3, whose weights lie on a grid. |
@@ -15,6 +16,7 @@
 mod blocks;
 mod grids;
 mod importance;
+mod measure;
 mod plan;
 mod search;
 #[cfg(test)]
@@ -36,6 +38,7 @@ use crate::threads::ThreadPool;
 use blocks::Encoder;
 
 pub use importance::Importance;
+pub use measure::{Measure, Score, Unused};
 pub use plan::Mix;
 
 /// The version of the formats, which `general.quantization_version` says.
@@ -419,7 +422,7 @@ impl<'a> Plan<'a> {
         if let Some(change) = self.lacks_importance() {
             return Err(Error::invalid(format!(
                 "tensor {} would be of no use as {} without an importance matrix, which says which \
-                 of its weights matter. --imatrix takes a file of llama-imatrix",
+                 of its weights matter. 'smallm imatrix' makes one, for --imatrix",
                 change.name,
                 type_name(change.to)
             )));

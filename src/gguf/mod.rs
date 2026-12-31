@@ -25,7 +25,7 @@ pub use fold::Fold;
 pub use integrity::{Integrity, open_files, sums_of_blocks};
 pub use mmap::Mapping;
 pub use split::{Part, parts};
-pub(crate) use write::Header;
+pub(crate) use write::{Header, strings};
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -205,6 +205,17 @@ pub struct Array<'a> {
 }
 
 impl<'a> Array<'a> {
+    /// An array of `len` strings that `data` has as a file has them, each after its
+    /// length ([`write::strings`]).
+    pub(crate) fn of_strings(data: &'a [u8], len: usize) -> Array<'a> {
+        Array {
+            ty: ValueType::String,
+            len,
+            data,
+            offset: 0,
+        }
+    }
+
     /// The type of every element.
     pub fn elem_type(&self) -> ValueType {
         self.ty

@@ -54,7 +54,7 @@ const SPECS: [Spec; 9] = [
 ];
 
 /// Tokens in a chunk, unless `--ctx` says otherwise.
-const DEFAULT_CHUNK: usize = 512;
+pub(super) const DEFAULT_CHUNK: usize = 512;
 
 /// Questions of HellaSwag, which has 10,042, unless `--tasks` says otherwise.
 const DEFAULT_STORIES: usize = 400;
@@ -98,7 +98,17 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(path) = args.get("kl-divergence") {
         return compare(name, path, &args);
     }
-    let text = match (args.get("file"), args.get("prompt")) {
+    let text = text_of(&args)?.ok_or(format!("which text? Usage: {USAGE}"))?;
+    if let [&(title, kind)] = kinds[..] {
+        return ask(name, (title, kind), &text, &args);
+    }
+    let text = String::from_utf8(text).map_err(|_| "the text is not UTF-8".to_string())?;
+    predict(name, &text, &args)
+}
+
+/// The text that the options name: that of a file, of standard input, or itself.
+pub(super) fn text_of(args: &Args) -> Result<Option<Vec<u8>>, String> {
+    Ok(Some(match (args.get("file"), args.get("prompt")) {
         (Some("-"), None) => {
             let mut text = Vec::new();
             let read = std::io::stdin().read_to_end(&mut text);
@@ -107,17 +117,17 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         }
         (Some(path), None) => std::fs::read(path).map_err(|error| format!("{path}: {error}"))?,
         (None, Some(text)) => text.as_bytes().to_vec(),
-        _ => return Err(format!("which text? Usage: {USAGE}")),
-    };
-    if let [&(title, kind)] = kinds[..] {
-        return ask(name, (title, kind), &text, &args);
-    }
-    let text = String::from_utf8(text).map_err(|_| "the text is not UTF-8".to_string())?;
-    predict(name, &text, &args)
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => return Err("either --file or --prompt, not both".to_string()),
+    }))
 }
 
 /// A session of the model with chunks of `--ctx` tokens.
-fn session_of(loaded: &Loaded, mut config: SessionConfig, n_ctx: usize) -> Result<Session, String> {
+pub(super) fn session_of(
+    loaded: &Loaded,
+    mut config: SessionConfig,
+    n_ctx: usize,
+) -> Result<Session, String> {
     config.n_ctx = n_ctx;
     Session::new(loaded.model.clone(), config).map_err(|error| error.to_string())
 }
@@ -146,13 +156,13 @@ fn score(
 }
 
 /// Shows `text` in place of what it showed before.
-fn progress(text: &str) {
+pub(super) fn progress(text: &str) {
     eprint!("\r{text:<40}");
     let _ = std::io::stderr().flush();
 }
 
 /// Ends the line of [`progress`] with the speed.
-fn done(tokens: usize, start: Instant) {
+pub(super) fn done(tokens: usize, start: Instant) {
     let speed = tokens as f64 / start.elapsed().as_secs_f64();
     eprintln!("\r{:<40}\r{speed:.1} tokens per second", "");
 }

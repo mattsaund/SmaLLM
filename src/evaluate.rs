@@ -18,23 +18,30 @@ pub mod saved;
 
 use crate::error::Result;
 use crate::model::Session;
+use crate::tokenizer::Tokenizer;
 
-/// Reads `chunk`, tokens of a text, and calls `each` for every token of its
-/// second half: with the logits before it, and with the token. A chunk starts as
-/// a text would, with the token that begins one in place of its first.
-pub fn score_chunk(
-    session: &mut Session,
-    chunk: &[u32],
-    mut each: impl FnMut(&[f32], u32),
-) -> Result<()> {
-    let model = session.model().clone();
-    let tokenizer = model.tokenizer();
+/// The tokens of a chunk as a text would have them: with the token that begins one
+/// in place of the first, if the model wants that.
+pub(crate) fn as_a_text(tokenizer: &Tokenizer, chunk: &[u32]) -> Vec<u32> {
     let mut chunk = chunk.to_vec();
     if let (Some(first), Some(bos)) = (chunk.first_mut(), tokenizer.bos()) {
         if tokenizer.adds_bos() {
             *first = bos;
         }
     }
+    chunk
+}
+
+/// Reads `chunk`, tokens of a text, and calls `each` for every token of its
+/// second half: with the logits before it, and with the token. A chunk starts as
+/// a text would.
+pub fn score_chunk(
+    session: &mut Session,
+    chunk: &[u32],
+    mut each: impl FnMut(&[f32], u32),
+) -> Result<()> {
+    let model = session.model().clone();
+    let chunk = as_a_text(model.tokenizer(), chunk);
     // The first half is only read. The last token is there to be predicted.
     let (read, scored) = chunk[..chunk.len() - 1].split_at(chunk.len() / 2);
     session.clear();

@@ -32,6 +32,9 @@ Show what a model is
 \fBquantize\fR <model> [new.gguf] <type>
 Write a model with fewer bits for each weight
 .TP
+\fBimatrix\fR <model> \-f <text>
+Find out which weights matter most, for quantize
+.TP
 \fBbench\fR <model>
 Measure speed on this machine
 .TP
@@ -768,7 +771,7 @@ Show what every tensor would get and how large the file would be, and write noth
 Show every tensor, and how far its new weights are from the old ones
 .TP
 \fB\-\-imatrix\fR \fIvalue\fR
-An importance matrix, a file of llama\-imatrix that says which weights matter most
+An importance matrix, a file of 'smallm imatrix' or llama\-imatrix that says which weights matter most
 .TP
 \fB\-\-include\-weights\fR \fIvalue\fR
 Use it for tensors with this in their names, and for no others. May be given again
@@ -805,6 +808,66 @@ Metadata for the new file: key=int:1, key=float:0.5, key=bool:true or key=str:te
 .TP
 \fB\-\-max\-buffer\-size\fR \fIvalue\fR
 Without effect. llama\-quantize has it, and this keeps 24 MB in memory at most
+.SS smallm imatrix
+.B smallm imatrix [options] <model> \-f <text>
+.PP
+Finds out which weights of a model matter most, and writes that to a file, an importance matrix. 'smallm quantize \-\-imatrix' spends its bits better with it. The model should have 16 bits or more for each weight, and the text should be like what the model is for. A few hundred thousand letters are enough.
+.PP
+The text is read in chunks of \-\-ctx tokens (default: 512). If it is broken off after 40 of them, \-\-chunk 40 \-\-in\-file FILE goes on from there. This runs on the CPU.
+.TP
+\fB\-f\fR, \fB\-\-file\fR \fIvalue\fR
+The text, or '\-' for standard input
+.TP
+\fB\-p\fR, \fB\-\-prompt\fR \fIvalue\fR
+The text itself
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIvalue\fR
+The new file (default: beside the model, with its name and .imatrix)
+.TP
+\fB\-\-chunks\fR \fIvalue\fR
+Stop after this many chunks (default: all of the text)
+.TP
+\fB\-\-chunk\fR \fIvalue\fR
+Leave out this many chunks at the start of the text
+.TP
+\fB\-\-in\-file\fR \fIvalue\fR
+An importance matrix that is added to the new one, or several with commas between them. May be given again. Without a text the new file is the sum of these
+.TP
+\fB\-\-output\-frequency\fR \fIvalue\fR
+Write the file after every so many chunks, and not just at the end (default: 10)
+.TP
+\fB\-\-process\-output\fR
+Measure the matrix that scores the tokens too. It mostly stays large anyway
+.TP
+\fB\-\-no\-ppl\fR
+Do not compute how well the model predicts the text, which takes a little time
+.TP
+\fB\-\-parse\-special\fR
+Read names of control tokens in the text, like <|im_start|>, as these tokens
+.TP
+\fB\-\-force\fR
+Write over a file that is there already
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to generate with (default: one per performance core, or fewer where that is faster)
+.TP
+\fB\-\-threads\-batch\fR \fIvalue\fR
+Threads to read prompts with (default: every core, or \-\-threads when set)
+.TP
+\fB\-c\fR, \fB\-\-ctx\fR \fIvalue\fR
+Context window in tokens (default: the model's, up to 4096)
+.TP
+\fB\-b\fR, \fB\-\-batch\fR \fIvalue\fR
+Prompt tokens evaluated together (default: 64, or 128 for models with experts, twice that on more than 8 threads, 512 on a GPU)
+.TP
+\fB\-\-cpus\fR \fIvalue\fR
+Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Thread counts follow them. Linux and Android (default: all)
+.TP
+\fB\-\-lora\fR \fIvalue\fR
+A LoRA adapter for the model, a GGUF file, or file:scale. Several with commas, or given again. Requests to a server may set other scales, and file:0 loads one for those that do
+.TP
+\fB\-\-control\-vector\fR \fIvalue\fR
+A control vector for the model, a GGUF file, or file:scale
 .SS smallm bench
 .B smallm bench <model> [options]
 .PP

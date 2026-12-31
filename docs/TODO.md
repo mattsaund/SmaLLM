@@ -669,9 +669,10 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] `smallm quantize` writes a model with fewer bits for each weight, in all 36 types of llama.cpp and with an
       importance matrix where there is one. The files are those of `llama-quantize` on x86 to the byte, which 568 files
       of nine small models check (`src/quantize/tests.rs`).
-- [ ] The rest of quantizing: measuring importance (`llama-imatrix`), types for a size that was asked for
-      (`--target-size`), a new file in as many parts as the old one (`--keep-split`), and `quantize` in Ollama's
-      `/api/create`.
+- [x] `smallm imatrix` measures how much each column of the weights matters, as `llama-imatrix` does. Each program
+      reads the files of the other.
+- [ ] The rest of quantizing: types for a size that was asked for (`--target-size`), a new file in as many parts as the
+      old one (`--keep-split`), and `quantize` in Ollama's `/api/create`.
 - [ ] Converting models from Hugging Face's format. Today the GGUF file comes from elsewhere.
 - [x] `smallm perplexity`, which scores a text as `llama-perplexity` does. On eight models the two agree within
       0.2 percent, and within 2 percent on LFM2.5 350M, whose rounding noise is that large in both engines.

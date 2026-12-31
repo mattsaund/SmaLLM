@@ -343,7 +343,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Jobs from a file that go on after a crash or a power cut, with the same results | Yes (`smallm batch`) | No | No |
 | Tells a program that hangs from one that takes long | Yes (`/health`, systemd's messages, `--stall-limit`) | `/health` says that it runs | No |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
-| Quantize | Yes, to all 36 types, with importance matrices. The files are the same as llama.cpp's | Yes, and it measures the importance | Quantize on create |
+| Quantize | Yes, to all 36 types, and it measures the importance of weights. The files are the same as llama.cpp's | Yes | Quantize on create |
 | Convert from other formats | No | Yes | Yes |
 | Perplexity and evaluation | Perplexity, KL divergence, HellaSwag, WinoGrande, multiple choice | The same | No |
 | Benchmark | `bench`, with a per-stage profile | `llama-bench` | Timings only |
@@ -387,7 +387,7 @@ embeddings and reranking, reasoning output, and full-context handling.
 3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried,
    but for the Raspberry Pi 5's, which computes right but far slower than the
    board's CPU, as llama.cpp's Vulkan build does.
-4. Converting models from other formats, and measuring importance matrices.
+4. Converting models from other formats.
 5. Generation on GPUs with LFM3, the two smaller mixtures of experts and
    Gemma 4, 2 to 10 percent behind CUDA on an RTX 5060 Ti, and the prompts of
    gpt-oss (33 percent), Mamba 2 130M (12), LFM2 8B A1B (8) and Gemma 4 (4).

@@ -6,6 +6,8 @@
 
 use std::borrow::Cow;
 
+#[cfg(doc)]
+use super::Array;
 use super::{DEFAULT_ALIGNMENT, MAGIC, MAX_DIMS, Value, ValueType};
 
 /// The version of the format that is written.
@@ -99,6 +101,14 @@ impl<'a> Header<'a> {
         let data = |tensor: &Row| (tensor.size + self.zeros_after(tensor.size)) as u64;
         self.bytes().len() as u64 + self.tensors.iter().map(data).sum::<u64>()
     }
+}
+
+/// Strings as they lie in a file, for an array of them ([`Array::of_strings`]).
+pub fn strings(list: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    list.iter()
+        .for_each(|text| put_text(&mut out, text.as_bytes()));
+    out
 }
 
 /// A length and as many bytes.

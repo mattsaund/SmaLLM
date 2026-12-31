@@ -17,6 +17,7 @@
 //! | `state.rs`         | Contexts saved to files and read back.                   |
 //! | `forward.rs`       | The forward pass. `forward/` has its less usual parts.   |
 //! | `matmul.rs`        | The parallel matrix multiply.                            |
+//! | `inputs.rs`        | What goes into each matrix, added up when asked for.     |
 //! | `rwkv.rs`          | RWKV blocks: time and channel mixing with a state.       |
 //! | `inkling.rs`       | What only the Inkling models have.                       |
 //! | `hyper.rs`         | The weights of hyper-connections.                        |
@@ -54,6 +55,7 @@ mod given;
 mod head_norm;
 mod hyper;
 mod inkling;
+mod inputs;
 mod kept;
 mod kv;
 mod matmul;
@@ -102,6 +104,7 @@ pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
 pub(crate) use encoder::{Stack, StackShape};
 pub use head_norm::HeadNorm;
+pub(crate) use inputs::Sums;
 pub use kept::{IsWhole, Keeping, Kept};
 pub use kv::CacheType;
 pub(crate) use matmul::{ActScratch, Engine, Target};

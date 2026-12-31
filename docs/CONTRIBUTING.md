@@ -101,6 +101,7 @@ SmaLLM/
 │   │   ├── mod.rs           a new file: what becomes of each tensor, and the writing
 │   │   ├── plan.rs          which type each tensor gets in a mix like Q4_K_M
 │   │   ├── importance.rs    reads importance matrices
+│   │   ├── measure.rs       makes them: runs a model over a text
 │   │   ├── search.rs        finds the scale of a group of weights
 │   │   ├── blocks.rs        rows of weights to blocks, for the formats without a grid
 │   │   ├── grids.rs         the same for IQ1, IQ2 and IQ3
@@ -214,6 +215,7 @@ SmaLLM/
 │   │   ├── device/tests.rs  models on a GPU against the CPU's exact math
 │   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there
 │   │   ├── matmul.rs        the parallel matrix multiply
+│   │   ├── inputs.rs        what goes into each matrix, added up on demand
 │   │   ├── rope.rs          rotary positions
 │   │   ├── pace.rs          how many threads generate the fastest, and in which pieces
 │   │   ├── profile.rs       where the time of the passes goes
@@ -245,6 +247,7 @@ SmaLLM/
 │   │   ├── plain.rs         small models, plain math and damaged files, for tests
 │   │   ├── tests.rs         the forward pass against a slow oracle
 │   │   ├── tests/adapters.rs  LoRA adapters and control vectors, against merged weights
+│   │   ├── tests/inputs.rs  what goes into each matrix, against the oracle
 │   │   ├── tests/kept.rs    contexts that were kept, in parts and with damage
 │   │   ├── tests/media.rs   media in a context, against the oracle
 │   │   ├── tests/streams.rs  models with hyper-connections, against one of their own
@@ -440,7 +443,7 @@ SmaLLM/
 │       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
 │       ├── commands/        run, serve, batch, embed, speak, pull, info, bench, devices,
-│       │                    perplexity, quantize, config, uninstall, diffuse, which run
+│       │                    perplexity, quantize, imatrix, config, uninstall, diffuse, which run
 │       │                    answers with for diffusion models, aloud, which has it
 │       │                    say its answers, sound and image, which give run and
 │       │                    serve the sounds a model hears and the images it sees,

@@ -85,6 +85,7 @@ use super::distance::slopes;
 use super::draft::Smear;
 use super::encoder::Stack;
 use super::head_norm::HeadNorm;
+use super::inputs::Inputs;
 use super::matmul::{ActScratch, Engine, SharedOutput, TILE_BATCH, Target};
 use super::media::is_media;
 use super::pace::Pace;
@@ -944,6 +945,13 @@ impl Worker {
     pub fn set_profiling(&mut self, on: bool) {
         self.profile = on.then(Profile::new);
         self.scratch.acts.set_timing(on);
+    }
+
+    /// Has what goes into each weight matrix added up from now on, or no longer.
+    /// Returns what there was until now.
+    pub fn add_up_inputs(&mut self, on: bool) -> Option<Box<Inputs>> {
+        let inputs = on.then(Box::default);
+        std::mem::replace(&mut self.scratch.acts.inputs, inputs)
     }
 
     /// The stage timings gathered since profiling was turned on.
