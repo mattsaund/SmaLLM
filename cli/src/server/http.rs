@@ -28,7 +28,7 @@ pub struct Request {
     /// The path without its query string.
     pub path: String,
     /// What follows the question mark, if there is one.
-    query: String,
+    query: Vec<(String, String)>,
     headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// What a job says about it, if it is one of a job's.
@@ -103,7 +103,7 @@ impl Request {
         Request {
             method: "POST".to_string(),
             path: path.to_string(),
-            query: String::new(),
+            query: Vec::new(),
             headers: vec![json],
             body,
             job: Some(job),
@@ -168,7 +168,7 @@ impl Request {
         Ok(Some(Request {
             method: method.to_string(),
             path: path.to_string(),
-            query: query.to_string(),
+            query: parameters(query),
             headers,
             body: Vec::new(),
             job: None,
@@ -231,11 +231,8 @@ impl Request {
 
     /// The value of a parameter in the query string.
     pub fn query_value(&self, name: &str) -> Option<&str> {
-        self.query
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value)
+        let mut own = self.query.iter().filter(|(key, _)| key == name);
+        own.next().map(|(_, value)| &value[..])
     }
 
     /// The value of a header, by lowercase name.
@@ -255,6 +252,38 @@ impl Request {
             .flat_map(|(_, value)| value.split(','))
             .map(str::trim)
     }
+}
+
+/// The parameters of a query string.
+fn parameters(query: &str) -> Vec<(String, String)> {
+    // A space may be written as a plus in here.
+    let read = |text: &str| decoded(&text.replace('+', " "));
+    let pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+    pairs
+        .map(|(name, value)| (read(name), read(value)))
+        .collect()
+}
+
+/// A part of an address in which some bytes are written as `%` and two hexadecimal digits,
+/// as those are that would end it.
+pub fn decoded(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, others @ ..] = rest {
+        let digits = others.get(..2).filter(|_| *first == b'%');
+        let digits = digits.and_then(|digits| std::str::from_utf8(digits).ok());
+        match digits.and_then(|digits| u8::from_str_radix(digits, 16).ok()) {
+            Some(byte) => {
+                bytes.push(byte);
+                rest = &others[2..];
+            }
+            None => {
+                bytes.push(*first);
+                rest = others;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The body of a request, as it comes in.
@@ -457,6 +486,22 @@ pub fn send_event(stream: &mut impl Write, data: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameters_are_decoded() {
+        let line = "DELETE /models?model=hf.co%2Fa%2Fb%3AQ4_0&x=1+2&bad=%zz%4&y HTTP/1.1\r\n\r\n";
+        let request = Request::read(&mut line.as_bytes()).unwrap().unwrap();
+        assert_eq!(request.path, "/models");
+        for (name, value) in [
+            ("model", Some("hf.co/a/b:Q4_0")),
+            ("x", Some("1 2")),
+            ("bad", Some("%zz%4")),
+            ("y", None),
+        ] {
+            assert_eq!(request.query_value(name), value, "{name}");
+        }
+        assert_eq!(decoded("caf%C3%A9+%"), "caf\u{e9}+%");
+    }
 
     fn read(text: &str) -> Result<Option<Request>, Rejection> {
         Request::read(&mut text.as_bytes())

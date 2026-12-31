@@ -12,10 +12,11 @@
 //! whatever curl would have printed.
 
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::args::{self, Args, Spec, switch};
 use crate::models::{self, human_bytes};
@@ -38,6 +39,27 @@ pub fn pull_help() -> String {
      \x20 smallm pull bartowski/SmolLM2-135M-Instruct-GGUF\n\
      \x20 smallm pull Qwen/Qwen2.5-0.5B-Instruct-GGUF:q8_0\n"
         .to_string()
+}
+
+/// Where the repositories are. `HF_ENDPOINT` names a mirror or a hub of one's own to
+/// Hugging Face's programs, and `MODEL_ENDPOINT` does to llama.cpp.
+fn endpoint() -> String {
+    // Tests have one on this machine.
+    #[cfg(test)]
+    let named = crate::server::testing::hub_address();
+    #[cfg(not(test))]
+    let named = ["MODEL_ENDPOINT", "HF_ENDPOINT"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|address| !address.is_empty());
+    let address = named.unwrap_or_else(|| "https://huggingface.co".to_string());
+    address.trim_end_matches('/').to_string()
+}
+
+/// Whether `url` is an address there.
+fn is_at_endpoint(url: &str) -> bool {
+    let rest = url.strip_prefix(&endpoint());
+    rest.is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// What `smallm pull` was asked to fetch.
@@ -87,31 +109,44 @@ pub fn get(
     screen: &mut Screen,
     tell: &mut dyn FnMut(Step<'_>) -> bool,
 ) -> Result<PathBuf, String> {
-    // Two that write to the same file would spoil it. The second finds it here.
-    static TURN: Mutex<()> = Mutex::new(());
-    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(path) = find(dir, place) {
         return Ok(path);
     }
-    let path = fetch(dir, parse_source(place)?, screen, tell)?;
-    note(dir, place, &path);
-    Ok(path)
+    fetch(dir, place, screen, tell)
 }
 
 /// The file in `dir` of a model that is named by where it comes from, if it is there.
 pub fn find(dir: &Path, place: &str) -> Option<PathBuf> {
-    match parse_source(place).ok()? {
+    let source = parse_source(place).ok()?;
+    let noted = noted(dir);
+    let is_here = |path: &PathBuf| path.is_file() && !is_broken_off(&noted, path);
+    match &source {
         Source::Url(url) => {
-            let path = url.split(['?', '#']).next().unwrap_or(&url);
-            let file = dir.join(base_name(path));
-            file.is_file().then_some(file)
+            let path = url.split(['?', '#']).next().unwrap_or(url);
+            Some(dir.join(base_name(path))).filter(is_here)
         }
         Source::Repo { repo, tag } => {
+            let is_it = |one: &&Noted| parse_source(&one.place).as_ref() == Ok(&source);
+            let own = noted.iter().find(is_it).map(|one| one.path.clone());
             let tag = tag.as_ref().map(|tag| [tag.as_str()]);
             let tags = tag.as_ref().map_or(&PREFERRED[..], |tag| &tag[..]);
-            came_from(dir, place).or_else(|| models::of_repository(dir, &repo, tags))
+            let by_name = || models::of_repository(dir, repo, tags).filter(is_here);
+            own.filter(is_here).or_else(by_name)
         }
     }
+}
+
+/// Whether there is a model at `place` that can be downloaded, or what is wrong with it.
+pub fn check(place: &str) -> Result<(), String> {
+    if let Source::Repo { repo, tag } = parse_source(place)? {
+        let files = repo_files(&repo)?;
+        let files: Vec<(String, u64)> = files
+            .into_iter()
+            .map(|file| (file.path, file.size))
+            .collect();
+        choose_file(&files, tag.as_deref())?;
+    }
+    Ok(())
 }
 
 /// How a repository is written as a place, whatever way `name` has it. A client may
@@ -127,32 +162,125 @@ pub fn repository(name: &str) -> Option<String> {
     }
 }
 
-/// The file in the folder of the models that says which of them came from where, for
-/// those whose names do not tell. It has a line for each, the place and the file.
+/// The file in the folder of the models that says which of them came from where. It has
+/// a line for each, the place and the file. The newest one on a place holds.
 const PLACES: &str = "places.txt";
 
-/// The file in `dir` that was downloaded for `place`, if it still is there.
-fn came_from(dir: &Path, place: &str) -> Option<PathBuf> {
-    let places = std::fs::read_to_string(dir.join(PLACES)).ok()?;
-    let mut lines = places
-        .lines()
-        .rev()
-        .filter_map(|line| line.split_once('\t'));
-    let (_, name) = lines.find(|(other, _)| *other == place)?;
-    let path = dir.join(base_name(name));
-    path.is_file().then_some(path)
+/// What a line has at its end until all that belongs to the model is here. A download may
+/// break off between two files, and what there is then looks like a whole model.
+const UNFINISHED: &str = "unfinished";
+
+/// A model that was downloaded, or a part of it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Noted {
+    /// Where it comes from.
+    pub place: String,
+    /// Its file, the first one if it is in several.
+    pub path: PathBuf,
+    is_whole: bool,
 }
 
-/// Writes down that `path` was downloaded for `place`. Where that fails, the network
-/// is asked again the next time.
-fn note(dir: &Path, place: &str, path: &Path) {
+impl Noted {
+    /// What is here of it, with the pieces of files that are not whole.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut files = models::files(&self.path);
+        files.push(models::encoders_beside(&self.path));
+        let pieces: Vec<PathBuf> = files.iter().map(|file| piece_of(file)).collect();
+        files.extend(pieces);
+        files.retain(|file| file.is_file());
+        files
+    }
+
+    /// Deletes that.
+    pub fn delete(&self) -> Result<(), String> {
+        for file in self.files() {
+            std::fs::remove_file(&file)
+                .map_err(|error| format!("could not remove {}: {error}", file.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// What is noted in `dir` on its models, the newest first and once for each place.
+fn noted(dir: &Path) -> Vec<Noted> {
+    let text = std::fs::read_to_string(dir.join(PLACES)).unwrap_or_default();
+    let mut all: Vec<Noted> = Vec::new();
+    for line in text.lines().rev() {
+        let mut members = line.split('\t');
+        let (Some(place), Some(file)) = (members.next(), members.next()) else {
+            continue;
+        };
+        if all.iter().all(|other| other.place != place) {
+            all.push(Noted {
+                place: place.to_string(),
+                path: dir.join(base_name(file)),
+                is_whole: members.next() != Some(UNFINISHED),
+            });
+        }
+    }
+    all
+}
+
+/// Whether the download of the model at `path` broke off, by what is noted.
+fn is_broken_off(noted: &[Noted], path: &Path) -> bool {
+    let own = noted.iter().find(|one| one.path == path);
+    own.is_some_and(|one| !one.is_whole)
+}
+
+/// The models in `dir` of which only a part was downloaded.
+pub fn unfinished(dir: &Path) -> Vec<Noted> {
+    let mut all = noted(dir);
+    let is_one: Vec<bool> = all
+        .iter()
+        .map(|one| !one.is_whole && is_broken_off(&all, &one.path) && !one.files().is_empty())
+        .collect();
+    let mut is_one = is_one.into_iter();
+    all.retain(|_| is_one.next() == Some(true));
+    all
+}
+
+/// The one of them that comes from `place`.
+pub fn broken_off(dir: &Path, place: &str) -> Option<Noted> {
+    let source = parse_source(place).ok()?;
+    let is_it = |one: &Noted| parse_source(&one.place).as_ref() == Ok(&source);
+    unfinished(dir).into_iter().find(is_it)
+}
+
+/// Whether not all is here of the model at `path`.
+pub fn is_unfinished(dir: &Path, path: &Path) -> bool {
+    is_broken_off(&noted(dir), path)
+}
+
+/// Where the models in `dir` come from that were downloaded, each with its file.
+pub fn places(dir: &Path) -> Vec<(String, PathBuf)> {
+    let all = noted(dir).into_iter().filter(|one| one.is_whole);
+    all.map(|one| (one.place, one.path)).collect()
+}
+
+/// Writes down that the model at `path` was downloaded from `place`, or that this begins.
+/// Where that fails, the network is asked again the next time.
+fn note(dir: &Path, place: &str, path: &Path, is_whole: bool) {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return;
     };
+    let line = Noted {
+        place: place.to_string(),
+        path: dir.join(name),
+        is_whole,
+    };
+    if noted(dir).contains(&line) {
+        return;
+    }
+    let state = if is_whole { "" } else { "\tunfinished" };
     let mut open = OpenOptions::new();
     if let Ok(mut file) = open.create(true).append(true).open(dir.join(PLACES)) {
-        let _ = file.write_all(format!("{place}\t{name}\n").as_bytes());
+        let _ = file.write_all(format!("{place}\t{name}{state}\n").as_bytes());
     }
+}
+
+/// Where a file is until all of it has come.
+pub fn piece_of(file: &Path) -> PathBuf {
+    file.with_extension("gguf.part")
 }
 
 /// The last part of a path, which is all that is taken from the names in a repository.
@@ -318,7 +446,7 @@ fn credentials(url: &str, token: Option<&str>) -> Option<String> {
         && token
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
-    (is_token && url.starts_with("https://huggingface.co/"))
+    (is_token && is_at_endpoint(url))
         .then(|| format!("header = \"Authorization: Bearer {token}\"\n"))
 }
 
@@ -392,7 +520,8 @@ struct RepoFile {
 
 /// Lists the files of a Hugging Face repository.
 fn repo_files(repo: &str) -> Result<Vec<RepoFile>, String> {
-    let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
+    let endpoint = endpoint();
+    let url = format!("{endpoint}/api/models/{repo}/tree/main?recursive=true");
     let listing = curl_text(&url).map_err(|complaint| {
         let has_token = std::env::var_os("HF_TOKEN").is_some();
         match (is_refused(&complaint), has_token) {
@@ -463,6 +592,7 @@ pub enum Step<'a> {
     /// This many bytes of a file are here, of `size` or of a number that nobody knows,
     /// which is zero. Its SHA-256 is known if it has one.
     Received {
+        url: &'a str,
         sha256: Option<&'a str>,
         size: u64,
         here: u64,
@@ -471,140 +601,227 @@ pub enum Step<'a> {
     Checking,
 }
 
-/// Downloads to `dest`, resuming a partial download when there is one.
-///
-/// The bytes come through curl's output, so this function writes them,
-/// hashes them and reports progress itself. A download that is cut off
-/// stays as `<name>.gguf.part`, and running the command again resumes it.
-fn download(
-    screen: &mut Screen,
-    item: &Download<'_>,
-    dest: &Path,
-    tell: &mut dyn FnMut(Step<'_>) -> bool,
-) -> Result<(), String> {
-    let partial = dest.with_extension("gguf.part");
-    let mut already = std::fs::metadata(&partial).map_or(0, |meta| meta.len());
-    if item.size > 0 && already > item.size {
-        // Longer than the file can be: not a piece of it.
-        let _ = std::fs::remove_file(&partial);
-        already = 0;
-    }
+/// Why a connection did not bring a file to its end.
+enum Broken {
+    /// It broke off. Another one may go on from there.
+    Off(String),
+    /// The server cannot begin in the middle of a file.
+    Whole,
+    /// Another one would not help.
+    Down(String),
+}
 
-    // A resumed download hashes the part it already has.
-    let mut hasher = Sha256::new();
-    if already > 0 && item.sha256.is_some() {
-        screen.log(
-            "Rereading",
-            &format!("{} already downloaded", human_bytes(already)),
-        );
-        let mut file = std::fs::File::open(&partial)
-            .map_err(|error| format!("could not read {}: {error}", partial.display()))?;
-        let mut buffer = vec![0u8; 1 << 20];
-        loop {
-            let read = file
-                .read(&mut buffer)
-                .map_err(|error| format!("could not read {}: {error}", partial.display()))?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
-    }
-    if already > 0 {
-        screen.log(
-            "Resuming",
-            &format!("at {} of {}", human_bytes(already), human_bytes(item.size)),
-        );
-    }
+/// How often a new connection is made in a row that brings nothing, and how long the first
+/// wait for one is. Each is twice as long as the one before, up to a minute. A network that
+/// is gone for two minutes breaks no download off, unless it was not there to begin with.
+const TRIES: u32 = 8;
+const FIRST_TRIES: u32 = 3;
+const FIRST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
-    let mut arguments = vec![
-        "--fail",
-        "--location",
-        "--silent",
-        "--show-error",
-        "--retry",
-        "3",
-    ];
-    let start = already.to_string();
-    if already > 0 {
+/// How long curl waits for the next byte, in seconds.
+const STALLS_AFTER: &str = "20";
+
+/// Reads what is at `url` from the byte `start` on, and gives it to `take` in pieces.
+fn receive(
+    url: &str,
+    start: u64,
+    take: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), Broken> {
+    let mut arguments = vec!["--fail", "--location", "--silent", "--show-error"];
+    arguments.extend(["--connect-timeout", STALLS_AFTER]);
+    arguments.extend(["--speed-limit", "1", "--speed-time", STALLS_AFTER]);
+    let start = start.to_string();
+    if start != "0" {
         arguments.extend(["--continue-at", &start]);
     }
-    let mut child = curl(&arguments, item.url)?;
-    let mut output = child.stdout.take().ok_or("curl gave no output")?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&partial)
-        .map_err(|error| format!("could not write {}: {error}", partial.display()))?;
-
-    screen.begin(item.size, already);
-    let mut received = already;
-    // A log line every tenth of the way, so the progress also reads as text.
-    let step = (item.size / 10).max(1);
-    let mut next_mark = (already / step + 1) * step;
+    let mut child = curl(&arguments, url).map_err(Broken::Down)?;
+    let output = child.stdout.take();
+    let mut output = output.ok_or_else(|| Broken::Down("curl gave no output".to_string()))?;
     let mut buffer = vec![0u8; 1 << 20];
     loop {
-        let read = output
-            .read(&mut buffer)
-            .map_err(|error| format!("the download broke off: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buffer[..read])
-            .map_err(|error| format!("could not write {}: {error}", partial.display()))?;
-        hasher.update(&buffer[..read]);
-        received += read as u64;
-        screen.advance(read as u64);
-        let is_wanted = tell(Step::Received {
-            sha256: item.sha256,
-            size: item.size,
-            here: received,
-        });
-        if !is_wanted {
+        let read = match output.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Broken::Off(error.to_string()));
+            }
+        };
+        if let Err(error) = take(&buffer[..read]) {
             let _ = child.kill();
             let _ = child.wait();
-            let here = human_bytes(received);
-            return Err(format!(
-                "nobody waits for the download any more. {here} of it are here"
-            ));
-        }
-        if item.size > 0 && received >= next_mark && received < item.size {
-            screen.log(
-                "Received",
-                &format!(
-                    "{} of {} ({}%), {}/s",
-                    human_bytes(received),
-                    human_bytes(item.size),
-                    received * 100 / item.size,
-                    human_bytes(screen.speed() as u64)
-                ),
-            );
-            next_mark = (received / step + 1) * step;
+            return Err(Broken::Down(error));
         }
     }
-    file.flush()
-        .map_err(|error| format!("could not write {}: {error}", partial.display()))?;
     let mut complaint = String::new();
     if let Some(mut errors) = child.stderr.take() {
         let _ = errors.read_to_string(&mut complaint);
     }
     let status = child
         .wait()
-        .map_err(|error| format!("could not run curl: {error}"))?;
-    if !status.success() {
-        if received == 0 {
-            let _ = std::fs::remove_file(&partial);
-        }
-        let complaint = complaint.trim().trim_start_matches("curl: ");
-        let next = match is_refused(complaint) && item.url.contains("//huggingface.co/") {
-            true => {
-                "Some models are only for people who have accepted their terms on Hugging Face. \
-                 A token in HF_TOKEN shows that you have"
-            }
-            false => "Run the command again to resume it",
-        };
-        return Err(format!("the download failed: {complaint}. {next}."));
+        .map_err(|error| Broken::Down(format!("could not run curl: {error}")))?;
+    if status.success() {
+        return Ok(());
     }
+    let complaint = complaint.trim().trim_start_matches("curl: ").to_string();
+    match status.code() {
+        // The server says that it is too busy, or that it is not well.
+        Some(22)
+            if ["error: 408", "error: 429", "error: 5"]
+                .iter()
+                .any(|error| complaint.contains(error)) =>
+        {
+            Err(Broken::Off(complaint))
+        }
+        // There is no such server, no connection or an end too soon, for each kind of them.
+        Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92 | 95 | 96) => {
+            Err(Broken::Off(complaint))
+        }
+        Some(33) => Err(Broken::Whole),
+        _ => Err(Broken::Down(complaint)),
+    }
+}
+
+/// Downloads to `dest`, resuming a partial download when there is one.
+///
+/// The bytes come through curl's output, so this function writes them,
+/// hashes them and reports progress itself. A connection that breaks off is
+/// followed by another one, which goes on from there. When that does not help
+/// either, the file stays as `<name>.gguf.part`, and running the command again
+/// resumes it.
+fn download(
+    screen: &mut Screen,
+    item: &Download<'_>,
+    dest: &Path,
+    tell: &mut dyn FnMut(Step<'_>) -> bool,
+) -> Result<(), String> {
+    let partial = piece_of(dest);
+    let unread = |error: std::io::Error| format!("could not read {}: {error}", partial.display());
+    let unsaved = |error: std::io::Error| format!("could not write {}: {error}", partial.display());
+    let mut received = std::fs::metadata(&partial).map_or(0, |meta| meta.len());
+    if item.size > 0 && received > item.size {
+        // Longer than the file can be: not a piece of it.
+        let _ = std::fs::remove_file(&partial);
+        received = 0;
+    }
+
+    // A resumed download hashes the part it already has.
+    let mut hasher = Sha256::new();
+    if received > 0 && item.sha256.is_some() {
+        screen.log(
+            "Rereading",
+            &format!("{} already downloaded", human_bytes(received)),
+        );
+        let mut file = std::fs::File::open(&partial).map_err(unread)?;
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = file.read(&mut buffer).map_err(unread)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+    }
+    if received > 0 {
+        let (here, size) = (human_bytes(received), human_bytes(item.size));
+        screen.log("Resuming", &format!("at {here} of {size}"));
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&partial)
+        .map_err(unsaved)?;
+    let mut is_wanted = |here: u64| {
+        let step = Step::Received {
+            url: item.url,
+            sha256: item.sha256,
+            size: item.size,
+            here,
+        };
+        let here = human_bytes(here);
+        let gone = format!("nobody waits for the download any more. {here} of it are here");
+        tell(step).then_some(()).ok_or(gone)
+    };
+
+    screen.begin(item.size, received);
+    // A log line every tenth of the way, so the progress also reads as text.
+    let step = (item.size / 10).max(1);
+    let mut next_mark = (received / step + 1) * step;
+    let (mut has_come, mut tries) = (false, 0);
+    while item.size == 0 || received < item.size {
+        let start = received;
+        let connection = receive(item.url, start, &mut |bytes| {
+            file.write_all(bytes).map_err(unsaved)?;
+            hasher.update(bytes);
+            received += bytes.len() as u64;
+            screen.advance(bytes.len() as u64);
+            is_wanted(received)?;
+            if item.size > 0 && received >= next_mark && received < item.size {
+                screen.log(
+                    "Received",
+                    &format!(
+                        "{} of {} ({}%), {}/s",
+                        human_bytes(received),
+                        human_bytes(item.size),
+                        received * 100 / item.size,
+                        human_bytes(screen.speed() as u64)
+                    ),
+                );
+                next_mark = (received / step + 1) * step;
+            }
+            Ok(())
+        });
+        let complaint = match connection {
+            Ok(()) => break,
+            Err(Broken::Whole) => {
+                screen.warn("Restarting", "the server only sends whole files");
+                file.set_len(0).map_err(unsaved)?;
+                (hasher, received) = (Sha256::new(), 0);
+                screen.begin(item.size, 0);
+                next_mark = step;
+                continue;
+            }
+            Err(Broken::Down(complaint)) => {
+                if received == 0 {
+                    let _ = std::fs::remove_file(&partial);
+                }
+                let is_refused = is_refused(&complaint) && is_at_endpoint(item.url);
+                let next = match is_refused {
+                    true => {
+                        ". Some models are only for people who have accepted their terms on \
+                         Hugging Face. A token in HF_TOKEN shows that you have"
+                    }
+                    false => "",
+                };
+                return Err(format!("the download failed: {complaint}{next}."));
+            }
+            Err(Broken::Off(complaint)) => complaint,
+        };
+        if received > start {
+            (has_come, tries) = (true, 0);
+        }
+        tries += 1;
+        if tries > if has_come { TRIES } else { FIRST_TRIES } {
+            if received == 0 {
+                let _ = std::fs::remove_file(&partial);
+            }
+            return Err(format!(
+                "the download broke off: {complaint}. Run the command again to resume it."
+            ));
+        }
+        screen.warn("Interrupted", &format!("{complaint}. Trying again"));
+        let wait = LONGEST_WAIT.min(FIRST_WAIT * (1 << (tries - 1)));
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            is_wanted(received)?;
+            std::thread::sleep(Duration::from_millis(500).min(wait));
+        }
+    }
+    // What has its name is to be whole after a power cut, too.
+    file.sync_all().map_err(unsaved)?;
     screen.log(
         "Received",
         &format!(
@@ -648,6 +865,7 @@ fn download(
         return Err("the downloaded file is not a GGUF model".to_string());
     }
     std::fs::rename(&partial, dest)
+        .and_then(|()| smallm::files::sync_folder_of(dest))
         .map_err(|error| format!("could not save {}: {error}", dest.display()))
 }
 
@@ -671,9 +889,11 @@ struct Fetch {
 
 pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &[])?;
-    let source = parse_source(args.positional(0).ok_or_else(pull_help)?)?;
+    let name = args.positional(0).ok_or_else(pull_help)?;
+    // Others look for it by this form of its name.
+    let place = repository(name).unwrap_or(name.to_string());
     let dir = models::models_dir();
-    let first = fetch(&dir, source, &mut Screen::new(), &mut |_| true)?;
+    let first = fetch(&dir, &place, &mut Screen::new(), &mut |_| true)?;
     let file = first.file_name().unwrap_or_default().to_string_lossy();
     let name = match Part::parse(&file) {
         Some(part) => part.name.to_string(),
@@ -693,17 +913,17 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads a model and what goes with it to `dir`, as far as it is not here. Returns
-/// its file, the first one when it is in several.
+/// Downloads a model and what goes with it to `dir`, as far as it is not here, and notes
+/// where it comes from. Returns its file, the first one when it is in several.
 fn fetch(
     dir: &Path,
-    source: Source,
+    place: &str,
     screen: &mut Screen,
     tell: &mut dyn FnMut(Step<'_>) -> bool,
 ) -> Result<PathBuf, String> {
     // The encoder of images, fetched after the model and named for it.
     let mut encoder: Option<Fetch> = None;
-    let mut fetches: Vec<Fetch> = match source {
+    let mut fetches: Vec<Fetch> = match parse_source(place)? {
         Source::Url(url) => {
             let end = url.find(['?', '#']).unwrap_or(url.len());
             let (path, rest) = url.split_at(end);
@@ -733,11 +953,12 @@ fn fetch(
                 .iter()
                 .map(|file| (file.path.clone(), file.size))
                 .collect();
+            let folder = format!("{}/{repo}/resolve/main", endpoint());
             let path = choose_file(&listing, tag.as_deref())?;
             if let Some(path) = choose_encoder(&listing) {
                 let file = files.iter().find(|file| file.path == path);
                 encoder = Some(Fetch {
-                    url: format!("https://huggingface.co/{repo}/resolve/main/{path}"),
+                    url: format!("{folder}/{path}"),
                     name: path.clone(),
                     size: file.map_or(0, |file| file.size),
                     sha256: file.and_then(|file| file.sha256.clone()),
@@ -750,7 +971,7 @@ fn fetch(
                     .find(|file| file.path == path)
                     .ok_or("the chosen file is not in the listing")?;
                 fetches.push(Fetch {
-                    url: format!("https://huggingface.co/{repo}/resolve/main/{path}"),
+                    url: format!("{folder}/{path}"),
                     name: base_name(&path).to_string(),
                     size: file.size,
                     sha256: file.sha256.clone(),
@@ -793,6 +1014,10 @@ fn fetch(
             .into();
         fetches.push(fetch);
     }
+    let _turn = Turn::wait_for(&first);
+    if fetches.iter().any(|fetch| !dir.join(&fetch.name).is_file()) {
+        note(dir, place, &first, false);
+    }
     let mut fetched = false;
     for fetch in &fetches {
         let dest = dir.join(&fetch.name);
@@ -829,6 +1054,7 @@ fn fetch(
         download(screen, &item, &dest, tell)?;
         fetched = true;
     }
+    note(dir, place, &first, true);
 
     tell(Step::Checking);
     if fetched {
@@ -858,6 +1084,33 @@ fn fetch(
     Ok(first)
 }
 
+/// The turn to download a model, named by its first file. Two that write to the same file
+/// would spoil it. The second one waits, and finds it here.
+struct Turn(PathBuf);
+
+static BUSY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static HAS_ENDED: Condvar = Condvar::new();
+
+impl Turn {
+    fn wait_for(file: &Path) -> Turn {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        while busy.iter().any(|other| other == file) {
+            let woken = HAS_ENDED.wait(busy);
+            busy = woken.unwrap_or_else(PoisonError::into_inner);
+        }
+        busy.push(file.to_path_buf());
+        Turn(file.to_path_buf())
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.retain(|other| *other != self.0);
+        HAS_ENDED.notify_all();
+    }
+}
+
 /// The options of `smallm rm`.
 const RM_SPECS: [Spec; 1] = [switch("yes", Some('y'), "Delete without asking first")];
 
@@ -883,8 +1136,10 @@ pub fn rm_help() -> String {
 pub fn list(raw: impl Iterator<Item = String>) -> Result<(), String> {
     Args::parse(raw, &[])?;
     let dir = models::models_dir();
-    let models = models::list(&dir);
-    if models.is_empty() {
+    let unfinished = unfinished(&dir);
+    let mut models = models::list(&dir);
+    models.retain(|model| unfinished.iter().all(|one| one.path != model.path));
+    if models.is_empty() && unfinished.is_empty() {
         println!(
             "No models in {}. Download one with: smallm pull <user/repo>",
             dir.display()
@@ -905,6 +1160,11 @@ pub fn list(raw: impl Iterator<Item = String>) -> Result<(), String> {
             human_bytes(model.bytes)
         );
     }
+    let size = |file: &PathBuf| std::fs::metadata(file).map_or(0, |meta| meta.len());
+    for one in &unfinished {
+        let here = human_bytes(one.files().iter().map(size).sum());
+        println!("{}  {here} of it, smallm pull goes on with it", one.place);
+    }
     eprintln!("in {}", dir.display());
     Ok(())
 }
@@ -918,9 +1178,16 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
         .ok_or("which model? Usage: smallm rm <model>")?;
     // Only downloaded models are removed, never an arbitrary path.
     let dir = models::models_dir();
-    let path = models::resolve_in(&dir, name)?;
+    let piece = broken_off(&dir, name);
+    let path = match &piece {
+        Some(piece) => piece.path.clone(),
+        None => models::resolve_in(&dir, name)?,
+    };
     // Its encoder of images goes with it.
-    let files = models::all_files(&dir, &path);
+    let files = match &piece {
+        Some(piece) => piece.files(),
+        None => models::all_files(&dir, &path),
+    };
     // Ask first, as uninstall does. Without a terminal to ask on, only
     // --yes deletes.
     if !args.has("yes") {
@@ -946,7 +1213,10 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
             return Ok(());
         }
     }
-    models::delete(&dir, &path)?;
+    match &piece {
+        Some(piece) => piece.delete()?,
+        None => models::delete(&dir, &path)?,
+    }
     println!(
         "removed {}",
         path.file_name()
@@ -959,6 +1229,7 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::testing::{self, Repo};
 
     fn repo(repo: &str, tag: Option<&str>) -> Source {
         Source::Repo {
@@ -979,46 +1250,205 @@ mod tests {
 
     #[test]
     fn a_file_is_found_by_the_place_it_came_from() {
-        let dir = std::env::temp_dir().join(format!("smallm-places-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let place = "hf.co/ggml-org/test-model-stories260K";
-        assert_eq!(came_from(&dir, place), None);
+        let dir = testing::folder("places", &["old.gguf", "b.gguf", "stories260K-f32.gguf"]);
+        assert_eq!(find(&dir, place), None);
         for (place, name) in [
             (place, "old.gguf"),
             ("hf.co/a/b:q8_0", "b.gguf"),
             (place, "stories260K-f32.gguf"),
         ] {
-            std::fs::write(dir.join(name), "").unwrap();
-            note(&dir, place, &dir.join(name));
+            note(&dir, place, &dir.join(name), true);
         }
         let newest = dir.join("stories260K-f32.gguf");
-        assert_eq!(came_from(&dir, place), Some(newest.clone()));
-        assert_eq!(came_from(&dir, "hf.co/a/b"), None);
+        for name in [place, "ggml-org/test-model-stories260K:latest"] {
+            assert_eq!(find(&dir, name), Some(newest.clone()), "{name}");
+        }
+        assert_eq!(find(&dir, "hf.co/a/b"), None);
+        assert_eq!(places(&dir).len(), 2);
+        // What is noted already is not noted again.
+        let length = || std::fs::metadata(dir.join(PLACES)).unwrap().len();
+        let before = length();
+        note(&dir, place, &newest, true);
+        assert_eq!(length(), before);
+        // One of which more is to come is not whole, whatever its file is called.
+        note(&dir, place, &newest, false);
+        assert_eq!((find(&dir, place), unfinished(&dir).len()), (None, 1));
+        assert!(is_unfinished(&dir, &newest) && !is_unfinished(&dir, &dir.join("b.gguf")));
+        note(&dir, place, &newest, true);
+        assert_eq!(find(&dir, place), Some(newest.clone()));
         // One that was deleted is downloaded again.
         std::fs::remove_file(newest).unwrap();
-        assert_eq!(came_from(&dir, place), None);
+        assert_eq!(find(&dir, place), None);
         // Nothing outside of the folder is taken for a model.
         std::fs::write(dir.join(PLACES), "hf.co/a/b\t../../etc/passwd\n").unwrap();
-        assert_eq!(came_from(&dir, "hf.co/a/b"), None);
+        assert_eq!(find(&dir, "hf.co/a/b"), None);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(base_name("a/b\\..\\c.gguf"), "c.gguf");
     }
 
+    /// Bytes that begin like a model.
+    fn like_a_model(length: usize) -> Vec<u8> {
+        let rest = (0..length - 4).map(|at| (at * at / 7) as u8);
+        b"GGUF".iter().copied().chain(rest).collect()
+    }
+
+    fn get_quietly(dir: &Path, place: &str) -> Result<PathBuf, String> {
+        get(dir, place, &mut Screen::of_lines(), &mut |_| true)
+    }
+
+    #[test]
+    fn a_download_goes_on_after_a_lost_connection() {
+        if !testing::has_curl() {
+            return;
+        }
+        let dir = testing::folder("breaks", &[]);
+        let bytes = like_a_model(100_000);
+        let publish = |breaks: Vec<usize>| {
+            let files = vec![("Breaks-Q4_0.gguf", bytes.clone())];
+            let repo = Repo {
+                files,
+                breaks,
+                ..Repo::default()
+            };
+            testing::publish("org/Breaks-GGUF", repo);
+        };
+        let place = "hf.co/org/Breaks-GGUF";
+        publish(vec![1000, 0, 0, 0, 0, 5000, 0]);
+        let mut last = 0;
+        let path = get(&dir, place, &mut Screen::of_lines(), &mut |step| {
+            if let Step::Received { size, here, .. } = step {
+                assert!(size == 100_000 && here >= last);
+                last = here;
+            }
+            true
+        });
+        let path = path.unwrap();
+        assert_eq!(
+            (path.file_name().unwrap(), last),
+            ("Breaks-Q4_0.gguf".as_ref(), 100_000)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(testing::files_in(&dir), ["Breaks-Q4_0.gguf", PLACES]);
+
+        // Where nothing comes at all it gives up sooner, and leaves nothing.
+        std::fs::remove_file(&path).unwrap();
+        publish(vec![0; 9]);
+        let error = get_quietly(&dir, place).unwrap_err();
+        assert!(error.contains("broke off"), "{error}");
+        assert_eq!(testing::files_in(&dir), [PLACES]);
+        // What somebody ends stays for the next time.
+        publish(vec![1000]);
+        let ended = get(&dir, place, &mut Screen::of_lines(), &mut |_| false);
+        assert!(ended.unwrap_err().contains("nobody waits"));
+        assert_eq!(testing::files_in(&dir), ["Breaks-Q4_0.gguf.part", PLACES]);
+        let piece = broken_off(&dir, "org/Breaks-GGUF").unwrap();
+        assert_eq!(piece.files(), [dir.join("Breaks-Q4_0.gguf.part")]);
+        assert_eq!(
+            std::fs::read(get_quietly(&dir, place).unwrap()).unwrap(),
+            bytes
+        );
+        assert_eq!(broken_off(&dir, place), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_only_downloaded_once() {
+        if !testing::has_curl() {
+            return;
+        }
+        let dir = &testing::folder("once", &[]);
+        let publish = |name: &str, file: &'static str, breaks: Vec<usize>| {
+            let files = vec![(file, like_a_model(200_000))];
+            let repo = Repo {
+                files,
+                breaks,
+                ..Repo::default()
+            };
+            testing::publish(name, repo);
+        };
+        // Any connection after the first one would end the download.
+        publish(
+            "org/Once-GGUF",
+            "Once-Q4_0.gguf",
+            [vec![usize::MAX], vec![0; 20]].concat(),
+        );
+        publish("org/Other-Once-GGUF", "Other-Q4_0.gguf", Vec::new());
+        // Three names for the same file, and another one that waits for none of them.
+        let places = [
+            "hf.co/org/Once-GGUF",
+            "hf.co/org/Once-GGUF:Q4_0",
+            "hf.co/org/Once-GGUF:q4_0",
+            "hf.co/org/Other-Once-GGUF",
+        ];
+        std::thread::scope(|scope| {
+            for place in places {
+                scope.spawn(move || get_quietly(dir, place).unwrap());
+            }
+        });
+        assert_eq!(
+            testing::files_in(dir),
+            ["Once-Q4_0.gguf", "Other-Q4_0.gguf", PLACES]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_model_without_all_that_belongs_to_it_is_not_whole() {
+        if !testing::has_curl() {
+            return;
+        }
+        let dir = testing::folder("whole", &[]);
+        let files = [
+            "Whole-Q4_0-00001-of-00002.gguf",
+            "Whole-Q4_0-00002-of-00002.gguf",
+            "mmproj-Whole-f16.gguf",
+        ];
+        let publish = |breaks: Vec<usize>| {
+            let files = files.map(|name| (name, like_a_model(5000 + name.len())));
+            let repo = Repo {
+                files: files.to_vec(),
+                breaks,
+                ..Repo::default()
+            };
+            testing::publish("org/Whole-GGUF", repo);
+        };
+        let place = "hf.co/org/Whole-GGUF:Q4_0";
+        // The network is gone after the first file, and then after the second one.
+        for whole in [vec![9999], vec![9999]] {
+            publish([whole, vec![0; 9]].concat());
+            assert!(get_quietly(&dir, place).is_err());
+            assert!(dir.join(files[0]).is_file());
+            assert_eq!(find(&dir, place), None);
+            assert_eq!(unfinished(&dir).len(), 1);
+        }
+        assert!(dir.join(files[1]).is_file());
+        publish(Vec::new());
+        assert_eq!(get_quietly(&dir, place), Ok(dir.join(files[0])));
+        assert_eq!(find(&dir, place), Some(dir.join(files[0])));
+        assert!(dir.join("Whole-Q4_0.mmproj.gguf").is_file());
+        assert!(unfinished(&dir).is_empty());
+        assert_eq!(check(place), Ok(()));
+        assert!(check("hf.co/org/Whole-GGUF:Q2_K").is_err() && check("hf.co/org/none").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_token_is_shown_to_hugging_face_only() {
-        let file = "https://huggingface.co/a/b/resolve/main/c.gguf";
+        let own = endpoint();
+        let file = format!("{own}/a/b/resolve/main/c.gguf");
         let line = "header = \"Authorization: Bearer hf_Ab1\"\n";
-        assert_eq!(credentials(file, Some("hf_Ab1\n")).as_deref(), Some(line));
-        assert_eq!(credentials(file, None), None);
-        assert_eq!(credentials(file, Some("")), None);
+        assert_eq!(credentials(&file, Some("hf_Ab1\n")).as_deref(), Some(line));
+        assert_eq!(credentials(&file, None), None);
+        assert_eq!(credentials(&file, Some("")), None);
         // This would be another line of settings.
-        assert_eq!(credentials(file, Some("a\"\nurl = \"b")), None);
+        assert_eq!(credentials(&file, Some("a\"\nurl = \"b")), None);
         for other in [
-            "http://huggingface.co/a",
-            "https://huggingface.co.example.com/a",
-            "https://example.com/huggingface.co/a.gguf",
+            format!("{}/a", own.replace("http", "https")),
+            format!("{own}.example.com/a"),
+            format!("https://example.com/{own}/a.gguf"),
         ] {
-            assert_eq!(credentials(other, Some("hf_Ab1")), None, "{other}");
+            assert_eq!(credentials(&other, Some("hf_Ab1")), None, "{other}");
         }
     }
 

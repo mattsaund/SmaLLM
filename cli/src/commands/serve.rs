@@ -26,6 +26,7 @@ use super::{
 use crate::args::{self, Args, Spec, switch, value};
 use crate::failure::{AGAIN, Failure};
 use crate::names;
+use crate::presets::{Preset, Presets};
 use crate::server::api::Server;
 use crate::server::hub::Hub;
 use crate::server::idle::Stay;
@@ -45,7 +46,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 23] = [
+const SPECS: [Spec; 25] = [
     value(
         "host",
         None,
@@ -93,6 +94,18 @@ const SPECS: [Spec; 23] = [
         "models-max",
         None,
         "Models that stay loaded at once, when several are served (default: 2)",
+    ),
+    value(
+        "models-preset",
+        None,
+        "File with options for each model, as llama-server takes it: a section [name] for each \
+         and [*] for all, with lines like temp = 0.6 (default: none)",
+    ),
+    switch(
+        "no-models-autoload",
+        None,
+        "Only load a model when a client asks for that alone, with /models/load (default: every \
+         request loads its model)",
     ),
     value(
         "unload-after",
@@ -216,6 +229,11 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         let path = models::locate(&name)?;
         list.push((path.to_string_lossy().into_owned(), models::name_of(&path)));
     }
+    let presets = match args.get("models-preset") {
+        Some(path) => Some(Presets::read(Path::new(path), specs())?),
+        None => None,
+    };
+    let named = presets.as_ref().map_or(0, |presets| presets.names().len());
     let mut is_for_one = false;
     for option in [
         "alias",
@@ -226,8 +244,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         "voice",
         "check-weights",
     ] {
-        if list.len() != 1 && args.given(option) {
-            let number = if list.is_empty() { "none" } else { "several" };
+        if (list.len(), named) != (1, 0) && args.given(option) {
+            let number = match list.len() + named {
+                0 => "none",
+                1 => "one that the file of presets names",
+                _ => "several",
+            };
             let message = format!("--{option} is for one model, and there are {number}");
             return Err(Failure::never(message));
         }
@@ -258,12 +280,19 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         None => None,
     };
     let managed_by_all = args.has("manage");
-    let open = Box::new(move |name: &str| open(name, &args));
+    let loads_by_itself = !args.has("no-models-autoload");
+    let args = Arc::new(args);
+    let own = Arc::clone(&args);
+    let by_name = Box::new(move |name: &str| open(name, &own));
     let hub = match given || is_for_one {
-        true => Hub::new(list, open, most, api_keys),
-        false => Hub::of_folder(folder, open, most, api_keys, managed_by_all),
+        true => Hub::new(list, by_name, most, api_keys),
+        false => Hub::of_folder(folder, by_name, most, api_keys, managed_by_all),
     };
-    let hub = hub.unloading_after(stay);
+    let mut hub = hub.unloading_after(stay).loading(loads_by_itself);
+    if let Some(presets) = presets {
+        let by_preset = move |name: &str, preset: &Preset| open(name, &preset.settle(&args));
+        hub = hub.with_presets(presets, Box::new(by_preset));
+    }
     // A model that was asked for is loaded now, so that a fault in it shows.
     if given || weights.is_some() {
         hub.model(first.as_deref())?;

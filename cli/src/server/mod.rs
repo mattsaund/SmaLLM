@@ -13,6 +13,7 @@
 //! | `ollama.rs`   | Ollama's API.                                     |
 //! | `library.rs`  | The part of it that downloads and deletes models. |
 //! | `create.rs`   | The part of it that makes models of others or of files. |
+//! | `router.rs`   | llama.cpp's way to load, unload, download and delete them. |
 //! | `speech.rs`   | Says texts: `/v1/audio/speech` and `/tts`.        |
 //! | `audio.rs`    | Writes down sounds, and hears those of chats.     |
 //! | `form.rs`     | Reads forms, which files come in.                 |
@@ -40,8 +41,9 @@ pub mod pool;
 pub mod realtime;
 mod response;
 mod responses;
+mod router;
 mod slots;
 pub mod speech;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod websocket;

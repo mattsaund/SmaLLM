@@ -312,11 +312,11 @@ impl Hub {
     ) -> Result<models::Entry, String> {
         out.say("reading model metadata");
         let missing = || format!("model '{from}' not found");
-        let path = match self.path_of(from, true) {
+        let path = match self.whole_one(from) {
             Some(path) => path,
             None => {
                 let place = pull::repository(from).ok_or_else(missing)?;
-                self.fetch(folder, &place, out.streams, out.client)?
+                self.fetch(&place, out.streams, out.client)?
             }
         };
         let mut models = models::list(folder).into_iter();
@@ -327,7 +327,8 @@ impl Hub {
 }
 
 /// What a server of certain models says to those who want to make others.
-const KEEPS_ITS_OWN: &str = "this server was started for certain models, and keeps those";
+pub(super) const KEEPS_ITS_OWN: &str =
+    "this server was started for certain models, and keeps those";
 
 /// What a request needs.
 const NOTHING: &str = "the request names no model to make this of, in 'from' or in 'files'";
@@ -832,14 +833,15 @@ mod tests {
     use super::*;
 
     /// A server of the models in `folder` that loads small ones.
-    fn of(folder: &Path) -> Hub {
+    fn of(folder: &Path) -> Arc<Hub> {
         let open = |name: &str| -> Result<Server, String> {
             let found = models::find(name)?;
             let mut server = testing::server(&found.path, 64);
             server.made = found.made;
             Ok(server)
         };
-        Hub::of_folder(folder.to_path_buf(), Box::new(open), 2, Vec::new(), false)
+        let folder = folder.to_path_buf();
+        Arc::new(Hub::of_folder(folder, Box::new(open), 2, Vec::new(), false))
     }
 
     fn sum_of(bytes: &[u8]) -> String {

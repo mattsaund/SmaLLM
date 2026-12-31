@@ -110,7 +110,7 @@ impl Found {
 }
 
 /// The time at which the file at `path` was changed last.
-fn changed(path: &Path) -> Option<SystemTime> {
+pub fn changed(path: &Path) -> Option<SystemTime> {
     path.metadata().ok()?.modified().ok()
 }
 
@@ -359,7 +359,12 @@ pub fn is_free(dir: &Path, path: &Path) -> Result<(), String> {
 pub fn delete(dir: &Path, path: &Path) -> Result<(), String> {
     is_free(dir, path)?;
     let folder = weights_of(dir, path).and_then(|weights| own_folder(dir, &weights));
-    remove(&all_files(dir, path))?;
+    let files = all_files(dir, path);
+    remove(&files)?;
+    // A download that broke off may have left pieces of them.
+    let is_gguf = |file: &&PathBuf| file.extension().is_some_and(|end| end == "gguf");
+    let pieces = files.iter().filter(is_gguf);
+    remove(&pieces.map(|file| pull::piece_of(file)).collect::<Vec<_>>())?;
     // This only deletes one that is empty.
     let _ = folder.map(std::fs::remove_dir);
     Ok(())
@@ -774,6 +779,14 @@ pub fn locate(name: &str) -> Result<PathBuf, String> {
         return Ok(own.next().unwrap_or(path));
     }
     resolve_in(&dir, name)
+}
+
+/// The same for one that is here. Nothing is downloaded for it.
+pub fn locate_here(name: &str) -> Option<PathBuf> {
+    match pull::is_place(name) {
+        true => pull::find(&models_dir(), name),
+        false => locate(name).ok(),
+    }
 }
 
 /// The model in `dir` that comes from the repository `repo` on Hugging Face, as

@@ -513,6 +513,7 @@ SmaLLM/
 │       │   ├── ollama.rs    Ollama's API
 │       │   ├── library.rs   the part of it that downloads and deletes models
 │       │   ├── create.rs    the part of it that makes models of others or of files
+│       │   ├── router.rs    llama.cpp's way to load, unload, download and delete them
 │       │   ├── speech.rs    says texts: /v1/audio/speech and /tts
 │       │   ├── audio.rs     writes down sounds, and hears those of chats
 │       │   ├── realtime/    conversations over a WebSocket, /v1/realtime
@@ -530,6 +531,7 @@ SmaLLM/
 │       │   └── testing.rs   requests and servers for the tests of the endpoints
 │       ├── models.rs        where downloaded models live
 │       ├── modelfile.rs     Ollama's Modelfiles, which make models of others
+│       ├── presets.rs       llama.cpp's options for each model of a server
 │       ├── config.rs        the settings file, smallm.conf
 │       ├── screen.rs        the log and progress bar of downloads
 │       └── term.rs          Ctrl+C and other signals, colors and the terminal width

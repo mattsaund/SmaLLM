@@ -95,13 +95,7 @@ impl Args {
             value,
         } in variables
         {
-            let words = match find(&option, specs) {
-                Some(here) if here.takes_value(Some(&value)) => vec![option, value],
-                _ => {
-                    names::switched(&option, &value).map_err(|error| format!("{name}: {error}"))?
-                }
-            };
-            let said = Args::read(words.into_iter(), specs, &mut idle);
+            let said = Args::set(option, value, specs, &mut idle);
             let said = said.map_err(|error| format!("{name}: {error}"))?;
             args.options.extend(said.options);
             if args.positional.is_empty() {
@@ -129,6 +123,48 @@ impl Args {
             }
         }
         Ok(args)
+    }
+
+    /// What `option` is with this value, where the value also says whether an on/off option
+    /// is on.
+    fn set(
+        option: String,
+        value: String,
+        specs: &[Spec],
+        idle: &mut Vec<String>,
+    ) -> Result<Args, String> {
+        let words = match find(&option, specs) {
+            Some(here) if here.takes_value(Some(&value)) => vec![option, value],
+            found => names::switched(&option, &value, found.is_some())?,
+        };
+        Args::read(words.into_iter(), specs, idle)
+    }
+
+    /// Reads a line of a file, which has an option without its dashes or one of llama.cpp's
+    /// variables, and its value.
+    pub fn of_setting(
+        key: &str,
+        value: &str,
+        specs: &[Spec],
+        idle: &mut Vec<String>,
+    ) -> Result<Args, String> {
+        let variable = [(key.to_string(), value.to_string())].into_iter();
+        if let Some(Variable { option, value, .. }) = names::variables(variable).pop() {
+            return Args::set(option, value, specs, idle);
+        }
+        let mut names = [format!("--{key}"), format!("-{key}")].into_iter();
+        let option = names.find(|name| find(name, specs).is_some());
+        let option = option.ok_or("there is no such option here")?;
+        let value = value.to_string();
+        // What is not off is on, if that is an option too. Otherwise all is as usual.
+        if let (true, Some(rest)) = (names::is_no(&value), option.strip_prefix("--no-")) {
+            let (opposite, on) = (format!("--{rest}"), "1".to_string());
+            return match find(&opposite, specs) {
+                Some(here) if !here.takes_value(Some(&on)) => Args::set(opposite, on, specs, idle),
+                _ => Ok(Args::default()),
+            };
+        }
+        Args::set(option, value, specs, idle)
     }
 
     /// Reads the words of a command line, or of a part of one. The options that do nothing
@@ -209,6 +245,24 @@ impl Args {
             args.from_settings.push(long);
         }
         args
+    }
+
+    /// The same with `options` of a file that is about this alone. They count as given, but
+    /// what the command line has goes before them.
+    pub fn over(&self, options: &[(&'static str, Option<String>)]) -> Args {
+        let mut args = self.clone();
+        let new = options.iter().filter(|(long, _)| !self.given(long));
+        let new: Vec<(&'static str, Option<String>)> = new.cloned().collect();
+        let is_new = |long: &&'static str| new.iter().any(|(other, _)| other == long);
+        args.options.retain(|(long, _)| !is_new(long));
+        args.from_settings.retain(|long| !is_new(long));
+        args.options.extend(new);
+        args
+    }
+
+    /// Every option in the order they were given.
+    pub fn options(&self) -> &[(&'static str, Option<String>)] {
+        &self.options
     }
 
     /// True when `long` was given on the command line, rather than filled

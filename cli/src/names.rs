@@ -129,8 +129,14 @@ fn option_of(name: &str) -> Option<String> {
     Some(option.to_string())
 }
 
-/// What a variable for the on/off option `option` puts on the command line.
-pub fn switched(option: &str, value: &str) -> Result<Vec<String>, String> {
+/// Whether a value turns something off.
+pub fn is_no(value: &str) -> bool {
+    matches!(value, "0" | "off" | "false" | "disabled")
+}
+
+/// What a variable for the on/off option `option` puts on the command line. One that is not
+/// known here may take a value in llama.cpp.
+pub fn switched(option: &str, value: &str, is_known: bool) -> Result<Vec<String>, String> {
     // These have no name for the opposite, which is what happens without them.
     const ALONE: [&str; 7] = [
         "--metrics",
@@ -146,10 +152,9 @@ pub fn switched(option: &str, value: &str) -> Result<Vec<String>, String> {
         // The name says no, whatever the value is.
         _ if is_opposite => Ok(vec![option.to_string()]),
         "1" | "on" | "true" | "enabled" => Ok(vec![option.to_string()]),
-        "0" | "off" | "false" | "disabled" if ALONE.contains(&option) => Ok(Vec::new()),
-        "0" | "off" | "false" | "disabled" => Ok(vec![option.replacen("--", "--no-", 1)]),
-        // An option that is not known here may take a value there.
-        _ if here(option).is_none() => Err("there is no such option here".to_string()),
+        no if is_no(no) && ALONE.contains(&option) => Ok(Vec::new()),
+        no if is_no(no) => Ok(vec![option.replacen("--", "--no-", 1)]),
+        _ if !is_known => Err("there is no such option here".to_string()),
         _ => Err(format!("this is 1 or 0, not '{value}'")),
     }
 }

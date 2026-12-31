@@ -106,10 +106,10 @@ impl Json {
     }
 
     /// Builds an object from `(key, value)` pairs.
-    pub fn object<const N: usize>(members: [(&str, Json); N]) -> Json {
+    pub fn object<'k>(members: impl IntoIterator<Item = (&'k str, Json)>) -> Json {
+        let members = members.into_iter();
         Json::Object(
             members
-                .into_iter()
                 .map(|(key, value)| (key.to_string(), value))
                 .collect(),
         )

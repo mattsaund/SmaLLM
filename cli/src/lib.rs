@@ -11,6 +11,7 @@
 //! | `failure.rs`  | Whether it helps to start a command again.         |
 //! | `models.rs`   | Finds downloaded models.                           |
 //! | `modelfile.rs` | Ollama's Modelfiles, which make models of others.  |
+//! | `presets.rs`  | llama.cpp's options for each model of a server.    |
 //! | `term.rs`     | Signals, and what the terminal can show.           |
 //! | `screen.rs`   | A scrolling log with one progress bar under it.    |
 //! | `crc32.rs`    | The checksum of a job's results, and of a model.   |
@@ -26,6 +27,7 @@ mod failure;
 mod modelfile;
 mod models;
 mod names;
+mod presets;
 mod screen;
 mod server;
 mod term;

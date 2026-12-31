@@ -32,8 +32,9 @@ use smallm::{files, pulse};
 
 use super::contexts::Contexts;
 use super::journal::{Head, Journal, Notes, Past};
+use super::lock::Locked;
 use super::request::{Line, Lines};
-use super::{Plan, lock, reply, sum};
+use super::{Plan, reply, sum};
 use crate::crc32::Sum;
 use crate::failure::Failure;
 use crate::server::http::InJob;
@@ -67,7 +68,7 @@ impl Made {
 }
 
 pub struct Book {
-    results: File,
+    results: Locked,
     /// The name of that file, as it was given.
     name: String,
     /// The checksums of the results in the file, those of the first requests.
@@ -122,18 +123,18 @@ impl Book {
             Some(path) => sum::read(path, &name)?,
             None => None,
         };
-        let mut results = OpenOptions::new()
+        let results = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&plan.results)
             .map_err(system)?;
-        if !lock::take(&results) {
+        let Some(mut results) = Locked::new(results) else {
             return Err(Failure::later(format!(
                 "{name} is in use: another program works on this job"
             )));
-        }
+        };
 
         let journal_path = journal_of(&plan.results);
         let journal_error =
@@ -480,7 +481,7 @@ impl Book {
     /// request whose result is not what it was, if there is one.
     fn read_back(&mut self) -> io::Result<Option<usize>> {
         self.results.seek(SeekFrom::Start(0))?;
-        let mut input = BufReader::new(&self.results);
+        let mut input = BufReader::new(&*self.results);
         let mut line = Vec::new();
         for (number, sum) in self.done.iter().enumerate() {
             pulse::beat();

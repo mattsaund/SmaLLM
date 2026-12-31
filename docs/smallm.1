@@ -332,6 +332,12 @@ The folder of the models to serve, in which one may have a folder to itself, and
 \fB\-\-models\-max\fR \fIvalue\fR
 Models that stay loaded at once, when several are served (default: 2)
 .TP
+\fB\-\-models\-preset\fR \fIvalue\fR
+File with options for each model, as llama\-server takes it: a section [name] for each and [*] for all, with lines like temp = 0.6 (default: none)
+.TP
+\fB\-\-no\-models\-autoload\fR
+Only load a model when a client asks for that alone, with /models/load (default: every request loads its model)
+.TP
 \fB\-\-unload\-after\fR \fIvalue\fR
 Unload a model that nobody has used for this long, in seconds or as in 10m. The next request loads it again (default: never)
 .TP

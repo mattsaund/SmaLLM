@@ -6,13 +6,16 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use smallm::json::Json;
+use smallm::sha256::Sha256;
 use smallm::{Model, Session, SessionConfig};
 
 use super::api::Server;
-use super::http::{Client, Request, parts};
+use super::http::{self, Client, Request, parts};
 use super::hub::Hub;
 use super::pool::Pool;
 
@@ -55,7 +58,7 @@ impl Client for Asks {
 
 /// Sends a request with `headers`, each a line with its end. Returns the status and
 /// the body of the answer.
-pub fn send(hub: &Hub, line: &str, headers: &str, body: &str, is_here: bool) -> (u16, String) {
+pub fn send(hub: &Arc<Hub>, line: &str, headers: &str, body: &str, is_here: bool) -> (u16, String) {
     let request = format!(
         "{line} HTTP/1.1\r\n{headers}content-length: {}\r\n\r\n{body}",
         body.len()
@@ -70,8 +73,122 @@ pub fn send(hub: &Hub, line: &str, headers: &str, body: &str, is_here: bool) -> 
 }
 
 /// The same from this machine, and without headers.
-pub fn ask_hub(hub: &Hub, line: &str, body: &str) -> (u16, String) {
+pub fn ask_hub(hub: &Arc<Hub>, line: &str, body: &str) -> (u16, String) {
     send(hub, line, "", body, true)
+}
+
+/// A repository of the stand-in for Hugging Face.
+#[derive(Default)]
+pub struct Repo {
+    pub files: Vec<(&'static str, Vec<u8>)>,
+    /// After how many bytes the connections for files break off, the next one first.
+    pub breaks: Vec<usize>,
+    /// Whether a file comes in small pieces, 5 KB of it in a second. That is longer than a
+    /// test needs to look at a download, and one that is to stop is soon there.
+    pub is_slow: bool,
+}
+
+static REPOS: Mutex<Vec<(String, Repo)>> = Mutex::new(Vec::new());
+
+/// Puts a repository onto the stand-in for Hugging Face, in the place of the one that has
+/// its name. Each test has names of its own.
+pub fn publish(name: &str, repo: Repo) {
+    let mut repos = REPOS.lock().unwrap();
+    repos.retain(|(other, _)| other != name);
+    repos.push((name.to_string(), repo));
+}
+
+/// Where the stand-in is, for what downloads. No test asks the network for anything.
+pub fn hub_address() -> Option<String> {
+    static ADDRESS: OnceLock<String> = OnceLock::new();
+    let start = || {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || hand_out(stream));
+            }
+        });
+        address
+    };
+    Some(ADDRESS.get_or_init(start).clone())
+}
+
+/// Whether there is a program to download with. Small systems may have none.
+pub fn has_curl() -> bool {
+    let asked = Command::new("curl").arg("--version").output();
+    asked.is_ok_and(|output| output.status.success())
+}
+
+/// Answers a request to the stand-in: for the files of a repository, or for one of them.
+fn hand_out(mut stream: TcpStream) -> std::io::Result<()> {
+    let request = Request::read(&mut BufReader::new(stream.try_clone()?));
+    let Some(request) = request.ok().flatten() else {
+        return Ok(());
+    };
+    let path = &request.path[1..];
+    let mut repos = REPOS.lock().unwrap();
+    let at = |repos: &[(String, Repo)], name: &str| repos.iter().position(|(own, _)| own == name);
+    let list = path.strip_prefix("api/models/");
+    if let Some(name) = list.and_then(|path| path.strip_suffix("/tree/main")) {
+        let Some(at) = at(&repos, name) else {
+            return http::respond(&mut stream, 404, "text/plain", b"");
+        };
+        let files = repos[at].1.files.iter().map(|(path, bytes)| {
+            let mut sum = Sha256::new();
+            sum.update(bytes);
+            Json::object([
+                ("type", Json::string("file")),
+                ("path", Json::string(*path)),
+                ("size", Json::Number(bytes.len() as f64)),
+                ("lfs", Json::object([("oid", Json::String(sum.finish()))])),
+            ])
+        });
+        let list = Json::Array(files.collect()).to_text();
+        return http::respond(&mut stream, 200, "application/json", list.as_bytes());
+    }
+    let file = path.split_once("/resolve/main/");
+    let file = file.and_then(|(name, path)| {
+        let at = at(&repos, name)?;
+        let repo = &mut repos[at].1;
+        let file = repo.files.iter().find(|(own, _)| *own == path)?;
+        let most = match request.method == "GET" && !repo.breaks.is_empty() {
+            true => repo.breaks.remove(0),
+            false => usize::MAX,
+        };
+        Some((file.1.clone(), most, repo.is_slow))
+    });
+    drop(repos);
+    let Some((bytes, most, is_slow)) = file else {
+        return http::respond(&mut stream, 404, "text/plain", b"");
+    };
+    let start = request.header("range").and_then(|range| {
+        let start = range.strip_prefix("bytes=")?.strip_suffix('-')?;
+        start.parse::<usize>().ok()
+    });
+    let rest = &bytes[start.unwrap_or(0)..];
+    let status = match start {
+        Some(start) => {
+            let (last, all) = (bytes.len() - 1, bytes.len());
+            format!("206 Partial Content\r\ncontent-range: bytes {start}-{last}/{all}")
+        }
+        None => "200 OK".to_string(),
+    };
+    let length = rest.len();
+    let head =
+        format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    if request.method == "HEAD" {
+        return Ok(());
+    }
+    let rest = &rest[..rest.len().min(most)];
+    for piece in rest.chunks(if is_slow { 512 } else { 1 << 16 }) {
+        stream.write_all(piece)?;
+        if is_slow {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
 }
 
 /// A new folder, with files that are named like models.

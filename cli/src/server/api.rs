@@ -50,6 +50,7 @@ use super::pool::{Pool, Taken};
 use super::realtime::Listening;
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 use super::speech::{Format as SpeechFormat, Speaking};
+use crate::commands::packing;
 use crate::modelfile::Modelfile;
 use crate::watch::WATCH;
 
@@ -850,6 +851,27 @@ impl Server {
             ("input_modalities", names(input)),
             ("output_modalities", names(output)),
         ])
+    }
+
+    /// How large the model is and what it was trained for, for the same list: llama.cpp's
+    /// `meta`.
+    pub fn measures(&self) -> Json {
+        let config = self.model.config();
+        let number = |count: usize| Json::Number(count as f64);
+        let context = self
+            .pool
+            .as_ref()
+            .map(|pool| ("n_ctx", number(pool.n_ctx())));
+        let tensors = self.model.gguf().tensors().iter();
+        let measures = [
+            ("n_vocab", number(config.n_vocab)),
+            ("n_ctx_train", number(config.n_ctx_train)),
+            ("n_embd", number(config.n_embd)),
+            ("n_params", Json::Number(self.model.n_params() as f64)),
+            ("size", number(tensors.map(|tensor| tensor.size).sum())),
+            ("ftype", Json::string(packing(self.model.gguf()))),
+        ];
+        Json::object(measures.into_iter().chain(context))
     }
 
     /// What `/metrics` says of this model, as Prometheus reads it.

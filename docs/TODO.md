@@ -665,8 +665,9 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       files that it sends (`/api/blobs`), GGUF or safetensors. The first kind is a Modelfile in the folder of the models,
       which people can also write themselves.
 - [ ] Models from Ollama's own registry, by names such as `llama3.2`. Only Hugging Face is asked for models now.
-- [ ] llama.cpp's own requests for the models of a server: `POST /models` and `DELETE /models`, `/models/load` and
-      `/models/unload`, the events of `/models/sse`, and settings for each in the file of `--models-preset`.
+- [x] llama.cpp's own requests for the models of a server: `POST /models` and `DELETE /models`, `/models/load` and
+      `/models/unload`, the events of `/models/sse`, and options for each in the file of `--models-preset`.
+- [ ] As many models loaded as the memory holds, in place of a number (`--models-memory-margin` in llama.cpp, for GPUs).
 - [ ] A PEFT adapter alone for a model that is here as GGUF. The converter reads that model's `config.json`, so a
       client has to send that too, or the adapter as GGUF. The metadata of the GGUF file says the same.
 - [x] Sampling options on `serve`, as defaults for requests.

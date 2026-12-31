@@ -75,6 +75,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   space. `ollama create` works with `smallm serve` too, with models that are there and
   with GGUF files that it sends. Requests to `/api/create` may also send safetensors,
   which are converted, and quantized if they ask for it.
+- **A program made for a `llama-server` of several models works with `smallm serve`.** It
+  loads and unloads models itself (`/models/load`, `/models/unload`), has them downloaded
+  in the background and deleted (`POST` and `DELETE /models`), and hears of all that in a
+  stream of events (`/models/sse`). The list of models says how each one is.
+  `--models-preset FILE` has options for each model, in `llama-server`'s format.
+- **A download goes on after a lost connection**, where it ended before. What is there of a
+  model in several files, or of one without its encoder of images yet, no longer counts as
+  the whole model after a break. `smallm list` names it, and `smallm pull` goes on with it.
+  `HF_ENDPOINT` names a mirror of Hugging Face.
 - **Requests may come in chunks**, as programs send what they do not know the length
   of. They were refused with status 411.
 - **A model is named by its mix**, such as Q4_K_M, where `smallm` tells what it has

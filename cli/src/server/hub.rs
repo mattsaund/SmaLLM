@@ -9,6 +9,7 @@
 //! | GET    | `/api/tags`    | Names them for Ollama's clients, as do `/api/ps`, `/api/version` and `/`. |
 //! | POST   | `/api/pull`    | Downloads one, see `library.rs`. `/api/copy` and `/api/delete` too. |
 //! | POST   | `/api/create`  | Makes one of another or of files, see `create.rs`. |
+//! | POST   | `/models`      | llama.cpp's way to do such things, see `router.rs`. |
 //! | any    | anything else  | For a model, see `api.rs`.         |
 //!
 //! With one model, every request is for it, whatever name it gives. With
@@ -44,9 +45,11 @@ use super::library;
 use super::ollama;
 use super::pool::Pool;
 use super::realtime;
+use super::router::{self, Downloads, News};
 use super::websocket;
 use crate::commands::pull;
 use crate::models;
+use crate::presets::{Preset, Presets};
 use crate::watch::{Kind, WATCH, Working};
 
 /// Connections served at once. More than this are turned away, which keeps
@@ -67,30 +70,44 @@ const LIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const REALTIME: &str = "realtime";
 const KEY_PROTOCOL: &str = "openai-insecure-api-key.";
 
+/// What the path of one model begins with in OpenAI's API. Its name follows.
+const ONE_MODEL: &str = "/v1/models/";
+
 /// What a client without the right key hears.
 const NO_KEY: &str = "missing or wrong API key";
 
 /// Loads the model with a name.
 pub type Open = Box<dyn Fn(&str) -> Result<Server, String> + Send + Sync>;
 
+/// The same with what a file of presets says about the model.
+pub type OpenPreset = Box<dyn Fn(&str, &Preset) -> Result<Server, String> + Send + Sync>;
+
 /// One model.
 struct Entry {
-    /// What it is loaded by.
+    /// What it is loaded by, or its name in the file of presets if that gave it one. No
+    /// other one has it.
     name: String,
     /// The name clients see.
     id: String,
     server: Option<Arc<Server>>,
     /// When it was used last, counted in requests.
     used: u64,
-    /// Since when nobody uses it, and how long it then stays loaded.
+    /// Since when nobody uses it, and how long it then stays loaded. Without a request
+    /// that says so it is as long as usual.
     rests: Instant,
     stay: Stay,
+    usual: Stay,
+    /// What the file of presets says of it, for a server that has one.
+    preset: Option<Arc<Preset>>,
     /// What it said of itself when it was unloaded, for those who only ask how it is.
     props: Option<Json>,
     /// What lists tell of its files, once somebody has asked.
     about: Option<Arc<About>>,
     /// When its file was changed last, for one in the folder of the models.
     changed: Option<SystemTime>,
+    /// Whether it is being loaded, and whether that failed the last time.
+    loads: bool,
+    failed: bool,
 }
 
 impl Entry {
@@ -102,10 +119,49 @@ impl Entry {
             used: 0,
             rests: Instant::now(),
             stay,
+            usual: stay,
+            preset: None,
             props: None,
             about: None,
             changed: None,
+            loads: false,
+            failed: false,
         }
+    }
+
+    /// The same with what the file of presets says of it.
+    fn with(mut self, preset: Arc<Preset>) -> Entry {
+        self.usual = preset.stay.unwrap_or(self.usual);
+        self.stay = self.usual;
+        self.preset = Some(preset);
+        self
+    }
+
+    /// What it is loaded by.
+    fn source(&self) -> &str {
+        let preset = self.preset.as_ref();
+        let named = preset.and_then(|preset| preset.model.as_deref());
+        named.unwrap_or(&self.name)
+    }
+
+    /// Whether the file of presets gave it its name. Then it is not one of the folder.
+    fn is_named(&self) -> bool {
+        self.preset
+            .as_ref()
+            .is_some_and(|preset| preset.model.is_some())
+    }
+
+    /// Its file, or its Modelfile, if it is here.
+    fn path(&self) -> Option<PathBuf> {
+        match self.is_named() {
+            true => models::locate_here(self.source()),
+            false => Some(PathBuf::from(&self.name)),
+        }
+    }
+
+    /// Whether `other` is this one, as it was when it was put on the list.
+    fn is_still(&self, other: &Entry) -> bool {
+        self.name == other.name && self.changed == other.changed && self.preset == other.preset
     }
 
     /// Whether it is loaded and nobody uses it.
@@ -195,10 +251,19 @@ pub struct Hub {
     loading: Mutex<()>,
     /// Whether there is one model only, and stays the only one.
     single: bool,
-    /// The folder of the models, for a server that has all that are in it.
+    /// The folder of the models, for a server that has all that are in it, or what each
+    /// one is loaded by and the name that clients see.
     folder: Option<PathBuf>,
+    given: Vec<(String, String)>,
+    /// The file of presets, and what loads a model by it.
+    presets: Option<(Presets, OpenPreset)>,
     /// Whether everybody may change what is in there.
     managed_by_all: bool,
+    /// Whether a request for a model loads it.
+    loads_by_itself: bool,
+    /// Those who listen to what becomes of the models, and what is on its way.
+    pub(super) news: News,
+    pub(super) downloads: Downloads,
     open: Open,
     /// How many models stay loaded.
     most: usize,
@@ -244,9 +309,8 @@ impl Hub {
     ) -> Hub {
         let single = models.len() == 1;
         let stay = Stay::ForGood;
-        let entries = models
-            .into_iter()
-            .map(|(name, id)| Entry::new(name, id, stay));
+        let entries = models.iter();
+        let entries = entries.map(|(name, id)| Entry::new(name.clone(), id.clone(), stay));
         Hub {
             entries: Mutex::new(entries.collect()),
             rested: Condvar::new(),
@@ -254,7 +318,12 @@ impl Hub {
             loading: Mutex::new(()),
             single,
             folder: None,
+            given: models,
+            presets: None,
             managed_by_all: false,
+            loads_by_itself: true,
+            news: News::default(),
+            downloads: Downloads::default(),
             open,
             most,
             api_keys,
@@ -287,10 +356,41 @@ impl Hub {
     /// The same server, which unloads a model that nobody has used for this long.
     pub fn unloading_after(mut self, stay: Stay) -> Hub {
         self.stay = stay;
-        self.entries()
-            .iter_mut()
-            .for_each(|entry| entry.stay = stay);
+        for entry in self.entries().iter_mut() {
+            (entry.stay, entry.usual) = (stay, stay);
+        }
         self
+    }
+
+    /// The same server, which `open` loads models for by what a file of presets says of
+    /// them. It has those as well that get their names there.
+    pub fn with_presets(mut self, presets: Presets, open: OpenPreset) -> Hub {
+        self.single &= presets.names().is_empty();
+        self.presets = Some((presets, open));
+        self.look_again();
+        self
+    }
+
+    /// Reads the file of presets again, if there is one.
+    fn read_presets(&self) -> Result<(), String> {
+        let presets = self.presets.as_ref();
+        presets.map_or(Ok(()), |(presets, _)| presets.read_again())
+    }
+
+    /// The same server, which only loads a model when somebody asks for that alone, if it
+    /// does not do so `by_itself`.
+    pub fn loading(mut self, by_itself: bool) -> Hub {
+        self.loads_by_itself = by_itself;
+        self
+    }
+
+    pub(super) fn loads_by_itself(&self) -> bool {
+        self.loads_by_itself
+    }
+
+    /// How many models stay loaded.
+    pub(super) fn most(&self) -> usize {
+        self.most
     }
 
     fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
@@ -314,35 +414,83 @@ impl Hub {
         self.managed_by_all
     }
 
-    /// Looks which models are in the folder now. One that is gone or has changed is unloaded
-    /// once nobody uses it any more.
-    pub(super) fn look_again(&self) {
-        let Some(folder) = &self.folder else {
-            return;
-        };
-        let here = models::list(folder);
-        let is_of = |entry: &Entry, model: &models::Entry| {
-            Path::new(&entry.name) == model.path && entry.changed == model.changed
-        };
-        let mut entries = self.entries();
-        let known = std::mem::take(&mut *entries);
-        let (mut kept, gone): (Vec<Entry>, Vec<Entry>) = known
-            .into_iter()
-            .partition(|entry| here.iter().any(|model| is_of(entry, model)));
-        for model in here {
-            if !kept.iter().any(|entry| is_of(entry, &model)) {
-                let name = model.path.to_string_lossy().into_owned();
-                kept.push(Entry {
+    /// The models that there should be, each as if it had just come.
+    fn wanted(&self) -> Vec<Entry> {
+        let mut all: Vec<Entry> = match &self.folder {
+            Some(folder) => {
+                let here = models::list(folder).into_iter();
+                here.map(|model| Entry {
                     changed: model.changed,
-                    ..Entry::new(name, model.name, self.stay)
-                });
+                    ..Entry::new(
+                        model.path.to_string_lossy().into_owned(),
+                        model.name,
+                        self.stay,
+                    )
+                })
+                .collect()
             }
+            None => {
+                let given = self.given.iter().cloned();
+                given
+                    .map(|(name, id)| Entry::new(name, id, self.stay))
+                    .collect()
+            }
+        };
+        if let Some((presets, _)) = &self.presets {
+            let names = presets.names();
+            let hides = names.iter().filter(|preset| preset.hides);
+            let hidden: Vec<PathBuf> = hides
+                .filter_map(|preset| models::locate_here(preset.model.as_deref()?))
+                .collect();
+            // A name that is given anew stands for the new one only.
+            all.retain(|entry| {
+                let id = models::plain(&entry.id);
+                let is_taken = names.iter().any(|preset| models::plain(&preset.name) == id);
+                !is_taken && !hidden.iter().any(|path| path == Path::new(&entry.name))
+            });
+            let folder = self.folder.clone().unwrap_or_else(models::models_dir);
+            let find = presets.finder(&folder);
+            all = all
+                .into_iter()
+                .map(|entry| {
+                    let preset = find(&entry.id, Path::new(&entry.name));
+                    entry.with(preset)
+                })
+                .collect();
+            let named = names.into_iter();
+            all.extend(named.map(|preset| {
+                Entry::new(preset.name.clone(), preset.name.clone(), self.stay).with(preset)
+            }));
         }
-        kept.sort_by(|a, b| a.id.cmp(&b.id));
-        *entries = kept;
+        if self.folder.is_some() {
+            all.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        all
+    }
+
+    /// Looks which models are in the folder now, and what the file of presets said when it
+    /// was read last. One that is gone or has changed is unloaded once nobody uses it any
+    /// more.
+    pub(super) fn look_again(&self) {
+        if self.folder.is_none() && self.presets.is_none() {
+            return;
+        }
+        let wanted = self.wanted();
+        let mut entries = self.entries();
+        let mut known = std::mem::take(&mut *entries);
+        let mut is_other = false;
+        for new in wanted {
+            let at = known.iter().position(|entry| entry.is_still(&new));
+            is_other |= at.is_none();
+            entries.push(at.map_or(new, |at| known.swap_remove(at)));
+        }
+        is_other |= !known.is_empty();
         drop(entries);
         // Unloading takes a moment, which the others need not wait for.
-        drop(gone);
+        drop(known);
+        if is_other {
+            self.news.tell("models_reload", "*", None);
+        }
     }
 
     /// Takes the model at `path` off the list, and unloads it unless it is in use.
@@ -355,12 +503,22 @@ impl Hub {
     }
 
     /// The file of the model with this name, if it is here. With `in_part` a part of the
-    /// name is enough if it singles one out.
+    /// name is enough if it singles one out, and every name is for the only model of a
+    /// server. A name from the file of presets is no file's.
     pub(super) fn path_of(&self, name: &str, in_part: bool) -> Option<PathBuf> {
         self.look_again();
         let entries = self.entries();
-        let index = self.choose(&entries, name, in_part)?;
-        Some(PathBuf::from(&entries[index].name))
+        let only = || (in_part && self.single).then_some(0);
+        let index = self.choose(&entries, name, in_part).or_else(only)?;
+        let own = &entries[index];
+        (!own.is_named()).then(|| PathBuf::from(&own.name))
+    }
+
+    /// Whether the file of presets has given this name to a model.
+    pub(super) fn is_named(&self, name: &str) -> bool {
+        let entries = self.entries();
+        let index = self.choose(&entries, name, false);
+        index.is_some_and(|index| entries[index].is_named())
     }
 
     /// Which entry `name` stands for: one that is called so, or was downloaded from there,
@@ -373,18 +531,39 @@ impl Hub {
             // Its settings may be in a Modelfile, which stands for it then.
             own.or_else(|| is_called(&ids, &models::name_of(&path)))
         };
-        let whole = is_called(&ids, name).or_else(of_place);
-        whole.or_else(|| match in_part {
-            // The only model of a server is meant by every name.
-            true if self.single => Some(0),
-            true => has_part(&ids, name),
-            false => None,
-        })
+        let by_alias = || {
+            let wanted = models::plain(name);
+            let is_it = |alias: &String| models::plain(alias) == wanted;
+            entries.iter().position(|entry| {
+                let preset = entry.preset.as_ref();
+                preset.is_some_and(|preset| preset.aliases.iter().any(is_it))
+            })
+        };
+        let whole = is_called(&ids, name).or_else(by_alias);
+        let whole = whole.or_else(of_place);
+        whole.or_else(|| in_part.then(|| has_part(&ids, name)).flatten())
     }
 
     /// The list, and where in it the model is that a request wants. A part of a name is
-    /// enough if it singles one out, and without a name there has to be one only.
+    /// enough if it singles one out, and without a name there has to be one only. With one
+    /// model every name is for it.
     fn find(&self, wanted: Option<&str>) -> Result<(MutexGuard<'_, Vec<Entry>>, usize), String> {
+        self.find_among(wanted, true)
+    }
+
+    /// The same for a model that has this name, be it the only one or not. Gives what clients
+    /// call it, and whether it is loaded.
+    pub(super) fn state_of(&self, name: &str) -> Result<(String, bool), String> {
+        let (entries, index) = self.find_among(Some(name), false)?;
+        let own = &entries[index];
+        Ok((own.id.clone(), own.server.is_some()))
+    }
+
+    fn find_among(
+        &self,
+        wanted: Option<&str>,
+        any_for_one: bool,
+    ) -> Result<(MutexGuard<'_, Vec<Entry>>, usize), String> {
         let mut entries = self.entries();
         let choose = |entries: &[Entry]| self.choose(entries, wanted?, true);
         let mut chosen = choose(&entries);
@@ -395,8 +574,7 @@ impl Hub {
             entries = self.entries();
             chosen = choose(&entries);
         }
-        // With one model every name is for it.
-        let only = (entries.len() == 1).then_some(0);
+        let only = (any_for_one && entries.len() == 1).then_some(0);
         let Some(index) = chosen.or(only) else {
             let what = match wanted {
                 Some(wanted) => format!("'{wanted}' is not one model of this server"),
@@ -434,12 +612,13 @@ impl Hub {
         let entry = &mut entries[index];
         entry.used = newest + 1;
         if works {
-            entry.stay = stay.unwrap_or(self.stay);
+            entry.stay = stay.unwrap_or(entry.usual);
         }
         if let Some(server) = &entry.server {
             return Ok(used(server));
         }
         let (name, id) = (entry.name.clone(), entry.id.clone());
+        let (source, preset) = (entry.source().to_string(), entry.preset.clone());
         drop(entries);
         let _turn = pulse::lock(&self.loading);
         // Whoever had the turn before may have wanted the same one.
@@ -453,33 +632,90 @@ impl Hub {
         while entries.iter().filter(|e| e.server.is_some()).count() >= self.most {
             let idle = entries.iter_mut().filter(|entry| entry.is_idle());
             match idle.min_by_key(|entry| entry.used) {
-                Some(entry) => unloaded.extend(entry.unload()),
+                Some(entry) => unloaded.extend(self.unload_entry(entry)),
                 None => break,
             }
         }
+        if let Some(own) = entries.iter_mut().find(|entry| entry.name == name) {
+            own.loads = true;
+        }
         drop(entries);
+        self.news.tell_status(&id, "loading", Vec::new());
         // What the others need goes on without the list being held, as this
         // may take a while.
         drop(unloaded);
-        let mut server = {
+        let opened = {
             let _waits = pulse::wait();
             let _loads = WATCH.begin(Kind::Loading, format!("loading {id}"));
-            (self.open)(&name)?
+            match (&self.presets, preset) {
+                (Some((_, open)), Some(preset)) => open(&source, &preset),
+                _ => (self.open)(&source),
+            }
         };
-        server.model_id = id;
-        let server = Arc::new(server);
+        let opened = opened.map(|mut server| {
+            server.model_id.clone_from(&id);
+            Arc::new(server)
+        });
         // The list may be another one by now, and the model may even be gone.
         let mut entries = self.entries();
         if let Some(own) = entries.iter_mut().find(|entry| entry.name == name) {
-            own.server = Some(Arc::clone(&server));
-            own.rests = Instant::now();
+            (own.loads, own.failed) = (false, opened.is_err());
+            if let Ok(server) = &opened {
+                own.server = Some(Arc::clone(server));
+                own.rests = Instant::now();
+            }
         }
-        Ok(used(&server))
+        drop(entries);
+        match opened {
+            Ok(server) => {
+                let info = Json::object([("architecture", server.modalities())]);
+                self.news.tell_status(&id, "loaded", vec![("info", info)]);
+                Ok(used(&server))
+            }
+            Err(message) => {
+                let code = ("exit_code", Json::Number(1.0));
+                self.news.tell_status(&id, "unloaded", vec![code]);
+                Err(message)
+            }
+        }
+    }
+
+    /// Whether a model is to go, and still answers somebody.
+    pub(super) fn is_leaving(&self, name: &str) -> bool {
+        let found = self.find(Some(name));
+        found.is_ok_and(|(entries, index)| {
+            let entry = &entries[index];
+            entry.server.is_some() && entry.stay == Stay::NOT
+        })
+    }
+
+    /// Whether a request may load the model that it is for, if it is not loaded.
+    fn may_load(&self, request: &Request, wanted: Option<&str>) -> Result<(), String> {
+        let loads = match request.query_value("autoload") {
+            None => self.loads_by_itself || self.single,
+            Some(answer) => matches!(answer, "1" | "true"),
+        };
+        let is_missing = || {
+            let found = self.find(wanted);
+            found.is_ok_and(|(entries, index)| entries[index].server.is_none())
+        };
+        match loads || !is_missing() {
+            true => Ok(()),
+            false => Err("the model is not loaded. /models/load does that".to_string()),
+        }
+    }
+
+    /// Unloads a model of the list. See [`Entry::unload`].
+    fn unload_entry(&self, entry: &mut Entry) -> Option<Arc<Server>> {
+        let server = entry.unload()?;
+        let code = ("exit_code", Json::Number(0.0));
+        self.news.tell_status(&entry.id, "unloaded", vec![code]);
+        Some(server)
     }
 
     /// Unloads the model that a request names, or has it go once it is not in use any more.
     /// Returns what clients call it.
-    fn let_go(&self, wanted: Option<&str>) -> Result<String, String> {
+    pub(super) fn let_go(&self, wanted: Option<&str>) -> Result<String, String> {
         let (mut entries, index) = self.find(wanted)?;
         entries[index].stay = Stay::NOT;
         let id = entries[index].id.clone();
@@ -489,7 +725,7 @@ impl Hub {
     }
 
     /// Unloads the models that nobody has used for as long as they stay.
-    fn unload_rested(&self) {
+    pub(super) fn unload_rested(&self) {
         // Whoever loads one after this finds the memory of the others free.
         let _turn = pulse::lock(&self.loading);
         let now = Instant::now();
@@ -497,7 +733,9 @@ impl Hub {
         let rested = entries
             .iter_mut()
             .filter(|entry| entry.end().is_some_and(|end| end <= now));
-        let unloaded: Vec<Arc<Server>> = rested.filter_map(Entry::unload).collect();
+        let unloaded: Vec<Arc<Server>> = rested
+            .filter_map(|entry| self.unload_entry(entry))
+            .collect();
         drop(entries);
         drop(unloaded);
     }
@@ -532,12 +770,33 @@ impl Hub {
         WATCH.begin(Kind::Request, name)
     }
 
+    /// Loads the models that the file of presets wants from the start on, as many as stay.
+    fn load_first(&self) {
+        let is_first = |entry: &&Entry| {
+            let preset = entry.preset.as_ref();
+            preset.is_some_and(|preset| preset.is_first)
+        };
+        let entries = self.entries();
+        let first = entries.iter().filter(is_first).take(self.most);
+        let first: Vec<String> = first.map(|entry| entry.id.clone()).collect();
+        drop(entries);
+        for id in first {
+            if let Err(message) = self.model(Some(&id)) {
+                eprintln!("smallm: {id}: {message}");
+            }
+        }
+    }
+
     /// Accepts connections until the process ends.
     pub fn run(self: Arc<Hub>, listener: TcpListener) {
         let hub = Arc::clone(&self);
         let unloads = std::thread::Builder::new().name("smallm-idle".to_string());
         // Without it all models stay loaded.
         let _ = unloads.spawn(move || hub.keep_unloading());
+        let hub = Arc::clone(&self);
+        let loads = std::thread::Builder::new().name("smallm-first".to_string());
+        // Without it they are loaded when somebody wants them.
+        let _ = loads.spawn(move || hub.load_first());
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let hub = Arc::clone(&self);
@@ -560,7 +819,7 @@ impl Hub {
     }
 
     /// Serves the one request of a connection.
-    fn connection(&self, stream: TcpStream) {
+    fn connection(self: &Arc<Hub>, stream: TcpStream) {
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let _ = stream.set_nodelay(true);
@@ -631,7 +890,11 @@ impl Hub {
             return send_error(out, 404, "WebSockets are for /v1/realtime");
         }
         let _work = self.watched(request);
-        let server = match self.model(request.query_value("model")) {
+        let name = request.query_value("model");
+        if let Err(message) = self.may_load(request, name) {
+            return send_error(out, 400, &message);
+        }
+        let server = match self.model(name) {
             Ok(server) => server,
             Err(message) => return send_error(out, 404, &message),
         };
@@ -652,7 +915,11 @@ impl Hub {
     }
 
     /// Answers a request, or hands it to the model it is for.
-    pub(super) fn route(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
+    pub(super) fn route(
+        self: &Arc<Hub>,
+        request: &Request,
+        out: &mut impl Client,
+    ) -> std::io::Result<()> {
         if !self.admits(sent_key(request)) {
             return send_error(out, 401, NO_KEY);
         }
@@ -661,7 +928,16 @@ impl Hub {
                 let (status, health) = WATCH.health();
                 send_json(out, status, &health)
             }
-            ("GET", "/v1/models" | "/models") => send_json(out, 200, &self.list()),
+            ("GET", "/v1/models" | "/models") => {
+                let is_new = matches!(request.query_value("reload"), Some("1" | "true"));
+                match is_new.then(|| self.read_presets()) {
+                    Some(Err(message)) => send_error(out, 500, &message),
+                    _ => send_json(out, 200, &self.list()),
+                }
+            }
+            ("GET", path) if path.starts_with(ONE_MODEL) => {
+                self.show(&http::decoded(&path[ONE_MODEL.len()..]), out)
+            }
             ("GET", "/metrics") => http::respond(
                 out,
                 200,
@@ -676,6 +952,7 @@ impl Hub {
             }
             ("GET", "/api/tags") => send_json(out, 200, &self.tags(false)),
             ("GET", "/api/ps") => send_json(out, 200, &self.tags(true)),
+            _ if Hub::steers(request) => self.steer(request, out),
             (_, path) if Hub::manages(path) => {
                 let work = self.watched(request);
                 let answered = self.manage(request, out);
@@ -734,6 +1011,17 @@ impl Hub {
             // Whoever looks now and then does not keep it loaded.
             if let Some(props) = self.props_of_unloaded(name) {
                 return send_json(out, 200, &props);
+            }
+            if name.is_none() && self.find(None).is_err() {
+                return send_json(out, 200, &self.props_of_all());
+            }
+        }
+        if !asks.is_empty {
+            if let Err(message) = self.may_load(request, name) {
+                return match is_ollama {
+                    true => ollama::refuse(out, 400, &message),
+                    false => send_error(out, 400, &message),
+                };
             }
         }
         match self.take(name, asks.stay, works) {
@@ -829,12 +1117,12 @@ impl Hub {
         let wanted = entries
             .iter()
             .filter(|entry| !loaded || entry.server.is_some());
-        let wanted: Vec<(String, Option<Arc<About>>)> = wanted
-            .map(|entry| (entry.name.clone(), entry.about.clone()))
+        let wanted: Vec<(String, Option<PathBuf>, Option<Arc<About>>)> = wanted
+            .map(|entry| (entry.name.clone(), entry.path(), entry.about.clone()))
             .collect();
         drop(entries);
-        for (name, about) in wanted {
-            let files = models::sources(Path::new(&name));
+        for (name, path, about) in wanted {
+            let files = path.map(|path| models::sources(&path)).unwrap_or_default();
             if about.is_some_and(|about| about.is_of(&files)) {
                 continue;
             }
@@ -846,35 +1134,86 @@ impl Hub {
         }
     }
 
-    /// The models, and which of them are loaded.
+    /// The models, how each one is, and what is on its way.
     fn list(&self) -> Json {
         self.look_again();
+        let folder = self.folder.as_deref();
+        let places = folder.map(pull::places).unwrap_or_default();
+        let unfinished = folder.map(pull::unfinished).unwrap_or_default();
         let entries = self.entries();
-        let models = entries.iter().map(|entry| {
-            let status = match entry.server {
-                Some(_) => "loaded",
-                None => "unloaded",
-            };
-            let mut model = vec![
-                ("id", Json::string(&entry.id)),
-                ("object", Json::string("model")),
-                ("owned_by", Json::string("smallm")),
-                ("status", Json::object([("value", Json::string(status))])),
-            ];
-            if let Some(server) = &entry.server {
-                model.push(("architecture", server.modalities()));
-            }
-            let model = model.into_iter();
-            Json::Object(
-                model
-                    .map(|(name, value)| (name.to_string(), value))
-                    .collect(),
-            )
-        });
+        let is_whole = |entry: &&Entry| {
+            let is_it = |one: &pull::Noted| one.path == Path::new(&entry.name);
+            !unfinished.iter().any(is_it)
+        };
+        let models = entries.iter().filter(is_whole);
+        let mut models: Vec<Json> = models.map(|entry| self.line_of(entry, &places)).collect();
+        drop(entries);
+        models.extend(self.downloads.list(&unfinished));
         Json::object([
             ("object", Json::string("list")),
-            ("data", Json::Array(models.collect())),
+            ("data", Json::Array(models)),
         ])
+    }
+
+    /// What the list says of a model. `places` has where those come from that were
+    /// downloaded, which are names for them as well.
+    fn line_of(&self, entry: &Entry, places: &[(String, PathBuf)]) -> Json {
+        let path = entry.path();
+        let status = match entry.server {
+            Some(_) => "loaded",
+            None if entry.loads => "loading",
+            None => "unloaded",
+        };
+        let mut status = vec![("value", Json::string(status))];
+        if entry.failed {
+            status.push(("failed", Json::Bool(true)));
+        }
+        let own = places
+            .iter()
+            .filter(|(_, of)| *of == Path::new(&entry.name));
+        let own = own.map(|(place, _)| router::short(place));
+        let given = entry.preset.iter().flat_map(|preset| &preset.aliases);
+        let aliases = given.map(|alias| &alias[..]).chain(own).map(Json::string);
+        let changed = entry.changed.or_else(|| models::changed(&path?));
+        let since = changed.and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let created = since.map_or(0, |since| since.as_secs());
+        let mut model = vec![
+            ("id", Json::string(&entry.id)),
+            ("aliases", Json::Array(aliases.collect())),
+            ("object", Json::string("model")),
+            ("created", Json::Number(created as f64)),
+            ("owned_by", Json::string("smallm")),
+            ("status", Json::object(status)),
+            (
+                "can_remove",
+                Json::Bool(self.folder.is_some() && !entry.is_named()),
+            ),
+        ];
+        if let Some(server) = &entry.server {
+            model.push(("architecture", server.modalities()));
+            model.push(("meta", server.measures()));
+        }
+        let pool = entry
+            .server
+            .as_ref()
+            .and_then(|server| server.pool.as_ref());
+        if let Some(pool) = pool {
+            model.push(("context_length", Json::Number(pool.n_ctx() as f64)));
+        }
+        Json::object(model)
+    }
+
+    /// The same for one model, by OpenAI's API.
+    fn show(&self, name: &str, out: &mut impl Client) -> std::io::Result<()> {
+        self.look_again();
+        let places = self.folder.as_deref().map(pull::places);
+        let found = self.find(Some(name));
+        let line =
+            found.map(|(entries, at)| self.line_of(&entries[at], &places.unwrap_or_default()));
+        match line {
+            Ok(line) => send_json(out, 200, &line),
+            Err(message) => send_error(out, 404, &message),
+        }
     }
 }
 
@@ -958,7 +1297,7 @@ mod tests {
     }
 
     /// Sends a request, and returns the status and the body.
-    fn ask(hub: &Hub, method: &str, path: &str, body: &str) -> (u16, String) {
+    fn ask(hub: &Arc<Hub>, method: &str, path: &str, body: &str) -> (u16, String) {
         let request = format!(
             "{method} {path} HTTP/1.1\r\ncontent-length: {}\r\n\r\n{body}",
             body.len()
@@ -1044,7 +1383,7 @@ mod tests {
             Err(format!("{name} is broken"))
         });
         let names = ["a", "b"].map(|name| (name.to_string(), name.to_string()));
-        let hub = &Hub::new(names.to_vec(), open, 2, Vec::new());
+        let hub = &Arc::new(Hub::new(names.to_vec(), open, 2, Vec::new()));
         std::thread::scope(|scope| {
             let load = |name: &'static str| {
                 scope.spawn(move || {
@@ -1092,7 +1431,7 @@ mod tests {
     }
 
     /// The models that are loaded, by what Ollama's API says of them.
-    fn running(hub: &Hub) -> Vec<Json> {
+    fn running(hub: &Arc<Hub>) -> Vec<Json> {
         let (status, body) = ask(hub, "GET", "/api/ps", "");
         assert_eq!(status, 200);
         let body = Json::parse(&body).unwrap();
@@ -1209,10 +1548,97 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_presets_has_options_for_models() {
+        let folder = testing::folder("set", &["one.gguf", "two.gguf", "three.gguf"]);
+        let file = folder.join("presets.ini");
+        let three = folder.join("three.gguf");
+        let write = |more: &str| {
+            let text = format!(
+                "[*]\nc = 1\n[one]\nc = 2\nalias = first\nunload-after = 5m\n[code]\nm = {}\n\
+                 dedup-cache-models = 1\nload-on-startup = 1\n{more}",
+                three.display()
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        write("");
+        let specs = ["ctx", "alias", "unload-after"];
+        let specs = || specs.map(|long| crate::args::value(long, long.chars().next(), ""));
+        // Loading only tells what it was asked for.
+        let presets = Presets::read(&file, specs().into()).unwrap();
+        let open = Box::new(|name: &str| Err(format!("opened {name}")));
+        let set = |name: &str, preset: &Preset| {
+            let args = preset.settle(&crate::args::Args::default());
+            let name = Path::new(name).file_name().unwrap().to_string_lossy();
+            Err(format!("opened {name} with {:?}", args.get("ctx")))
+        };
+        let hub = Hub::of_folder(folder.clone(), open, 1, Vec::new(), true);
+        let hub = Arc::new(hub.with_presets(presets, Box::new(set)));
+        let opened = |name: &str| hub.model(Some(name)).err().unwrap();
+        assert_eq!(opened("two"), "opened two.gguf with Some(\"1\")");
+        for name in ["one", "first", "First:latest"] {
+            assert_eq!(opened(name), "opened one.gguf with Some(\"2\")", "{name}");
+        }
+        assert_eq!(opened("code"), "opened three.gguf with Some(\"1\")");
+        // The model that got another name is only there under that one.
+        let ids = |list: &str| {
+            let list = Json::parse(&ask(&hub, "GET", list, "").1).unwrap();
+            let models = list.get("data").or(list.get("models")).unwrap();
+            let id = |model: &Json| {
+                let id = model.get("id").or(model.get("name")).unwrap();
+                id.as_str().unwrap().to_string()
+            };
+            let ids: Vec<String> = models.as_array().unwrap().iter().map(id).collect();
+            ids.join(" ")
+        };
+        assert_eq!(ids("/models"), "code one two");
+        assert_eq!(ids("/api/tags"), "code one two");
+        assert!(
+            ask(&hub, "GET", "/models", "")
+                .1
+                .contains(r#""aliases":["first"]"#)
+        );
+        let stays = |id: &str| {
+            let entries = hub.entries();
+            entries.iter().find(|entry| entry.id == id).unwrap().usual
+        };
+        assert_eq!(
+            (Some(stays("one")), stays("two")),
+            (Stay::parse("5m"), Stay::ForGood)
+        );
+
+        // A name of the file is not deleted with a request, and needs no download.
+        let named = r#"{"model": "code"}"#;
+        assert_eq!(ask(&hub, "DELETE", "/api/delete", named).0, 400);
+        assert_eq!(ask(&hub, "POST", "/api/pull", named).0, 200);
+        assert!(three.is_file());
+        // The one that is wanted from the start on was tried.
+        hub.load_first();
+        let failed = |id: &str| {
+            let entries = hub.entries();
+            entries.iter().find(|entry| entry.id == id).unwrap().failed
+        };
+        assert!(failed("code"));
+
+        // The file is read again when somebody asks for that. What it says no more about
+        // stays as it is.
+        write("[two]\nc = 3\n");
+        assert_eq!(opened("two"), "opened two.gguf with Some(\"1\")");
+        assert_eq!(ask(&hub, "GET", "/models?reload=1", "").0, 200);
+        assert_eq!(opened("two"), "opened two.gguf with Some(\"3\")");
+        assert!(failed("one") && failed("code"));
+        write("foo = 1\n");
+        let (status, said) = ask(&hub, "GET", "/models?reload=1", "");
+        assert!(status == 500 && said.contains("foo"), "{said}");
+        assert_eq!(ids("/models"), "code one two");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn a_request_that_is_too_large_is_told_so() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let hub = Hub::new(Vec::new(), Box::new(|_| Err(String::new())), 1, Vec::new());
+        let open = Box::new(|_: &str| Err(String::new()));
+        let hub = Arc::new(Hub::new(Vec::new(), open, 1, Vec::new()));
         std::thread::scope(|scope| {
             scope.spawn(|| hub.connection(listener.accept().unwrap().0));
             let mut client = TcpStream::connect(address).unwrap();
@@ -1236,7 +1662,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let folder = testing::folder("connection", &[]);
         let open = Box::new(|_: &str| Err(String::new()));
-        let hub = Hub::of_folder(folder.clone(), open, 1, vec!["key".to_string()], false);
+        let keys = vec!["key".to_string()];
+        let hub = Arc::new(Hub::of_folder(folder.clone(), open, 1, keys, false));
         let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         let send = |headers: &str, body: &str| {
             std::thread::scope(|scope| {
@@ -1264,7 +1691,7 @@ mod tests {
     fn a_model_that_cannot_be_loaded_says_why() {
         let names = ["a", "b"].map(|name| (format!("/models/{name}.gguf"), name.to_string()));
         let open = Box::new(|name: &str| Err(format!("{name} is broken")));
-        let hub = Hub::new(names.to_vec(), open, 1, Vec::new());
+        let hub = Arc::new(Hub::new(names.to_vec(), open, 1, Vec::new()));
         let (status, body) = ask(&hub, "GET", "/v1/models", "");
         assert_eq!(status, 200);
         assert!(

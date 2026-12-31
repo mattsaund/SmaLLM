@@ -635,7 +635,8 @@ is the system message of `smallm run`, and the seed for `smallm serve`.
 `hf.co/user/name:quantization` in the place of a model is one on Hugging Face, as
 for `ollama run`, and `-hf user/name:quantization` is the same. It is downloaded the
 first time. After that nothing is asked of the network. A token in `HF_TOKEN` opens
-your private repositories, and models whose terms you have accepted.
+your private repositories, and models whose terms you have accepted. `HF_ENDPOINT` names
+another place to ask, such as a mirror, which then gets the token too.
 
 Ollama's own command line program works with `smallm serve` too. It lists, downloads,
 copies and deletes models there, and chats with them:
@@ -699,8 +700,8 @@ curl localhost:8080/api/copy -d '{"source": "gemma-3-1b-it-Q4_K_M", "destination
 curl -X DELETE localhost:8080/api/delete -d '{"model": "gemma-3-1b-it-Q4_K_M"}'
 ```
 
-Models come from Hugging Face, and their SHA-256 is checked. A download that breaks off
-goes on where it was. The model answers to the name that it was asked for by, and to that
+Models come from Hugging Face, and their SHA-256 is checked. A download goes on after the
+connection was lost, and one that was broken off goes on where it was. The model answers to the name that it was asked for by, and to that
 of its file. A copy shares its space on the drive with the original. `/api/create` makes a
 model of another one, or of files that the client sends (`/api/blobs`). Only programs on the
 same machine may do all this, or those that have the key of `--api-key`. With `--manage`
@@ -708,6 +709,47 @@ everyone may, which a server in a container needs, since its clients come from o
 `--models-dir` names another folder of models. One may have a folder to itself in there,
 as llama.cpp's server wants it for a model with encoders or in several files, and has its
 name then.
+
+**llama.cpp's requests for models.** A program made for a `llama-server` of several models
+works too. It loads and unloads them itself, has one downloaded while it does something
+else, and listens to what becomes of them:
+
+```sh
+curl localhost:8080/models/load -d '{"model": "gemma-3-1b-it-Q4_K_M"}'
+curl localhost:8080/models/unload -d '{"model": "gemma-3-1b-it-Q4_K_M"}'
+curl localhost:8080/models -d '{"model": "ggml-org/gemma-3-1b-it-GGUF:Q8_0"}'
+curl -X DELETE 'localhost:8080/models?model=ggml-org/gemma-3-1b-it-GGUF:Q8_0'
+curl localhost:8080/models/sse
+```
+
+`GET /models` says how each model is: loaded, loading, unloaded, downloading or incomplete.
+Unloading a model that is still coming stops its download, and asking for it again goes on
+with it. With `--no-models-autoload`, or `?autoload=false` in a request, a model is only
+loaded by `/models/load`.
+
+**Options for each model.** The file of `--models-preset` has a section for each, with
+options as on the command line, without their dashes. It is `llama-server`'s file:
+
+```ini
+; for all models
+[*]
+ctx-size = 8192
+
+; for one that is here
+[gemma-3-1b-it-Q4_K_M]
+temp = 0.7
+
+; a name for another one
+[coder]
+model = /models/Qwen3-Coder-30B-A3B-Q4_K_M.gguf
+alias = code, big
+load-on-startup = true
+```
+
+A section may also be called like the place of a model, such as
+`ggml-org/gemma-3-1b-it-GGUF:Q8_0`, and name its model with `hf-repo`. The command line
+goes before a section, and that before `[*]`. `GET /models?reload=1` has the file read
+again.
 
 **Models that nobody uses.** A model stays loaded until another one takes its place. With
 `--unload-after 10m` it also goes when nobody has used it for ten minutes, and the next

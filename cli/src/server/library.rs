@@ -24,14 +24,14 @@ use smallm::json::Json;
 use smallm::pulse;
 
 use super::api::send_json;
-use super::create::FILES;
+use super::create::{FILES, KEEPS_ITS_OWN};
 use super::http::{self, Client, Request};
 use super::hub::Hub;
 use super::ollama::refuse;
+use super::router::short;
 use super::websocket;
 use crate::commands::pull::{self, Step};
 use crate::models;
-use crate::screen::Screen;
 
 /// How often a client hears how far a download is.
 pub(super) const TELL_EVERY: Duration = Duration::from_millis(200);
@@ -99,7 +99,7 @@ impl Hub {
         };
         let streams = body.get("stream") != Some(&Json::Bool(false));
         // Many programs ask for their model each time they start.
-        let is_here = self.path_of(name, true).is_some();
+        let is_here = self.whole_one(name).is_some() || self.is_named(name);
         let place = pull::repository(name);
         let (folder, place) = match (self.folder(), place) {
             _ if is_here => (None, String::new()),
@@ -109,11 +109,7 @@ impl Hub {
                 return refuse(out, 400, message);
             }
             (Some(_), None) => {
-                let message = format!(
-                    "{name} is no model that can be downloaded. Name one on Hugging Face, as in \
-                     hf.co/user/name:quantization"
-                );
-                return refuse(out, 400, &message);
+                return refuse(out, 400, &no_repository(name));
             }
             (Some(folder), Some(place)) => (Some(folder), place),
         };
@@ -121,8 +117,8 @@ impl Hub {
             http::start_stream(out, "application/x-ndjson")?;
             http::send_line(out, &status("pulling manifest").to_text())?;
         }
-        if let Some(folder) = folder {
-            if let Err(message) = self.fetch(folder, &place, streams, out) {
+        if folder.is_some() {
+            if let Err(message) = self.fetch(&place, streams, out) {
                 return match streams {
                     true => send_error_line(out, &message),
                     false => refuse(out, 500, &message),
@@ -136,11 +132,9 @@ impl Hub {
         http::send_line(out, &status("success").to_text())
     }
 
-    /// Downloads the model from `place` to `folder`, and tells a client that `streams` how
-    /// far it is.
+    /// Downloads the model from `place`, and tells a client that `streams` how far it is.
     pub(super) fn fetch(
         &self,
-        folder: &Path,
         place: &str,
         streams: bool,
         out: &mut impl Client,
@@ -148,13 +142,15 @@ impl Hub {
         // It gets on as fast as the network does.
         let _outside = pulse::outside();
         let mut last: Option<(Option<String>, Instant)> = None;
-        let mut tell = |step: Step<'_>| {
+        let mut tell = |step: &Step<'_>| {
             if !streams {
                 return !out.gone();
             }
-            let line = match step {
+            let line = match *step {
                 Step::Checking => status("verifying sha256 digest"),
-                Step::Received { sha256, size, here } => {
+                Step::Received {
+                    sha256, size, here, ..
+                } => {
                     let is_due = here == size
                         || last.as_ref().is_none_or(|(file, at)| {
                             file.as_deref() != sha256 || at.elapsed() >= TELL_EVERY
@@ -168,9 +164,14 @@ impl Hub {
             };
             http::send_line(out, &line.to_text()).is_ok()
         };
-        let fetched = pull::get(folder, place, &mut Screen::of_lines(), &mut tell);
-        self.look_again();
-        fetched.inspect_err(|message| eprintln!("smallm: {place}: {message}"))
+        self.get(place, &mut tell)
+    }
+
+    /// The file of the model that `name` stands for, if all of it is here.
+    pub(super) fn whole_one(&self, name: &str) -> Option<PathBuf> {
+        let path = self.path_of(name, true)?;
+        let is_piece = |folder| pull::is_unfinished(folder, &path);
+        (!self.folder().is_some_and(is_piece)).then_some(path)
     }
 
     /// Gives a model a second name.
@@ -200,36 +201,61 @@ impl Hub {
         let Some(name) = named(body, &["model", "name"]) else {
             return refuse(out, 400, "the request has no model");
         };
-        let (dir, path) = match self.own_path_of(name) {
-            Ok(both) => both,
-            Err((status, message)) => return refuse(out, status, &message),
-        };
-        if let Err(message) = models::is_free(dir, &path) {
-            return refuse(out, 400, &message);
+        match self.delete_model(name) {
+            Ok(()) => send_json(out, 200, &status("success")),
+            Err((status, message)) => refuse(out, status, &message),
         }
+    }
+
+    /// Deletes the model `name`, or what is here of it if its download broke off. An error
+    /// has the status for the client with it.
+    pub(super) fn delete_model(&self, name: &str) -> Result<(), (u16, String)> {
+        let piece = self.folder().and_then(|dir| pull::broken_off(dir, name));
+        if let Some(piece) = piece {
+            piece.delete().map_err(|message| (500, message))?;
+            eprintln!("deleted what was here of {}", piece.place);
+            self.look_again();
+            self.news.tell("model_remove", short(&piece.place), None);
+            return Ok(());
+        }
+        let (dir, path) = self.own_path_of(name)?;
+        models::is_free(dir, &path).map_err(|message| (400, message))?;
         // Not every system deletes a file that is in use.
         self.forget(&path);
         let deleted = models::delete(dir, &path);
         self.look_again();
-        match deleted {
-            Ok(()) => {
-                eprintln!("deleted {}", path.display());
-                send_json(out, 200, &status("success"))
-            }
-            Err(message) => refuse(out, 500, &message),
-        }
+        deleted.map_err(|message| (500, message))?;
+        eprintln!("deleted {}", path.display());
+        self.news
+            .tell("model_remove", &models::name_of(&path), None);
+        Ok(())
     }
 
     /// The folder of this server, and the file of the model `name` in it. It takes the
     /// whole name, as there may be others that begin like it.
     fn own_path_of(&self, name: &str) -> Result<(&Path, PathBuf), (u16, String)> {
         let Some(folder) = self.folder() else {
-            let message = "this server was started for certain models, and keeps those";
-            return Err((400, message.to_string()));
+            return Err((400, KEEPS_ITS_OWN.to_string()));
         };
-        let missing = || (404, format!("model '{name}' not found"));
-        Ok((folder, self.path_of(name, false).ok_or_else(missing)?))
+        if let Some(path) = self.path_of(name, false) {
+            return Ok((folder, path));
+        }
+        Err(match self.is_named(name) {
+            true => (
+                400,
+                format!("'{name}' is a name that this server's file of presets gives"),
+            ),
+            false => (404, format!("model '{name}' not found")),
+        })
     }
+}
+
+/// What a client hears that asks for something else than a repository.
+pub(super) fn no_repository(name: &str) -> String {
+    format!(
+        "{name} is no model that can be downloaded. Name one on Hugging Face, as in \
+         hf.co/user/name:quantization"
+    )
 }
 
 /// The first of these members that has a text.
@@ -285,6 +311,8 @@ fn received(sha256: Option<&str>, size: u64, here: u64) -> Json {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::super::hub::Open;
     use super::super::testing::{ask_hub as ask, files_in, folder, send};
     use super::*;
@@ -294,9 +322,10 @@ mod tests {
         Box::new(|name| Err(format!("opened {name}")))
     }
 
-    fn of(folder: &Path, managed_by_all: bool) -> Hub {
+    fn of(folder: &Path, managed_by_all: bool) -> Arc<Hub> {
         let folder = folder.to_path_buf();
-        Hub::of_folder(folder, nothing(), 1, Vec::new(), managed_by_all)
+        let hub = Hub::of_folder(folder, nothing(), 1, Vec::new(), managed_by_all);
+        Arc::new(hub)
     }
 
     #[test]
@@ -424,7 +453,7 @@ mod tests {
             let names = names
                 .iter()
                 .map(|name| (format!("/m/{name}.gguf"), name.to_string()));
-            Hub::new(names.collect(), nothing(), 1, Vec::new())
+            Arc::new(Hub::new(names.collect(), nothing(), 1, Vec::new()))
         };
         let hub = models(&["a", "b"]);
         assert_eq!(ask(&hub, "POST /api/pull", r#"{"model": "a"}"#).0, 200);
@@ -442,7 +471,7 @@ mod tests {
     fn only_those_who_may_change_the_models() {
         let folder = folder("may", &["a.gguf"]);
         let body = r#"{"model": "none"}"#;
-        let delete = |hub: &Hub, headers: &str, is_here: bool| {
+        let delete = |hub: &Arc<Hub>, headers: &str, is_here: bool| {
             send(hub, "DELETE /api/delete", headers, body, is_here).0
         };
         // Whoever may gets to hear that there is no such model.
@@ -478,7 +507,7 @@ mod tests {
             );
         }
         let keys = vec!["secret".to_string()];
-        let hub = Hub::of_folder(folder.clone(), nothing(), 1, keys, false);
+        let hub = Arc::new(Hub::of_folder(folder.clone(), nothing(), 1, keys, false));
         assert_eq!(delete(&hub, "", true), 401);
         assert_eq!(delete(&hub, "Authorization: Bearer secret\r\n", false), may);
         // Everybody may look.

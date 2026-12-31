@@ -293,7 +293,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Ready-made programs | Linux (x86-64, ARM64, ARMv7, ARMv6, RISC-V), macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD and illumos. [PLATFORMS.md](PLATFORMS.md) has the systems it is built from source on | Linux (x86-64, ARM64, IBM Z), macOS on Apple silicon, Windows and Android (b13598) | Linux, macOS and Windows (0.40.25) |
 | CPU affinity option | Yes (`--cpus`, Linux and Android) | Yes | No |
 | Commands of `llama-server` and `llama-cli` | Taken as they are, for the options that both have, and the server's `LLAMA_ARG_` variables | Yes | No |
-| Models by their place on Hugging Face | Yes (`hf.co/user/name:quantization`, `-hf`, `HF_TOKEN` for gated ones) | Yes (`-hf`) | Yes (`hf.co/...`) |
+| Models by their place on Hugging Face | Yes (`hf.co/user/name:quantization`, `-hf`, `HF_TOKEN` for gated ones, `HF_ENDPOINT` for mirrors) | Yes (`-hf`) | Yes (`hf.co/...`) |
 | Locking weights in memory | Yes (`--mlock`) | Yes (`--mlock`) | Yes |
 
 ## Models and formats
@@ -341,8 +341,10 @@ seconds (llama.cpp 1.3 and 2.3).
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand, and unloaded when nobody uses them | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded, and `--unload-after`) | Yes | Yes |
-| Downloading, copying, deleting and making models over the network | Yes (Ollama's `/api/pull`, `/api/copy`, `/api/delete` and `/api/create`), from Hugging Face or of files that the client sends | Downloading and deleting, from Hugging Face | Yes, also from its own registry |
-| Models with a system message, settings and adapters of their own | Yes, Modelfiles, for the command line and jobs as well | Settings and adapters of a server's models (`--models-preset`) | Yes, Modelfiles |
+| Loading and unloading them by request, with events of what becomes of them | Yes, llama.cpp's requests (`/models/load`, `/models/unload`, `/models/sse`), and Ollama's `keep_alive` | Yes | `keep_alive` |
+| Downloading, copying, deleting and making models over the network | Yes (Ollama's `/api/pull`, `/api/copy`, `/api/delete` and `/api/create`, llama.cpp's `POST` and `DELETE /models`), from Hugging Face or of files that the client sends | Downloading and deleting, from Hugging Face | Yes, also from its own registry |
+| Options of their own for the models of a server | Yes (`--models-preset`, llama.cpp's file, and Modelfiles) | Yes (`--models-preset`) | Yes, Modelfiles |
+| Models with a system message, settings and adapters of their own | Yes, Modelfiles, for the command line and jobs as well | Settings and adapters, for a server | Yes, Modelfiles |
 | Web UI, metrics | Metrics (`/metrics`) | Both | Desktop app |
 | Jobs from a file that go on after a crash or a power cut, with the same results | Yes (`smallm batch`) | No | No |
 | Tells a program that hangs from one that takes long | Yes (`/health`, systemd's messages, `--stall-limit`) | `/health` says that it runs | No |
