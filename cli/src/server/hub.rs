@@ -15,8 +15,9 @@
 //! With one model, every request is for it, whatever name it gives. With
 //! several, a request's `model` says which. Weights are read in place, so
 //! loading takes milliseconds, and a loaded model costs what its contexts
-//! hold. The one that rested longest makes room for another. Models are loaded
-//! one after another, and the list of them stays free for others meanwhile.
+//! hold. The one that rested longest makes room for another, when there are as
+//! many as may be or the memory has no room for one more (`room.rs`). Models are
+//! loaded one after another, and the list of them stays free for others meanwhile.
 //! One that nobody uses for as long as `--unload-after` says is unloaded, and so is
 //! one that a request of Ollama's API gives less time. See `idle.rs`.
 //!
@@ -45,6 +46,7 @@ use super::library;
 use super::ollama;
 use super::pool::Pool;
 use super::realtime;
+use super::room::Place;
 use super::router::{self, Downloads, News};
 use super::websocket;
 use crate::commands::pull;
@@ -76,11 +78,12 @@ const ONE_MODEL: &str = "/v1/models/";
 /// What a client without the right key hears.
 const NO_KEY: &str = "missing or wrong API key";
 
-/// Loads the model with a name.
-pub type Open = Box<dyn Fn(&str) -> Result<Server, String> + Send + Sync>;
+/// Loads the model with a name. It may have the hub make room for it first
+/// ([`Hub::make_room`]).
+pub type Open = Box<dyn Fn(&str, &Hub) -> Result<Server, String> + Send + Sync>;
 
 /// The same with what a file of presets says about the model.
-pub type OpenPreset = Box<dyn Fn(&str, &Preset) -> Result<Server, String> + Send + Sync>;
+pub type OpenPreset = Box<dyn Fn(&str, &Preset, &Hub) -> Result<Server, String> + Send + Sync>;
 
 /// One model.
 struct Entry {
@@ -648,8 +651,8 @@ impl Hub {
             let _waits = pulse::wait();
             let _loads = WATCH.begin(Kind::Loading, format!("loading {id}"));
             match (&self.presets, preset) {
-                (Some((_, open)), Some(preset)) => open(&source, &preset),
-                _ => (self.open)(&source),
+                (Some((_, open)), Some(preset)) => open(&source, &preset, self),
+                _ => (self.open)(&source, self),
             }
         };
         let opened = opened.map(|mut server| {
@@ -677,6 +680,35 @@ impl Hub {
                 self.news.tell_status(&id, "unloaded", vec![code]);
                 Err(message)
             }
+        }
+    }
+
+    /// Unloads models that nobody uses and that have something in `place`, the one that
+    /// rested longest first, until `fits` says that there is room for another one, or none is
+    /// left. `fits` gets the bytes of files that the others read in place. This is only for
+    /// what loads a model, since nobody else does so meanwhile.
+    pub fn make_room(&self, place: Place, fits: &dyn Fn(u64) -> bool) {
+        loop {
+            let entries = self.entries();
+            let loaded = entries.iter().filter_map(|entry| entry.server.as_ref());
+            let mapped = loaded.map(|server| server.weights_in(Place::Memory)).sum();
+            drop(entries);
+            if fits(mapped) {
+                return;
+            }
+            let mut entries = self.entries();
+            let takes_some = |entry: &&mut Entry| {
+                let server = entry.server.as_ref();
+                entry.is_idle() && server.is_some_and(|server| server.weights_in(place) > 0)
+            };
+            let idle = entries.iter_mut().filter(takes_some);
+            let Some(entry) = idle.min_by_key(|entry| entry.used) else {
+                return;
+            };
+            let unloaded = self.unload_entry(entry);
+            drop(entries);
+            // What it took is free after this.
+            drop(unloaded);
         }
     }
 
@@ -1299,7 +1331,7 @@ mod tests {
         let ids = ["Qwen3-0.6B-Q4_K_M", "Qwen3-Embedding", "Llama-3.2-1B"];
         // The models only say which one was opened.
         let hub = |ids: &[&str]| {
-            let open = Box::new(|name: &str| Err(format!("opened {name}")));
+            let open = Box::new(|name: &str, _: &Hub| Err(format!("opened {name}")));
             let models = ids.iter().map(|id| (id.to_string(), id.to_string()));
             Hub::new(models.collect(), open, 1, Vec::new())
         };
@@ -1345,7 +1377,7 @@ mod tests {
     #[test]
     fn a_websocket_is_for_those_who_may_and_for_the_realtime_api() {
         let hub = |key: Option<&str>| {
-            let open = Box::new(|_: &str| Err("no model is here".to_string()));
+            let open = Box::new(|_: &str, _: &Hub| Err("no model is here".to_string()));
             let models = vec![("a".to_string(), "a".to_string())];
             // One of two keys, where it needs any.
             let keys = key.map(|key| vec!["another".to_string(), key.to_string()]);
@@ -1408,7 +1440,7 @@ mod tests {
         let (go_on, may) = mpsc::channel::<()>();
         // Loading takes until the test says so.
         let (loads, may) = (Mutex::new(loads), Mutex::new(may));
-        let open = Box::new(move |name: &str| {
+        let open = Box::new(move |name: &str, _: &Hub| {
             loads.lock().unwrap().send(name.to_string()).unwrap();
             may.lock().unwrap().recv().unwrap();
             Err(format!("{name} is broken"))
@@ -1450,7 +1482,7 @@ mod tests {
         }
         let loaded = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&loaded);
-        let open = Box::new(move |name: &str| {
+        let open = Box::new(move |name: &str, _: &Hub| {
             count.fetch_add(1, Ordering::Relaxed);
             Ok(testing::server(Path::new(name), 64))
         });
@@ -1510,6 +1542,52 @@ mod tests {
         drop(used);
         wait(0);
         assert_eq!(loaded.load(Ordering::Relaxed), 3);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn models_make_room_for_another() {
+        let name = format!("smallm-hub-room-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let names = ["one", "two", "three", "four"];
+        for name in names {
+            let path = folder.join(format!("{name}.gguf"));
+            std::fs::write(path, testing::small_model()).unwrap();
+        }
+        let size = testing::small_model().len() as u64;
+        // There is memory for two and a half. No card has anything of them.
+        let open = Box::new(move |name: &str, hub: &Hub| {
+            hub.make_room(Place::Cards, &|_| false);
+            hub.make_room(Place::Memory, &|others| others + size <= 5 * size / 2);
+            Ok(testing::server(Path::new(name), 64))
+        });
+        let most = usize::MAX;
+        let hub = Hub::of_folder(folder.clone(), open, most, Vec::new(), false);
+        let hub = Arc::new(hub);
+        let loaded = || {
+            let entries = hub.entries();
+            let loaded = entries.iter().filter(|entry| entry.server.is_some());
+            let mut loaded: Vec<String> = loaded.map(|entry| entry.id.clone()).collect();
+            loaded.sort();
+            loaded.join(" ")
+        };
+        let ask = |name: &str| drop(hub.model(Some(name)).unwrap());
+        ask("one");
+        ask("two");
+        assert_eq!(loaded(), "one two");
+        // The one that rested longest goes.
+        ask("one");
+        ask("three");
+        assert_eq!(loaded(), "one three");
+        // One that is in use stays, and so do all where that does not suffice.
+        let one = hub.model(Some("one")).unwrap();
+        ask("four");
+        assert_eq!(loaded(), "four one");
+        let four = hub.model(Some("four")).unwrap();
+        ask("two");
+        assert_eq!(loaded(), "four one two");
+        drop((one, four));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -1605,8 +1683,8 @@ mod tests {
         let specs = || specs.map(|long| crate::args::value(long, long.chars().next(), ""));
         // Loading only tells what it was asked for.
         let presets = Presets::read(&file, specs().into()).unwrap();
-        let open = Box::new(|name: &str| Err(format!("opened {name}")));
-        let set = |name: &str, preset: &Preset| {
+        let open = Box::new(|name: &str, _: &Hub| Err(format!("opened {name}")));
+        let set = |name: &str, preset: &Preset, _: &Hub| {
             let args = preset.settle(&crate::args::Args::default());
             let name = Path::new(name).file_name().unwrap().to_string_lossy();
             Err(format!("opened {name} with {:?}", args.get("ctx")))
@@ -1677,7 +1755,7 @@ mod tests {
     fn a_request_that_is_too_large_is_told_so() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let open = Box::new(|_: &str| Err(String::new()));
+        let open = Box::new(|_: &str, _: &Hub| Err(String::new()));
         let hub = Arc::new(Hub::new(Vec::new(), open, 1, Vec::new()));
         std::thread::scope(|scope| {
             scope.spawn(|| hub.connection(listener.accept().unwrap().0));
@@ -1700,7 +1778,7 @@ mod tests {
     fn nothing_is_read_from_those_who_have_no_key() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let open = Box::new(|_: &str| Err(String::new()));
+        let open = Box::new(|_: &str, _: &Hub| Err(String::new()));
         let names = vec![("a".to_string(), "a".to_string())];
         let hub = Arc::new(Hub::new(names, open, 1, vec!["key".to_string()]));
         let send = |head: &str| {
@@ -1754,7 +1832,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let folder = testing::folder("connection", &[]);
-        let open = Box::new(|_: &str| Err(String::new()));
+        let open = Box::new(|_: &str, _: &Hub| Err(String::new()));
         let keys = vec!["key".to_string()];
         let hub = Arc::new(Hub::of_folder(folder.clone(), open, 1, keys, false));
         let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
@@ -1783,7 +1861,7 @@ mod tests {
     #[test]
     fn a_model_that_cannot_be_loaded_says_why() {
         let names = ["a", "b"].map(|name| (format!("/models/{name}.gguf"), name.to_string()));
-        let open = Box::new(|name: &str| Err(format!("{name} is broken")));
+        let open = Box::new(|name: &str, _: &Hub| Err(format!("{name} is broken")));
         let hub = Arc::new(Hub::new(names.to_vec(), open, 1, Vec::new()));
         let (status, body) = ask(&hub, "GET", "/v1/models", "");
         assert_eq!(status, 200);

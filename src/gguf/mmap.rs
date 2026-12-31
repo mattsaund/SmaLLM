@@ -486,18 +486,6 @@ impl Mapping {
     }
 }
 
-/// The memory that can be used without anything going to swap, in bytes.
-/// `None` where the system does not say.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(super) fn available_memory() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info
-        .lines()
-        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    Some(kilobytes * 1024)
-}
-
 impl Drop for Mapping {
     fn drop(&mut self) {
         match self.backing {

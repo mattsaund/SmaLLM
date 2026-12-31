@@ -342,6 +342,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | The same answer to the same request every time, with its prompt in the cache | Yes (`--repeatable`, or in a request) | Not promised, `cache_prompt: false` reads all of it again | Seed only |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand, and unloaded when nobody uses them | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded, and `--unload-after`) | Yes | Yes |
+| Unloading some when the memory has no room for another | Yes, for memory and graphics cards (`--models-memory-margin`) | For graphics cards (`--models-memory-margin`) | Yes |
 | Loading and unloading them by request, with events of what becomes of them | Yes, llama.cpp's requests (`/models/load`, `/models/unload`, `/models/sse`), and Ollama's `keep_alive` | Yes | `keep_alive` |
 | Downloading, copying, deleting and making models over the network | Yes (Ollama's `/api/pull`, `/api/copy`, `/api/delete` and `/api/create`, llama.cpp's `POST` and `DELETE /models`), from Hugging Face or of files that the client sends | Downloading and deleting, from Hugging Face | Yes, also from its own registry |
 | Options of their own for the models of a server | Yes (`--models-preset`, llama.cpp's file, and Modelfiles) | Yes (`--models-preset`) | Yes, Modelfiles |

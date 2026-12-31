@@ -330,7 +330,10 @@ Requests answered at once, each in a context of its own (default: 4, and context
 The folder of the models to serve, in which one may have a folder to itself, and which downloads go to (default: that of 'smallm pull')
 .TP
 \fB\-\-models\-max\fR \fIvalue\fR
-Models that stay loaded at once, when several are served (default: 2)
+Models that stay loaded at once, when several are served. 0 sets no limit (default: 2, or no limit with \-\-models\-memory\-margin)
+.TP
+\fB\-\-models\-memory\-margin\fR \fIvalue\fR
+Megabytes that are to stay free when a model is loaded, in memory or on the graphics card that it is for. Models that nobody uses go until it fits. With 0 they stay (default: 256)
 .TP
 \fB\-\-models\-preset\fR \fIvalue\fR
 File with options for each model, as llama\-server takes it: a section [name] for each and [*] for all, with lines like temp = 0.6 (default: none)

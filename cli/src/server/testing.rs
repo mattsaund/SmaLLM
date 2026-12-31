@@ -340,7 +340,7 @@ pub fn listen(server: Server, api_key: Option<&str>) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = Mutex::new(Some(server));
-    let open = move |_: &str| {
+    let open = move |_: &str, _: &Hub| {
         let server = server.lock().unwrap().take();
         server.ok_or("it was opened before".to_string())
     };

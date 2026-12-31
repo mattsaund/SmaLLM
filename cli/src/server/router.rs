@@ -438,13 +438,15 @@ impl Hub {
 
     /// What a server of several models says of itself, in the place of a model's `/props`.
     pub(super) fn props_of_all(&self) -> Json {
+        // Zero says that there is no limit.
+        let most = Some(self.most()).filter(|most| *most != usize::MAX);
         let settings = Json::object([
             ("params", Json::Object(Vec::new())),
             ("n_ctx", Json::Number(0.0)),
         ]);
         Json::object([
             ("role", Json::string("router")),
-            ("max_instances", Json::Number(self.most() as f64)),
+            ("max_instances", Json::Number(most.unwrap_or(0) as f64)),
             ("models_autoload", Json::Bool(self.loads_by_itself())),
             ("model_alias", Json::string("smallm")),
             ("model_path", Json::string("none")),
@@ -467,7 +469,7 @@ mod tests {
 
     /// A server of the models in `folder` that loads small ones, and of which one stays.
     fn of(folder: &Path) -> Hub {
-        let open = |name: &str| match models::name_of(Path::new(name)) == "broken" {
+        let open = |name: &str, _: &Hub| match models::name_of(Path::new(name)) == "broken" {
             true => Err("it is broken".to_string()),
             false => Ok(testing::server(Path::new(name), 64)),
         };
@@ -767,7 +769,7 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
         // A server of certain models keeps those.
         let models = ["a", "b"].map(|name| (name.to_string(), name.to_string()));
-        let open = Box::new(|name: &str| Err(name.to_string()));
+        let open = Box::new(|name: &str, _: &Hub| Err(name.to_string()));
         let hub = Arc::new(Hub::new(models.to_vec(), open, 1, Vec::new()));
         for line in ["POST /models", "DELETE /models?model=a"] {
             assert_eq!(ask(&hub, line, &naming("org/none")).0, 400, "{line}");

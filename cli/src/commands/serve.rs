@@ -21,7 +21,7 @@ use super::speak::{
 };
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
-    context_option, describe, load_model, overflow_options, sampler_settings, session_config,
+    context_option, describe, overflow_options, sampler_settings, session_config,
 };
 use crate::args::{self, Args, Spec, switch, value};
 use crate::failure::{AGAIN, Failure};
@@ -32,6 +32,7 @@ use crate::server::hub::Hub;
 use crate::server::idle::Stay;
 use crate::server::pool::Pool;
 use crate::server::realtime::Listening;
+use crate::server::room;
 use crate::server::speech::{Speaking, Talker};
 use crate::watch::{Kind as Work, STALL_LIMIT, WATCH, stall_limit};
 use crate::weights::{CHECK_WEIGHTS, Weights};
@@ -46,7 +47,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 26] = [
+const SPECS: [Spec; 27] = [
     value(
         "host",
         None,
@@ -93,7 +94,15 @@ const SPECS: [Spec; 26] = [
     value(
         "models-max",
         None,
-        "Models that stay loaded at once, when several are served (default: 2)",
+        "Models that stay loaded at once, when several are served. 0 sets no limit (default: 2, \
+         or no limit with --models-memory-margin)",
+    ),
+    value(
+        "models-memory-margin",
+        None,
+        "Megabytes that are to stay free when a model is loaded, in memory or on the graphics \
+         card that it is for. Models that nobody uses go until it fits. With 0 they stay \
+         (default: 256)",
     ),
     value(
         "models-preset",
@@ -201,7 +210,15 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let host = args.get("host").unwrap_or("127.0.0.1");
     let port: u16 = args.number("port")?.unwrap_or(8080);
     let api_keys = api_keys(&args)?;
-    let most = args.number("models-max")?.unwrap_or(MODELS).max(1);
+    // Whoever says how much memory is to stay free need not say how many models there may be.
+    let usual = match args.has("models-memory-margin") {
+        true => 0,
+        false => MODELS,
+    };
+    let most = match args.number("models-max")?.unwrap_or(usual) {
+        0 => usize::MAX,
+        most => most,
+    };
     let stay = match args.get("unload-after") {
         None => Stay::ForGood,
         Some(time) => Stay::parse(time).ok_or_else(|| {
@@ -289,14 +306,15 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let loads_by_itself = !args.has("no-models-autoload");
     let args = Arc::new(args);
     let own = Arc::clone(&args);
-    let by_name = Box::new(move |name: &str| open(name, &own));
+    let by_name = Box::new(move |name: &str, hub: &Hub| open(name, &own, hub));
     let hub = match given || is_for_one {
         true => Hub::new(list, by_name, most, api_keys),
         false => Hub::of_folder(folder, by_name, most, api_keys, managed_by_all),
     };
     let mut hub = hub.unloading_after(stay).loading(loads_by_itself);
     if let Some(presets) = presets {
-        let by_preset = move |name: &str, preset: &Preset| open(name, &preset.settle(&args));
+        let by_preset =
+            move |name: &str, preset: &Preset, hub: &Hub| open(name, &preset.settle(&args), hub);
         hub = hub.with_presets(presets, Box::new(by_preset));
     }
     // A model that was asked for is loaded now, so that a fault in it shows.
@@ -375,11 +393,11 @@ fn keep_whole(integrity: Integrity) {
 }
 
 /// Loads a model to serve.
-fn open(name: &str, args: &Args) -> Result<Server, String> {
+fn open(name: &str, args: &Args, hub: &Hub) -> Result<Server, String> {
     let found = models::find(name)?;
     let args = &found.settle(args);
     let name = &*found.path.to_string_lossy();
-    let loaded = load_model(name, args)?;
+    let loaded = room::load(name, args, hub)?;
     let mut server = open_model(&loaded.model, name, args, args.has("repeatable"))?;
     server.made = found.made;
     Ok(server)

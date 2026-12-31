@@ -82,7 +82,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   starts without any model, and finds those that are downloaded while it runs.
 - **A server unloads a model that nobody uses**, after the time of `--unload-after` or of
   a request's `keep_alive` in Ollama's API. That frees its contexts and its memory on a
-  GPU. The next request loads it again.
+  GPU. The next request loads it again. Such models also go when the memory, or that of
+  the graphics card, has no room for another one. `--models-memory-margin` says how much is
+  to stay free.
 - **Ollama's own command line program works with `smallm serve`.** Its lists of models
   needed a digest, which was empty, and a request without a prompt now loads or unloads a
   model, where it was answered with a text that nobody had asked for. Answers say how long

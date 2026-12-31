@@ -41,7 +41,7 @@ use super::kv::CacheType;
 use super::rope::RopeTables;
 use super::session::SessionConfig;
 use crate::error::{Error, Result};
-use crate::gpu::{self, DeviceChoice, Feature};
+use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
 pub use cache::DeviceCache;
 pub use plan::Share;
 use record::FEW;
@@ -152,6 +152,42 @@ impl Devices {
                 "no layer of the model fits into the GPU's free memory",
             )),
             (_, planned) => planned,
+        }
+    }
+
+    /// Whether the GPUs that a session asks for have room for as many layers as they could
+    /// run, with `margin` bytes more. `None` when they run none, whatever room there is.
+    pub fn have_room(
+        model: &Model,
+        config: &SessionConfig,
+        n_ctx: usize,
+        rope: &RopeTables,
+        margin: u64,
+    ) -> Option<bool> {
+        let devices = match &config.device {
+            _ if config.gpu_layers == Some(0) || !gpu::SUPPORTED => return None,
+            _ if config.cache != CacheType::F16 => return None,
+            DeviceChoice::Cpu => return None,
+            DeviceChoice::Auto => gpu::cards(),
+            DeviceChoice::Devices(devices) => {
+                // How much of them is free may have changed since they were chosen.
+                let is_chosen = |info: &DeviceInfo| {
+                    let mut chosen = devices.iter();
+                    chosen.any(|own| (own.backend, own.index) == (info.backend, info.index))
+                };
+                let mut now = gpu::devices();
+                now.retain(is_chosen);
+                now
+            }
+        };
+        let batch = match config.batch {
+            0 => DEFAULT_BATCH_DEVICES,
+            chosen => chosen,
+        };
+        let wanted = config.gpu_layers;
+        match devices.is_empty() {
+            true => None,
+            false => plan::has_room(model, &devices, wanted, n_ctx, batch, rope, margin).ok(),
         }
     }
 

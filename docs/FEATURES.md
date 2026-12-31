@@ -758,9 +758,16 @@ A section may also be called like the place of a model, such as
 goes before a section, and that before `[*]`. `GET /models?reload=1` has the file read
 again.
 
-**Models that nobody uses.** A model stays loaded until another one takes its place. With
-`--unload-after 10m` it also goes when nobody has used it for ten minutes, and the next
-request loads it again. That frees its contexts, and all it has on a GPU. A request of
+**Models that nobody uses.** A model stays loaded until another one takes its place. That
+happens when there are as many as `--models-max` says (2), and when the memory has no room
+for one more. The one that nobody has used for longest goes first, and one that answers a
+request stays. `--models-memory-margin` says how many megabytes are to stay free, in memory
+or on the graphics card (256). Given alone it takes the place of the number, so that as many
+stay loaded as there is room for, and 0 turns it off. Free memory is known on Linux,
+Android, Windows, macOS and FreeBSD, and that of a card where its driver tells it.
+
+With `--unload-after 10m` a model also goes when nobody has used it for ten minutes, and the
+next request loads it again. That frees its contexts, and all it has on a GPU. A request of
 Ollama's API may give its own model another time (`keep_alive`), and one without a prompt
 only loads the model, or unloads it with a time of 0.
 

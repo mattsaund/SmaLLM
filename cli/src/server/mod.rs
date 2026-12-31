@@ -5,6 +5,7 @@
 //! | `http.rs`     | Reads requests and writes responses.              |
 //! | `hub.rs`      | The models, loaded when a request wants them.     |
 //! | `idle.rs`     | How long one stays loaded that nobody uses.       |
+//! | `room.rs`     | Unloads some when the memory has no room for another. |
 //! | `about.rs`    | What lists tell of a model.                       |
 //! | `api.rs`      | The OpenAI-compatible endpoints of a model.       |
 //! | `responses.rs` | OpenAI's Responses API.                          |
@@ -41,6 +42,7 @@ pub mod pool;
 pub mod realtime;
 mod response;
 mod responses;
+pub mod room;
 mod router;
 mod slots;
 pub mod speech;

@@ -18,6 +18,7 @@
 //! | [`kernels`]   | Dot products, scalar and SIMD, picked at startup.        |
 //! | [`pulse`]     | Counts the work done, for whoever watches.               |
 //! | [`threads`]   | The thread pool that runs the kernels in parallel.       |
+//! | [`memory`]    | How much memory is free for another model.               |
 //! | [`quantize`]  | Writes models with fewer bits for each weight.           |
 //! | [`audio`]     | Fourier transforms, and WAV files.                       |
 //! | [`tokenizer`] | Text to token ids and back.                              |
@@ -70,6 +71,7 @@ pub mod gpu;
 pub mod image;
 pub mod kernels;
 pub mod media;
+pub mod memory;
 pub mod model;
 pub mod pulse;
 pub mod quantize;

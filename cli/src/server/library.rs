@@ -319,7 +319,7 @@ mod tests {
 
     /// Opens no model, and says which one it was asked for.
     fn nothing() -> Open {
-        Box::new(|name| Err(format!("opened {name}")))
+        Box::new(|name, _| Err(format!("opened {name}")))
     }
 
     fn of(folder: &Path, managed_by_all: bool) -> Arc<Hub> {

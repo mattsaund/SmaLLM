@@ -98,6 +98,7 @@ SmaLLM/
 │   │   ├── low.rs           what the SIMD kernels of the low-bit formats share
 │   │   └── f16.rs           half-float conversion
 │   ├── sha256.rs            SHA-256, for downloads and to recognize vocabularies
+│   ├── memory.rs            how much memory is free for another model
 │   ├── convert/             makes GGUF files of the models of Hugging Face
 │   │   ├── mod.rs           a new file from a folder, and the writing
 │   │   ├── family.rs        the families of models, and their usual settings
@@ -506,6 +507,7 @@ SmaLLM/
 │       │   ├── websocket.rs WebSockets, for the realtime API
 │       │   ├── hub.rs       the models, loaded when a request wants them
 │       │   ├── idle.rs      how long one stays loaded that nobody uses
+│       │   ├── room.rs      unloads some when the memory has no room for another
 │       │   ├── about.rs     what lists tell of a model
 │       │   ├── api.rs       the endpoints of a model
 │       │   ├── response.rs  the responses in OpenAI's form

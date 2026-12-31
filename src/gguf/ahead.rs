@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::mmap::{Mapping, available_memory};
+use super::mmap::Mapping;
+use crate::memory;
 use crate::pulse::{self, Pulse};
 
 /// Bytes of a piece of the file. Linux reads this much for one call at least,
@@ -242,7 +243,7 @@ impl Mapping {
     /// since they would push each other out, or while other ranges are read.
     pub fn read_ahead(self: &Arc<Self>, ranges: Vec<Range<usize>>) {
         let bytes: usize = ranges.iter().map(|range| range.len()).sum();
-        let fits = || available_memory().is_some_and(|available| bytes as u64 <= available);
+        let fits = || memory::available().is_some_and(|available| bytes as u64 <= available);
         if !self.is_mapped() || bytes < LEAST || !fits() {
             return;
         }
@@ -424,7 +425,7 @@ mod tests {
             map.wait_for(0..len);
         }
         remove(&paths);
-        assert!(available_memory().unwrap() > 1024 * 1024);
+        assert!(memory::available().unwrap() > 1024 * 1024);
     }
 
     /// Whoever waits for a slow drive sees that it is not a dead one. Nothing is

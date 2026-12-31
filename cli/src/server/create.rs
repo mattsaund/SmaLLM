@@ -844,7 +844,7 @@ mod tests {
 
     /// A server of the models in `folder` that loads small ones.
     fn of(folder: &Path) -> Arc<Hub> {
-        let open = |name: &str| -> Result<Server, String> {
+        let open = |name: &str, _: &Hub| -> Result<Server, String> {
             let found = models::find(name)?;
             let mut server = testing::server(&found.path, 64);
             server.made = found.made;

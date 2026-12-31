@@ -142,6 +142,40 @@ pub fn plan(
     Ok(Vec::new())
 }
 
+/// Whether the devices have room for as many layers as they could run, with `margin` bytes
+/// more. An error where they run none.
+pub fn has_room(
+    model: &Model,
+    devices: &[DeviceInfo],
+    wanted: Option<usize>,
+    n_ctx: usize,
+    batch: usize,
+    rope: &RopeTables,
+    margin: u64,
+) -> Result<bool> {
+    let with = |available: &dyn Fn(u64) -> u64| -> Vec<DeviceInfo> {
+        let mut devices = devices.to_vec();
+        for info in &mut devices {
+            info.available = available(info.available);
+        }
+        devices
+    };
+    // As if they had more memory than there is.
+    let most = plan(model, &with(&|_| 1 << 60), wanted, n_ctx, batch, rope)?;
+    let left = with(&|available| available.saturating_sub(margin));
+    let now = plan(model, &left, wanted, n_ctx, batch, rope)?;
+    if wanted.is_none() {
+        let first = |shares: &[Share]| shares.first().map(|share| share.layers.start);
+        return Ok(first(&now) == first(&most));
+    }
+    // A number that somebody chose is not compared with what there is.
+    let native = devices.iter().any(|info| info.backend == "Metal");
+    let has = |feature| devices.iter().all(|info| gpu::has(info, feature));
+    let needs = needs(model, n_ctx, batch, rope, (native, &has));
+    let fits = |share: &Share| needs.of(&share.layers) <= budget(&share.info);
+    Ok(now.iter().all(fits))
+}
+
 /// Bytes that may be taken on a device. A part stays free for what the cache
 /// of other conversations, and everyone else, needs.
 fn budget(info: &DeviceInfo) -> u64 {

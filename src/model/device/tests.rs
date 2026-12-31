@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::record::FEW;
-use super::{Devices, Ready};
+use super::{Devices, Ready, plan};
 use crate::error::Error;
 use crate::gguf::Gguf;
-use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
+use crate::gpu::{self, DeviceChoice, DeviceInfo, DeviceKind, Feature};
 use crate::kernels;
 use crate::media::{File, Projector, prompt_of};
+use crate::model::rope::RopeTables;
 use crate::model::tests::unusual;
 use crate::model::{CacheType, Input, Layout, Media, Model, Prompt, Session, SessionConfig};
 use crate::tensor::TensorType;
@@ -91,6 +92,36 @@ fn a_guess_takes_the_rows_that_have_their_shaders() {
     assert_eq!((ready.most(FEW), ready.wanted()), (5, Some(FEW - 1)));
     ready.settle(FEW - 1, Ok(true));
     assert_eq!((ready.most(FEW), ready.wanted()), (FEW - 1, None));
+}
+
+#[test]
+fn a_card_has_room_for_a_model_or_not() {
+    // Nothing runs here, so there need not be such a card.
+    let model = plain("llama");
+    let rope = RopeTables::new(model.config(), None);
+    let has_room = |available: u64, wanted: Option<usize>, margin: u64| {
+        let card = DeviceInfo {
+            backend: "Vulkan",
+            index: 0,
+            name: "a card".to_string(),
+            kind: DeviceKind::Card,
+            memory: 8 << 30,
+            available,
+        };
+        plan::has_room(&model, &[card], wanted, 2048, 64, &rope, margin).unwrap()
+    };
+    let all = model.config().n_layer;
+    for wanted in [None, Some(1), Some(all)] {
+        let mut sizes = (0..8 << 10).map(|megabytes| megabytes << 20);
+        let least = sizes.find(|&size| has_room(size, wanted, 0));
+        let least = least.expect("8 GB are enough");
+        // A twentieth of the card stays free for others.
+        assert!(least > (8 << 30) / 20, "{wanted:?}: {least}");
+        // A margin counts as if so much less were free.
+        let margin = 100 << 20;
+        assert!(!has_room(least + margin - (1 << 20), wanted, margin));
+        assert!(has_room(least + margin, wanted, margin));
+    }
 }
 
 /// A batch of guesses that may run waits for no shader, and its logits are those

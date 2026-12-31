@@ -678,7 +678,8 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] Models from Ollama's own registry, by names such as `llama3.2`. Only Hugging Face is asked for models now.
 - [x] llama.cpp's own requests for the models of a server: `POST /models` and `DELETE /models`, `/models/load` and
       `/models/unload`, the events of `/models/sse`, and options for each in the file of `--models-preset`.
-- [ ] As many models loaded as the memory holds, in place of a number (`--models-memory-margin` in llama.cpp, for GPUs).
+- [x] As many models loaded as the memory holds, in place of a number (`--models-memory-margin`, as in llama.cpp, but
+      for the computer's own memory as well). The systems that say what is free are in `src/memory.rs`.
 - [x] A PEFT adapter alone for a model that is here as GGUF, whose file says what its `config.json` does. A folder of
       one is good for `--lora`, a Modelfile and `/api/create`. Falcon-H1 has factors that are in no GGUF file.
 - [x] Sampling options on `serve`, as defaults for requests.

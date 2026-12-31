@@ -34,7 +34,7 @@ const ALL: &str = "*";
 
 /// The options that are for a server as a whole. A section may have them, as llama.cpp
 /// takes them there too, but they do nothing in it.
-const OF_A_SERVER: [&str; 11] = [
+const OF_A_SERVER: [&str; 12] = [
     "host",
     "port",
     "api-key",
@@ -42,6 +42,7 @@ const OF_A_SERVER: [&str; 11] = [
     "manage",
     "models-dir",
     "models-max",
+    "models-memory-margin",
     "models-preset",
     "no-models-autoload",
     "stall-limit",

@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 /// Every setting the file can hold: its name, its default and what it
 /// does. The names are those of the command-line options they stand for.
-pub const SETTINGS: [(&str, &str, &str); 45] = [
+pub const SETTINGS: [(&str, &str, &str); 46] = [
     (
         "ctx",
         "auto",
@@ -233,6 +233,12 @@ pub const SETTINGS: [(&str, &str, &str); 45] = [
         "models-max",
         "auto",
         "Models that stay loaded at once when smallm serve has several. auto: 2.",
+    ),
+    (
+        "models-memory-margin",
+        "auto",
+        "Megabytes that stay free when smallm serve loads a model. Models that nobody\n\
+         # uses go for that. 0 lets them stay. auto: 256.",
     ),
     (
         "parallel",

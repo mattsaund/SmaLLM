@@ -23,6 +23,7 @@ use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
 use super::media::{Layout, Media, Prompt, Span, axes, is_media};
 use super::profile::Profile;
 use super::recurrent;
+use super::rope::{RopeTables, rope_factors};
 use super::shared::{Batch, Shared, Step};
 use super::state::{Fingerprint, Reader, Writer};
 use super::weights::Linear;
@@ -112,6 +113,18 @@ pub struct SessionConfig {
     /// How many of the model's layers run on GPUs, counted from its end. The
     /// CPU runs the others. `None` for as many as fit.
     pub gpu_layers: Option<usize>,
+}
+
+impl SessionConfig {
+    /// The size of the context that a session with `model` gets.
+    fn context_for(&self, model: &Model) -> usize {
+        let trained_with = model.config().n_ctx_train;
+        match self.n_ctx {
+            0 => trained_with.min(DEFAULT_CONTEXT),
+            WHOLE_CONTEXT => trained_with,
+            n_ctx => n_ctx,
+        }
+    }
 }
 
 /// One conversation with a model.
@@ -266,6 +279,18 @@ impl Session {
         Session::unchecked(model, config)
     }
 
+    /// Whether the GPUs that a session of `config` would run on have room for as many layers
+    /// of the model as they could run, with `margin` bytes more. `None` if such a session runs
+    /// on the CPU, whatever room there is.
+    pub fn fits_on_gpus(model: &Model, config: &SessionConfig, margin: u64) -> Option<bool> {
+        if model.is_encoder() {
+            return None;
+        }
+        let n_ctx = config.context_for(model);
+        let rope = RopeTables::new(model.config(), rope_factors(model, n_ctx));
+        Devices::have_room(model, config, n_ctx, &rope, margin)
+    }
+
     /// Starts a session for a model that guesses for another one, which may be
     /// a draft model that does nothing else. See
     /// [`set_drafter`](Self::set_drafter).
@@ -280,11 +305,7 @@ impl Session {
     /// once. Such an input must fit in one batch.
     pub(crate) fn unchecked(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
         let c = model.config();
-        let n_ctx = match config.n_ctx {
-            0 => c.n_ctx_train.min(DEFAULT_CONTEXT),
-            WHOLE_CONTEXT => c.n_ctx_train,
-            n_ctx => n_ctx,
-        };
+        let n_ctx = config.context_for(&model);
         if c.learned_positions && n_ctx > c.n_ctx_train {
             return Err(Error::invalid(format!(
                 "this model has positions for {} tokens, not {n_ctx}",
