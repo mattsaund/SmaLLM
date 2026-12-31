@@ -6,6 +6,28 @@ use super::read_json;
 use crate::error::{Error, Result};
 use crate::json::Json;
 
+/// No model has more layers, heads or experts than this, and none has a head that is wider.
+/// What has something for each of them is made before the weights tell how many there are, and
+/// a wrong number must not fill the memory.
+const MANY: usize = 1 << 16;
+
+/// The number of `what` that `config.json` says, unless no model has so many.
+pub fn few(count: usize, what: &str) -> Result<usize> {
+    match count <= MANY {
+        true => Ok(count),
+        false => Err(Error::format(format!(
+            "config.json says that the model has {count} {what}"
+        ))),
+    }
+}
+
+/// A whole number, if a GGUF file has room for it. Such a file has 32 bits for each. Two of
+/// them multiplied still fit into 64.
+fn whole(value: &Json) -> Option<usize> {
+    let number = value.as_usize()?;
+    u32::try_from(number).is_ok().then_some(number)
+}
+
 /// Settings in their order.
 #[derive(Clone, Default)]
 pub struct Config {
@@ -96,13 +118,18 @@ impl Config {
 
     /// A setting that is a whole number.
     pub fn whole(&self, key: &str) -> Option<usize> {
-        self.get(key)?.as_usize()
+        whole(self.get(key)?)
     }
 
     /// A whole number that the model has to have, under one of these names.
     pub fn needed(&self, keys: &[&str]) -> Result<usize> {
-        let value = self.first(keys).and_then(Json::as_usize);
-        value.ok_or_else(|| Error::format(format!("config.json does not say {}", keys[0])))
+        let value = self.first(keys);
+        value.and_then(whole).ok_or_else(|| {
+            Error::format(match value {
+                Some(Json::Whole(number)) => format!("config.json has {number} for {}", keys[0]),
+                _ => format!("config.json does not say {}", keys[0]),
+            })
+        })
     }
 
     pub fn text(&self, key: &str) -> Option<&str> {

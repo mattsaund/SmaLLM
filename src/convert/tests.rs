@@ -608,6 +608,19 @@ fn others_are_refused() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+#[test]
+fn a_model_names_only_what_is_in_its_folder() {
+    let folder = Path::new("models/one");
+    for own in ["1_Pooling", "./a.safetensors", "a/b.json"] {
+        assert_eq!(inside(folder, own).unwrap(), folder.join(own));
+    }
+    assert_eq!(inside(folder, "").unwrap(), folder);
+    for other in ["../a.safetensors", "a/../../b", "/a.safetensors", ".."] {
+        let error = inside(folder, other).unwrap_err().to_string();
+        assert!(error.contains(other), "{error}");
+    }
+}
+
 /// Writes `tests/golden/convert.txt` with the program that `SMALLM_LLAMA_CONVERT` names,
 /// as the text above says. With names in `SMALLM_ONLY`, such as `gpt2-tiny,pythia-tiny`, the
 /// others keep their lines.

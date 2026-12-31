@@ -49,7 +49,7 @@ impl Card {
     pub fn get(&self, key: &str) -> Option<Json> {
         let (_, lines) = self.entries.iter().rev().find(|(name, _)| name == key)?;
         let lines: Vec<&str> = lines.iter().map(|line| &line[..]).collect();
-        Some(value(lines[0], &lines[1..])).filter(|value| !matches!(value, Json::Null))
+        Some(value(lines[0], &lines[1..], 0)).filter(|value| !matches!(value, Json::Null))
     }
 }
 
@@ -82,25 +82,30 @@ fn split_key(line: &str) -> Option<(String, &str)> {
     Some((line[..at].trim_end().to_string(), &line[at + 1..]))
 }
 
+/// How many values may be inside of each other. A card has two or three. What is further
+/// inside than this does not count.
+const MAX_LEVEL: usize = 64;
+
 /// A value that begins with `first`, the rest of the line of its key, and goes on with
-/// `more`, which are further inside.
-fn value(first: &str, more: &[&str]) -> Json {
+/// `more`, which are further inside. It is inside of `level` others.
+fn value(first: &str, more: &[&str], level: usize) -> Json {
     let first = first.trim();
     match first.chars().next() {
         Some('|' | '>') => Json::String(block(first, more)),
         Some('[' | '{') => {
             let all = joined(first, more);
-            flow(&mut &all[..])
+            flow(&mut &all[..], level)
         }
         Some(quote @ ('"' | '\'')) => Json::String(quoted(&joined(first, more), quote).0),
-        Some('#') | None => nested(more),
+        Some('#') | None => nested(more, level + 1),
         Some(_) => plain(&joined(first, more)),
     }
 }
 
 /// The value in lines of its own: a list, a map, or a text.
-fn nested(lines: &[&str]) -> Json {
-    let Some(start) = lines.iter().position(|line| says_something(line)) else {
+fn nested(lines: &[&str], level: usize) -> Json {
+    let start = lines.iter().position(|line| says_something(line));
+    let Some(start) = start.filter(|_| level < MAX_LEVEL) else {
         return Json::Null;
     };
     let lines = &lines[start..];
@@ -123,30 +128,30 @@ fn nested(lines: &[&str]) -> Json {
     };
     if is_item(lines[0]) {
         let items = entries(&is_item).into_iter();
-        return Json::Array(items.map(|lines| item(depth, &lines)).collect());
+        return Json::Array(items.map(|lines| item(depth, &lines, level)).collect());
     }
     if split_key(text).is_none() {
-        return value(text, &lines[1..]);
+        return value(text, &lines[1..], level);
     }
     let is_entry = |line: &str| says_something(line) && indent(line) <= depth && !is_item(line);
     let member = |lines: Vec<&str>| {
         let (key, rest) = split_key(lines[0])?;
-        Some((key, value(rest, &lines[1..])))
+        Some((key, value(rest, &lines[1..], level)))
     };
     Json::Object(entries(&is_entry).into_iter().filter_map(member).collect())
 }
 
 /// An item of a list, whose dash is `depth` spaces in.
-fn item(depth: usize, lines: &[&str]) -> Json {
+fn item(depth: usize, lines: &[&str], level: usize) -> Json {
     let first = &lines[0][depth + 1..];
     if split_key(first).is_none() {
-        return value(first, &lines[1..]);
+        return value(first, &lines[1..], level);
     }
     // A map that begins right after the dash. Its other lines are below this one.
     let first = format!("{}{first}", " ".repeat(depth + 1));
     let mut lines = lines.to_vec();
     lines[0] = &first;
-    nested(&lines)
+    nested(&lines, level + 1)
 }
 
 /// The lines of a value as one, as a text without quotes goes on in the next line.
@@ -211,8 +216,11 @@ fn quoted(text: &str, quote: char) -> (String, &str) {
 }
 
 /// A list or a map in brackets.
-fn flow(text: &mut &str) -> Json {
+fn flow(text: &mut &str, level: usize) -> Json {
     *text = text.trim_start();
+    if level >= MAX_LEVEL {
+        *text = "";
+    }
     match text.chars().next() {
         Some(open @ ('[' | '{')) => {
             *text = &text[1..];
@@ -226,12 +234,12 @@ fn flow(text: &mut &str) -> Json {
                     *text = rest;
                     break;
                 }
-                let value = flow(text);
+                let value = flow(text, level + 1);
                 *text = text.trim_start();
                 match (text.strip_prefix(':'), value) {
                     (Some(rest), Json::String(key)) => {
                         *text = rest;
-                        members.push((key, flow(text)));
+                        members.push((key, flow(text, level + 1)));
                     }
                     (_, value) => items.push(value),
                 }
@@ -337,5 +345,28 @@ mod tests {
         assert!(Card::new(&format!("---\n{lines}\n---\n")).has("empty"));
         assert_eq!(Card::new("# No settings\nkey: x").get("key"), None);
         assert_eq!(Card::new("").get("key"), None);
+    }
+
+    /// A card comes from anywhere, and nothing in it ends the program.
+    #[test]
+    fn values_inside_of_each_other_without_end_do_no_harm() {
+        let below = |line: &str| -> String {
+            let lines = (0..1500).map(|depth| format!("{}{line}\n", " ".repeat(depth)));
+            lines.collect()
+        };
+        for deep in [
+            "[".repeat(200_000),
+            "{a: ".repeat(200_000),
+            "[{a: ".repeat(200_000),
+            format!("\n{}", "- ".repeat(200_000)),
+            format!("\n{}", "- a: ".repeat(100_000)),
+            format!("\n{}", below("a:")),
+            format!("\n{}", below("- a:")),
+            format!("\n{}", below("-")),
+        ] {
+            let lines = format!("key: {deep}\nlast: x");
+            read(&lines, "key");
+            assert_eq!(read(&lines, "last").as_deref(), Some(r#""x""#));
+        }
     }
 }

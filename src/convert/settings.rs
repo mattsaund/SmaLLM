@@ -8,12 +8,12 @@
 
 use std::path::Path;
 
-use super::config::Config;
+use super::config::{Config, few};
 use super::facts::{Fact, Facts};
 use super::family::{Family, Kind};
 use super::rope::rope_of;
 use super::weights::Weights;
-use super::{read_json, vocab};
+use super::{inside, read_json, vocab};
 use crate::error::{Error, Result};
 use crate::json::Json;
 
@@ -84,6 +84,7 @@ impl Settings {
             config.set("num_hidden_layers", Json::Whole(count as i128));
         }
         let layers = config.needed(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?;
+        let layers = few(layers, "layers")?;
         let mut settings = Settings {
             family,
             name: family.name,
@@ -106,7 +107,7 @@ impl Settings {
         let guessing = weights.list.iter().filter_map(|weight| {
             let name = weight.name.strip_prefix("model.").unwrap_or(&weight.name);
             let layer = name.strip_prefix("mtp.layers.")?.split('.').next()?;
-            layer.parse::<usize>().ok()
+            few(layer.parse().ok()?, "layers").ok()
         });
         self.guessing = guessing.max().map_or(0, |last| last + 1);
     }
@@ -119,6 +120,7 @@ impl Settings {
 
     /// Fills in what follows from other settings.
     fn complete(&mut self) -> Result<()> {
+        few(self.experts(), "experts")?;
         if let Some(multiple) = self.multiple_of_tokens()? {
             let tokens = self.config.needed(&["vocab_size"])?;
             let filled = tokens.next_multiple_of(multiple.max(1));
@@ -171,7 +173,7 @@ impl Settings {
                 let is_glm = config.class() == Some("Glm4MoeLiteForCausalLM");
                 if !is_deepseek || is_glm {
                     let guessing = config.whole("num_nextn_predict_layers");
-                    self.guessing = guessing.unwrap_or(0);
+                    self.guessing = few(guessing.unwrap_or(0), "layers that guess")?;
                 }
             }
             _ if self.family.name == "smollm3" && config.get("no_rope_layers").is_none() => {
@@ -221,13 +223,14 @@ impl Settings {
             .needed(&["num_attention_heads", "n_head", "n_heads"])?;
         match heads {
             0 => Err(Error::format("config.json says that there are no heads")),
-            heads => Ok(heads),
+            heads => few(heads, "heads"),
         }
     }
 
     /// How many heads its keys have.
     pub fn key_heads(&self) -> Result<usize> {
-        self.config.needed(&["num_key_value_heads", "n_kv_heads"])
+        let heads = self.config.needed(&["num_key_value_heads", "n_kv_heads"])?;
+        few(heads, "heads for keys")
     }
 
     /// How many experts each layer has, if it has any.
@@ -244,10 +247,11 @@ impl Settings {
 
     /// The width of a head, for a model that does not say it.
     pub fn head(&self) -> Result<usize> {
-        match self.config.whole("head_dim") {
-            Some(head) => Ok(head),
-            None => Ok(self.config.needed(&["hidden_size"])? / self.heads()?),
-        }
+        let head = match self.config.whole("head_dim") {
+            Some(head) => head,
+            None => self.config.needed(&["hidden_size"])? / self.heads()?,
+        };
+        few(head, "values in a head")
     }
 
     /// Writes down the settings of a model whose files get the type `file_type`.
@@ -713,7 +717,7 @@ impl Told<'_> {
     }
 
     pub fn whole(&mut self, key: &str, value: usize) {
-        self.set(key, value as u32);
+        self.set(key, u32::try_from(value).unwrap_or(u32::MAX));
     }
 
     pub fn real(&mut self, key: &str, value: f64) {
@@ -756,7 +760,7 @@ fn feed_forward_of_lfm2(config: &Config) -> Result<usize> {
         return Ok(size);
     }
     let factor = config.number("block_ffn_dim_multiplier").unwrap_or(1.0);
-    let size = (factor * (2 * size / 3) as f64) as usize;
+    let size = (factor * (2 * size / 3) as f64) as u32 as usize;
     let multiple = config.needed(&["block_multiple_of"])?.max(1);
     Ok(size.next_multiple_of(multiple))
 }
@@ -779,7 +783,7 @@ fn pooling_of(folder: &Path) -> Result<Option<usize>> {
     let Some(path) = pooling.and_then(|module| module.get("path")?.as_str()) else {
         return Ok(None);
     };
-    let settings = read_json(&folder.join(path).join("config.json"))?;
+    let settings = read_json(&inside(folder, path)?.join("config.json"))?;
     let says = |key: &str| settings.get(key).and_then(Json::as_bool) == Some(true);
     match settings.get("pooling_mode").and_then(Json::as_str) {
         _ if says("pooling_mode_mean_tokens") => Ok(Some(1)),

@@ -20,6 +20,7 @@ use std::process::Command;
 use super::*;
 use crate::checksum::Checksum;
 use crate::gguf::testing::Builder;
+use crate::model::plain::damaged_by;
 use crate::testing::Rng;
 
 /// Reads the file that `tools/reference/encode.c` writes.
@@ -578,6 +579,35 @@ fn a_model_of_an_unknown_kind_gets_small() {
     assert_eq!(ty("blk.7.attn_q.weight"), TensorType::Q4K);
     assert_eq!(ty("output.weight"), TensorType::Q6K);
     assert_eq!(ty("output_norm.weight"), TensorType::F32);
+}
+
+/// A server packs what its clients send. A file that is damaged is refused, or packed as
+/// what it says it is, and an importance matrix as well. Nothing panics.
+#[test]
+fn damaged_files_do_no_harm() {
+    let model = &Model { layers: 2, ..LLAMA };
+    let pool = ThreadPool::new(1);
+    let pack = |file: &Gguf, mix: Mix, importance: Option<Importance>| {
+        let mut options = Options::new(mix);
+        options.importance = importance;
+        if let Ok(plan) = Plan::new(file, &options) {
+            let _ = plan.write_to(&mut std::io::sink(), &pool, &mut |_| {});
+        }
+    };
+    let whole = Gguf::from_bytes(model.file()).unwrap();
+    damaged_by(&model.file(), &|bytes| {
+        if let Ok(file) = Gguf::from_bytes(bytes) {
+            pack(&file, Mix::Q4KM, None);
+        }
+    });
+    let path = folder("damaged-importance").join("imatrix.gguf");
+    damaged_by(&model.importance(), &|bytes| {
+        std::fs::write(&path, bytes).unwrap();
+        if let Ok(importance) = Importance::read(&path) {
+            pack(&whole, Mix::Iq3Xs, Some(importance));
+        }
+    });
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 /// Writes `tests/golden/quantize.txt` with the program that `SMALLM_LLAMA_QUANTIZE`

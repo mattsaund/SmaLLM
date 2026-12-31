@@ -8,6 +8,7 @@ use super::{LONG_PROMPT, PROMPT, load, logits, relative_error, saved, session};
 use crate::generate::{Options, run_tokens};
 use crate::gguf::Gguf;
 use crate::gguf::testing::Builder;
+use crate::model::plain::damaged_by;
 use crate::model::{Applied, Model, Scales, Session};
 use crate::tensor::TensorType;
 use crate::tensor::f16::{f16_to_f32, f32_to_f16};
@@ -336,6 +337,22 @@ fn adapters_that_do_not_fit_are_refused() {
     let mut model = Model::from_bytes(bytes.clone()).unwrap();
     let whole = Gguf::from_bytes(bytes.clone()).unwrap();
     assert!(model.adapt_from(whole, 1.0).is_err());
+}
+
+/// One comes from anywhere, as a model does. It is refused, or adds what it says it adds.
+#[test]
+fn damaged_adapters_do_no_harm() {
+    let bytes = TinyModel::new("llama", TensorType::F32).build();
+    let (adapter, _) = adapter_and_merged(&bytes, 1.0, 0, changed);
+    damaged_by(&adapter.build(), &|file| {
+        let Ok(file) = Gguf::from_bytes(file) else {
+            return;
+        };
+        let mut model = Model::from_bytes(bytes.clone()).unwrap();
+        if model.adapt_from(file, 1.0).is_ok() {
+            logits(&Arc::new(model), &PROMPT, 1, 3);
+        }
+    });
 }
 
 /// Two adapters of the same matrices, for a model of `arch` in floats. The

@@ -501,7 +501,9 @@ impl<'a> Parts<'a> {
                 if dims.len() == 2 =>
             {
                 let all = self.settings.config.whole("vocab_size").unwrap_or(0);
-                dims[1] = dims[1].max(all);
+                // They are few. A wrong number must not fill the drive with zeros, and is
+                // found when the vocabulary has another one.
+                dims[1] = dims[1].max(all.min(2 * dims[1]));
             }
             _ => {}
         }

@@ -55,12 +55,14 @@ mod weights;
 mod yaml;
 
 #[cfg(test)]
+mod damaged;
+#[cfg(test)]
 mod samples;
 #[cfg(test)]
 mod tests;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::files;
@@ -71,7 +73,7 @@ use crate::tensor::TensorType;
 use crate::threads::ThreadPool;
 use about::{About, Counts};
 use adapter::Adapter;
-use facts::{Fact, Facts};
+use facts::Facts;
 use family::Kind;
 use settings::Settings;
 use tensors::{Part, Parts};
@@ -149,9 +151,9 @@ impl Conversion {
             &settings,
             folder,
             options.splits_like.as_deref(),
+            rows_for_tokens(&parts),
             &mut facts,
         )?;
-        check_vocabulary(&facts, &parts)?;
         Ok(Conversion {
             weights,
             parts,
@@ -292,18 +294,11 @@ impl ReadRows for Conversion {
     }
 }
 
-/// Nothing can run a model that has more tokens than rows for them, or fewer.
-fn check_vocabulary(facts: &Facts, parts: &[Part]) -> Result<()> {
-    let embedding = parts.iter().find(|part| part.name == "token_embd.weight");
-    let rows = embedding.and_then(|part| part.dims.get(1));
-    match (facts.get("tokenizer.ggml.tokens"), rows) {
-        (Some(Fact::List(_, tokens, _)), Some(rows)) if tokens != rows => {
-            Err(Error::format(format!(
-                "the vocabulary has {tokens} tokens, and the weights have {rows} rows for them"
-            )))
-        }
-        _ => Ok(()),
-    }
+/// How many tokens the weights have rows for.
+fn rows_for_tokens(parts: &[Part]) -> usize {
+    let table = parts.iter().find(|part| part.name == "token_embd.weight");
+    let rows = table.and_then(|part| part.dims.get(1));
+    rows.copied().unwrap_or(0)
 }
 
 /// Counts the weights of a model for the label of its size.
@@ -336,6 +331,18 @@ fn count(parts: &[Part]) -> Counts {
     }
     counts.experts /= matrices.max(1);
     counts
+}
+
+/// The file or the folder that a file of the model in `folder` calls `name`. A model comes
+/// from anywhere, and may name nothing that is not its own.
+fn inside(folder: &Path, name: &str) -> Result<PathBuf> {
+    let is_own = |part| matches!(part, Component::Normal(_) | Component::CurDir);
+    match Path::new(name).components().all(is_own) {
+        true => Ok(folder.join(name)),
+        false => Err(Error::invalid(format!(
+            "the model names {name}, which is not in its folder"
+        ))),
+    }
 }
 
 /// Reads a file with JSON.

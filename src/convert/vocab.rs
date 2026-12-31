@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::checks;
-use super::facts::Facts;
+use super::facts::{Fact, Facts};
 use super::family::Kind;
 use super::pieces;
 use super::settings::Settings;
@@ -66,11 +66,12 @@ struct Vocabulary {
 }
 
 /// Writes down the vocabulary of the model in `folder`. `family` is the way in which it
-/// splits text, if the user has said it.
+/// splits text, if the user has said it. The weights have `rows` rows for its tokens.
 pub fn tell(
     settings: &Settings,
     folder: &Path,
     family: Option<&str>,
+    rows: usize,
     facts: &mut Facts,
 ) -> Result<()> {
     let has = |name: &str| folder.join(name).is_file();
@@ -87,6 +88,7 @@ pub fn tell(
         settings,
         folder,
         family,
+        rows,
         tokenizer: tokenizer.as_ref(),
         config: &config,
     };
@@ -159,7 +161,17 @@ pub fn tell(
         }
         _ => source.tell_words(facts)?,
     }
-    Ok(())
+    match facts.get("tokenizer.ggml.tokens") {
+        Some(Fact::List(_, tokens, _)) if *tokens != rows => Err(does_not_fit(*tokens, rows)),
+        _ => Ok(()),
+    }
+}
+
+/// Nothing can run a model that has more tokens than rows for them, or fewer.
+fn does_not_fit(tokens: usize, rows: usize) -> Error {
+    Error::format(format!(
+        "the vocabulary has {tokens} tokens, and the weights have {rows} rows for them"
+    ))
 }
 
 /// The first of the tokens that end an answer, if `generation_config.json` has several.
@@ -246,6 +258,8 @@ struct Source<'a> {
     settings: &'a Settings,
     folder: &'a Path,
     family: Option<&'a str>,
+    /// How many tokens the weights have rows for.
+    rows: usize,
     /// `tokenizer.json`
     tokenizer: Option<&'a Json>,
     /// `tokenizer_config.json`
@@ -253,6 +267,15 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
+    /// A vocabulary with `size` tokens that stand for nothing yet. That may be a wrong
+    /// number, so it is compared with the weights before there is anything for each token.
+    fn unused(&self, size: usize) -> Result<Vocabulary> {
+        match size > self.rows {
+            true => Err(does_not_fit(size, self.rows)),
+            false => Ok(Vocabulary::unused(size)),
+        }
+    }
+
     /// Writes down the vocabulary, whichever of the two kinds it is.
     fn tell_either(&self, facts: &mut Facts) -> Result<()> {
         match self.tokenizer {
@@ -274,7 +297,7 @@ impl Source<'_> {
         let pieces = pieces::read(&std::fs::read(&path)?)?;
         let size = self.settings.config.whole("vocab_size");
         let size = size.filter(|size| *size > 0).unwrap_or(pieces.len());
-        let mut words = Vocabulary::unused(size);
+        let mut words = self.unused(size)?;
         for (id, piece) in pieces.into_iter().enumerate().take(size) {
             // The library knows no difference between a word and an added one here.
             let kind = if piece.kind == ADDED {
@@ -314,9 +337,13 @@ impl Source<'_> {
     fn tell_joined_pieces(&self, tokenizer: &Json, facts: &mut Facts) -> Result<()> {
         let (count, base) = words_in(tokenizer)?;
         let added = self.added(tokenizer, &base);
-        let last = added.iter().map(|added| added.id + 1).max().unwrap_or(0);
+        let last = added
+            .iter()
+            .map(|added| added.id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         let size = self.settings.config.whole("vocab_size").unwrap_or(0);
-        let mut words = Vocabulary::unused(size.max(count).max(last));
+        let mut words = self.unused(size.max(count).max(last))?;
         for (text, id) in &base {
             let kind = if is_byte(text) { BYTE } else { TEXT };
             words.put(*id, text.to_string(), kind, 0.0);
@@ -349,8 +376,12 @@ impl Source<'_> {
         let tokenizer = self.tokenizer()?;
         let (count, base) = words_in(tokenizer)?;
         let added = added_in(tokenizer);
-        let last = added.iter().map(|added| added.id + 1).max().unwrap_or(0);
-        let mut words = Vocabulary::unused(count.max(last));
+        let last = added
+            .iter()
+            .map(|added| added.id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let mut words = self.unused(count.max(last))?;
         for (text, id) in &base {
             let kind = if is_byte(text) { BYTE } else { TEXT };
             words.put(*id, text.to_string(), kind, ADDED_SCORE);
@@ -392,14 +423,18 @@ impl Source<'_> {
         let (count, base) = words_in(tokenizer)?;
         let added = self.added(tokenizer, &base);
         let size = self.settings.config.whole("vocab_size").unwrap_or(count);
-        let last = added.iter().map(|added| added.id + 1).max().unwrap_or(0);
+        let last = added
+            .iter()
+            .map(|added| added.id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         if count.max(last) > size {
             return Err(Error::format(format!(
                 "the vocabulary has {} tokens, and config.json has room for {size}",
                 count.max(last)
             )));
         }
-        let mut words = Vocabulary::unused(size);
+        let mut words = self.unused(size)?;
         let has_bytes = self.settings.family.kind == Kind::Nemotron;
         for (text, id) in &base {
             let kind = if has_bytes && is_byte(text) {

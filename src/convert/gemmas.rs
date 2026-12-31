@@ -7,6 +7,7 @@
 use std::f32::consts::SQRT_2;
 use std::f64::consts::FRAC_2_SQRT_PI;
 
+use super::config::few;
 use super::family::Kind;
 use super::settings::{Settings, Told};
 use crate::error::{Error, Result};
@@ -159,7 +160,8 @@ impl Settings {
     /// The width of a head in the layers of a Gemma 4 that see everything.
     pub fn head_of_full(&self) -> Result<usize> {
         let head = self.of_full("global_head_dim", "head_dim");
-        head.ok_or_else(|| Error::format("config.json does not say global_head_dim"))
+        let missing = || Error::format("config.json does not say global_head_dim");
+        few(head.ok_or_else(missing)?, "values in a head")
     }
 
     /// A setting of the layers that see everything. It is under `key`, or in a list with

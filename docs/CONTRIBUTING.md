@@ -123,6 +123,7 @@ SmaLLM/
 │   │   ├── yaml.rs          reads the settings at the top of a model card
 │   │   ├── facts.rs         the new file's metadata
 │   │   ├── samples.rs       small models that the tests convert
+│   │   ├── damaged.rs       the same with something in them changed by chance
 │   │   └── tests.rs         whole files against llama.cpp's
 │   ├── quantize/            writes models with fewer bits for each weight
 │   │   ├── mod.rs           a new file: what becomes of each tensor, and the writing

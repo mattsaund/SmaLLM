@@ -4,6 +4,7 @@
 //! and Nemotron-H have one kind of them, Qwen3-Next and Qwen3.5 have another one. This
 //! has their settings, and what becomes of their tensors beyond a new name.
 
+use super::config::few;
 use super::family::Kind;
 use super::rows::{Change, Rows};
 use super::settings::{Settings, Told};
@@ -417,6 +418,7 @@ impl Settings {
                 size("linear_value_head_dim")?,
             ],
         };
+        few(heads.keys[0].max(heads.values[0]), "heads")?;
         let [keys, values] = [heads.keys, heads.values];
         if [keys, values].concat().contains(&0) || values[0] % keys[0] != 0 {
             return Err(Error::format(format!(
@@ -477,7 +479,7 @@ impl Settings {
             .strip_prefix("layers.")
             .and_then(|rest| rest.split_once('.'))
         {
-            let layer = self.layers + layer.parse::<usize>().ok()?;
+            let layer = self.layers.checked_add(layer.parse().ok()?)?;
             return Some(format!("model.layers.{layer}.{place}"));
         }
         let (place, ending) = name.split_once('.')?;
@@ -513,17 +515,17 @@ impl Settings {
             "in_proj_a.weight" | "in_proj_b.weight" | "A_log" | "dt_proj.bias" => (0, 1),
             _ => return Ok(None),
         };
-        let places = heads.places(before, width);
+        let count = before + heads.values[0] * width;
         let cols = shape.last().copied().unwrap_or(1);
-        let is_by_value = shape.len() == 1 || place == "out_proj.weight";
+        let is_by_value = shape.len() < 2 || place == "out_proj.weight";
         let changing = if is_by_value { cols } else { shape[0] };
-        if changing != places.len() {
+        if changing != count {
             return Err(Error::format(format!(
-                "tensor linear_attn.{place} has the shape {shape:?}, and {} values were \
-                 expected for its heads",
-                places.len()
+                "tensor linear_attn.{place} has the shape {shape:?}, and {count} values were \
+                 expected for its heads"
             )));
         }
+        let places = heads.places(before, width);
         Ok(Some(if is_by_value {
             let rows = shape.iter().rev().skip(1).product();
             let places = places.into_iter().map(|place| place as u32).collect();

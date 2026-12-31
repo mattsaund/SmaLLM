@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use super::read_json;
+use super::{inside, read_json};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
 use crate::json::Json;
@@ -98,7 +98,10 @@ impl Weights {
     pub fn open(folder: &Path) -> Result<Weights> {
         let listed = listed(folder)?;
         let parts: BTreeSet<PathBuf> = match &listed {
-            Some(listed) => listed.iter().map(|(_, part)| folder.join(part)).collect(),
+            Some(listed) => {
+                let parts = listed.iter().map(|(_, part)| inside(folder, part));
+                parts.collect::<Result<_>>()?
+            }
             None => unlisted(folder)?,
         };
         if parts.is_empty() {
@@ -289,7 +292,9 @@ fn table(file: &[u8], start: usize) -> Result<Vec<Weight>> {
         let size = shape
             .iter()
             .try_fold(number.size(), |size, dim| size.checked_mul(*dim));
-        if from > to || to > start + file.len() - data || size != Some(to - from) {
+        // One without any values could have any number of rows.
+        let is_long = shape.iter().any(|dim| *dim > file.len());
+        if from > to || to > start + file.len() - data || size != Some(to - from) || is_long {
             return Err(wrong());
         }
         Ok(Weight {
