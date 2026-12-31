@@ -312,11 +312,15 @@ fn parse_source(arg: &str) -> Result<Source, String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
+    // What is downloaded is noted in a file of lines.
+    let is_tag = |tag: &String| !tag.contains(char::is_control);
     match repo.split_once('/') {
-        Some((user, name)) if is_name(user) && is_name(name) => Ok(Source::Repo {
-            repo: repo.to_string(),
-            tag,
-        }),
+        Some((user, name)) if is_name(user) && is_name(name) && tag.iter().all(is_tag) => {
+            Ok(Source::Repo {
+                repo: repo.to_string(),
+                tag,
+            })
+        }
         _ => Err(format!(
             "'{arg}' is not a repository like user/name, nor a URL"
         )),
@@ -1470,7 +1474,8 @@ mod tests {
             ))
         );
         for bad in [
-            "model", "a/b/c", "/b", "a/", "a b/c", "../etc", "a/..", "a/b;rm",
+            "model", "a/b/c", "/b", "a/", "a b/c", "../etc", "a/..", "a/b;rm", "a/b:c\td",
+            "a/b:c\n",
         ] {
             assert!(parse_source(bad).is_err(), "{bad}");
         }
