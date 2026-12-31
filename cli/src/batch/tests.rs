@@ -260,11 +260,12 @@ fn a_damaged_result_is_made_again_and_no_other() {
         slowly(line);
         let mut middle = middle.lock().unwrap();
         if line.number >= 40 && middle.is_none() {
-            // The results first, so that the journal knows all of them. They are in the
-            // order of the requests, so a slow one may hold up many others.
-            let results = read(&plan.results);
-            if starts(&results).len() > 25 {
-                *middle = Some((results, std::fs::read(&journal).ok()));
+            // The results are in the order of the requests, so a slow one may hold up many
+            // others. Each is in its file a moment before the journal says so.
+            let (results, kept) = (read(&plan.results), read(&journal));
+            let noted = String::from_utf8_lossy(&kept).matches("{\"done\":").count();
+            if starts(&results).len() > 25 && noted >= starts(&results).len() {
+                *middle = Some((results, Some(kept)));
             }
         }
     };
