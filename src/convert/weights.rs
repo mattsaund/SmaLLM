@@ -154,7 +154,7 @@ impl Weights {
     pub fn read(&self, index: usize, first: usize, step: usize, out: &mut [f32]) {
         let weight = &self.list[index];
         let size = weight.number.size();
-        let bytes = &self.map.as_slice()[weight.place.clone()];
+        let bytes = self.bytes(index);
         if step == 1 {
             let bytes = &bytes[first * size..][..out.len() * size];
             return weight.number.read(bytes, out);
@@ -165,10 +165,15 @@ impl Weights {
         }
     }
 
+    /// The bytes of the tensor with the number `index`, as they are.
+    pub fn bytes(&self, index: usize) -> &[u8] {
+        &self.map.as_slice()[self.list[index].place.clone()]
+    }
+
     /// Whether all values of a tensor are zero.
     pub fn is_zero(&self, index: usize) -> bool {
         let weight = &self.list[index];
-        let bytes = &self.map.as_slice()[weight.place.clone()];
+        let bytes = self.bytes(index);
         let mut value = [0.0];
         bytes.chunks_exact(weight.number.size()).all(|bytes| {
             weight.number.read(bytes, &mut value);
@@ -178,9 +183,8 @@ impl Weights {
 
     /// Whether two tensors have the same shape and the same numbers.
     pub fn are_equal(&self, one: usize, other: usize) -> bool {
-        let [one, other] = [one, other].map(|index| &self.list[index]);
-        let bytes = |weight: &Weight| &self.map.as_slice()[weight.place.clone()];
-        one.shape == other.shape && one.number == other.number && bytes(one) == bytes(other)
+        let is_like = |a: &Weight, b: &Weight| a.shape == b.shape && a.number == b.number;
+        is_like(&self.list[one], &self.list[other]) && self.bytes(one) == self.bytes(other)
     }
 
     /// The first tensor with this name.

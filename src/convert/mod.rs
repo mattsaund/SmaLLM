@@ -12,10 +12,15 @@
 //! | `config.rs` | Reads `config.json`. |
 //! | `settings.rs` | What a GGUF file says about how to run a model. |
 //! | `rope.rs` | The part of that on how a model tells positions apart. |
+//! | `gemmas.rs` | The same for every Gemma. |
+//! | `experts.rs` | GLM-4.5 and DeepSeek, whose layers are made of experts. |
 //! | `hybrids.rs` | Models with recurrent layers: Mamba, Falcon-H1, Granite 4, Qwen3.5. |
+//! | `older.rs` | GPT-2, GPT-NeoX, StableLM, and Phi 1 and 2. |
 //! | `weights.rs` | Reads the weights. |
 //! | `names.rs` | What a tensor is called in a GGUF file. |
 //! | `tensors.rs` | The tensors of the new file, and what they are made of. |
+//! | `apart.rs` | Those that are taken apart or turned. |
+//! | `packed.rs` | The experts of gpt-oss, whose weights have 4 bits already. |
 //! | `rows.rs` | Where the rows of a tensor are, and what is done to their values. |
 //! | `vocab.rs` | The vocabulary: its tokens, and how text becomes tokens. |
 //! | `special.rs` | The tokens with a purpose, such as the one that ends a text. |
@@ -26,12 +31,17 @@
 //! | `facts.rs` | The metadata of the new file. |
 
 mod about;
+mod apart;
 mod checks;
 mod config;
+mod experts;
 mod facts;
 mod family;
+mod gemmas;
 mod hybrids;
 mod names;
+mod older;
+mod packed;
 mod pieces;
 mod rope;
 mod rows;
@@ -42,6 +52,8 @@ mod vocab;
 mod weights;
 mod yaml;
 
+#[cfg(test)]
+mod samples;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +93,7 @@ pub struct Conversion {
     facts: Facts,
     about: About,
     mix: Mix,
+    is_whole: bool,
 }
 
 impl Conversion {
@@ -102,7 +115,7 @@ impl Conversion {
             (Some(mix), own) => (mix, own.unwrap_or(TensorType::F32)),
         };
         let tokens = match settings.family.kind {
-            Kind::Gemma3 => vocab::rows_of_gemma3(&settings, folder)?,
+            Kind::Gemma3 | Kind::Gemma4 => vocab::rows_of_gemma3(&settings, folder)?,
             _ => usize::MAX,
         };
         let mut facts = Facts::default();
@@ -110,6 +123,14 @@ impl Conversion {
         tensors::tell_curves(&settings, &weights, &mut facts)?;
         let made = settings.made(&mut facts)?;
         let parts = Parts::list(&settings, &weights, ty, tokens, made)?;
+        let is_whole = matches!(mix, Mix::F32 | Mix::F16 | Mix::Bf16);
+        // What has 4 bits already stays so, and then this is what the file is called.
+        let has_packed = parts.iter().any(|part| part.ty == TensorType::Mxfp4);
+        let mix = if has_packed && is_whole {
+            Mix::Mxfp4Moe
+        } else {
+            mix
+        };
         let about = About::read(folder, options.name.as_deref(), count(&parts));
         facts.set("general.type", "model");
         about.tell(&mut facts);
@@ -128,6 +149,7 @@ impl Conversion {
             facts,
             about,
             mix,
+            is_whole,
         })
     }
 
@@ -139,6 +161,12 @@ impl Conversion {
     /// The type of the new file.
     pub fn mix(&self) -> Mix {
         self.mix
+    }
+
+    /// Whether the new file has this type as [`write`](Self::write) makes it. Otherwise
+    /// it has to be quantized for that.
+    pub fn is_whole(&self) -> bool {
+        self.is_whole
     }
 
     /// The usual name for the new file.
@@ -221,6 +249,10 @@ impl Conversion {
 impl ReadRows for Conversion {
     fn read_row(&self, tensor: usize, row: usize, out: &mut [f32]) {
         self.parts[tensor].read(&self.weights, row, out);
+    }
+
+    fn read_packed(&self, tensor: usize, row: usize, out: &mut [u8]) -> bool {
+        self.parts[tensor].read_packed(&self.weights, row, out)
     }
 }
 

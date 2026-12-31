@@ -43,6 +43,22 @@ pub enum Kind {
     Mamba,
     Mamba2,
     FalconH1,
+    Gemma3n,
+    Gemma4,
+    Lfm3,
+    GptOss,
+    /// GLM-4.5 and those like it.
+    GlmExperts,
+    /// The first one with experts.
+    DeepSeek,
+    /// Those after it, which keep a short vector in place of keys and values.
+    DeepSeek2,
+    Nemotron,
+    /// The later ones, with recurrent layers.
+    NemotronH,
+    StableLm,
+    GptNeoX,
+    Gpt2,
 }
 
 impl Kind {
@@ -53,10 +69,15 @@ impl Kind {
             self,
             Kind::Gemma2
                 | Kind::Gemma3
+                | Kind::Gemma3n
+                | Kind::Gemma4
                 | Kind::Olmo2
                 | Kind::SeedOss
                 | Kind::Exaone4
                 | Kind::QwenLinear
+                | Kind::GlmExperts
+                | Kind::GptOss
+                | Kind::NemotronH
         )
     }
 
@@ -71,6 +92,8 @@ impl Kind {
                 | Kind::GraniteHybrid
                 | Kind::Olmo
                 | Kind::MiniCpm
+                | Kind::DeepSeek
+                | Kind::NemotronH
         )
     }
 
@@ -78,7 +101,7 @@ impl Kind {
     pub fn has_norms_less_one(self) -> bool {
         matches!(
             self,
-            Kind::Gemma | Kind::Gemma2 | Kind::Gemma3 | Kind::QwenLinear
+            Kind::Gemma | Kind::Gemma2 | Kind::Gemma3 | Kind::QwenLinear | Kind::Nemotron
         )
     }
 }
@@ -96,7 +119,7 @@ pub struct Family {
 
 /// Every family. llama.cpp's converter reads the settings of some as they are, without
 /// what the library takes for missing ones. Those have no defaults here either.
-pub const FAMILIES: [Family; 47] = [
+pub const FAMILIES: [Family; 65] = [
     Family {
         classes: &["LlamaForCausalLM", "LLaMAForCausalLM"],
         name: "llama",
@@ -450,6 +473,152 @@ pub const FAMILIES: [Family; 47] = [
         name: "falcon-h1",
         kind: Kind::FalconH1,
         defaults: "",
+    },
+    Family {
+        classes: &["Gemma3nForConditionalGeneration", "Gemma3nForCausalLM"],
+        name: "gemma3n",
+        kind: Kind::Gemma3n,
+        // One layer in five sees everything, if nothing is said about them.
+        defaults: "vocab_size=262400 hidden_size=2048 intermediate_size=16384 \
+                   num_hidden_layers=35 num_attention_heads=8 num_key_value_heads=2 \
+                   head_dim=256 max_position_embeddings=32768 rms_norm_eps=1e-6 \
+                   rope_theta=1000000.0 rope_local_base_freq=10000.0 sliding_window=512 \
+                   sliding_window_pattern=5 final_logit_softcapping=30.0 \
+                   hidden_size_per_layer_input=256 num_kv_shared_layers=15 \
+                   altup_active_idx=0 altup_num_inputs=4",
+    },
+    Family {
+        classes: &["Gemma4ForConditionalGeneration", "Gemma4ForCausalLM"],
+        name: "gemma4",
+        kind: Kind::Gemma4,
+        defaults: "",
+    },
+    Family {
+        classes: &[
+            "Lfm3ForCausalLM",
+            "Lfm3VlForConditionalGeneration",
+            "Lfm3OmniForConditionalGeneration",
+        ],
+        name: "lfm3",
+        kind: Kind::Lfm3,
+        defaults: "",
+    },
+    Family {
+        classes: &["GptOssForCausalLM"],
+        name: "gpt-oss",
+        kind: Kind::GptOss,
+        defaults: "vocab_size=201088 num_key_value_heads=8 max_position_embeddings=131072 \
+                   rms_norm_eps=1e-5 rope_theta=150000.0 head_dim=64 sliding_window=128 \
+                   num_experts_per_tok=4 num_local_experts=128 \
+                   rope_scaling={\"rope_type\":\"yarn\",\"factor\":32.0,\"beta_fast\":32.0,\
+                   \"beta_slow\":1.0,\"truncate\":false,\"original_max_position_embeddings\":4096}",
+    },
+    Family {
+        classes: &["Glm4MoeForCausalLM"],
+        name: "glm4moe",
+        kind: Kind::GlmExperts,
+        defaults: "vocab_size=151552 num_key_value_heads=8 max_position_embeddings=131072 \
+                   rms_norm_eps=1e-5 rope_theta=10000.0 partial_rotary_factor=0.5 \
+                   moe_intermediate_size=1408 num_experts_per_tok=8 n_group=1 topk_group=1 \
+                   n_shared_experts=1 n_routed_experts=128 routed_scaling_factor=1.0 \
+                   first_k_dense_replace=1 norm_topk_prob=true",
+    },
+    Family {
+        classes: &["Glm4vMoeForConditionalGeneration"],
+        name: "glm4moe",
+        kind: Kind::GlmExperts,
+        defaults: "vocab_size=151424 num_key_value_heads=8 max_position_embeddings=65536 \
+                   rms_norm_eps=1e-5 rope_theta=10000.0 partial_rotary_factor=0.5 \
+                   moe_intermediate_size=1408 num_experts_per_tok=8 n_group=1 topk_group=1 \
+                   n_shared_experts=1 n_routed_experts=128 routed_scaling_factor=1.0 \
+                   first_k_dense_replace=1 norm_topk_prob=true",
+    },
+    Family {
+        classes: &["SolarOpenForCausalLM"],
+        name: "glm4moe",
+        kind: Kind::GlmExperts,
+        defaults: "",
+    },
+    Family {
+        classes: &["DeepseekForCausalLM"],
+        name: "deepseek",
+        kind: Kind::DeepSeek,
+        defaults: "",
+    },
+    Family {
+        classes: &["DeepseekV2ForCausalLM"],
+        name: "deepseek2",
+        kind: Kind::DeepSeek2,
+        defaults: "vocab_size=32000 max_position_embeddings=2048 rms_norm_eps=1e-6 \
+                   rope_theta=10000.0 first_k_dense_replace=0 kv_lora_rank=512 \
+                   q_lora_rank=1536 qk_rope_head_dim=64 qk_nope_head_dim=128 v_head_dim=128 \
+                   head_dim=64 moe_intermediate_size=1407 n_routed_experts=64 \
+                   n_shared_experts=2 routed_scaling_factor=1.0 norm_topk_prob=false",
+    },
+    Family {
+        classes: &["DeepseekV3ForCausalLM"],
+        name: "deepseek2",
+        kind: Kind::DeepSeek2,
+        defaults: "vocab_size=129280 max_position_embeddings=4096 rms_norm_eps=1e-6 \
+                   rope_theta=10000.0 first_k_dense_replace=3 kv_lora_rank=512 \
+                   q_lora_rank=1536 qk_rope_head_dim=64 qk_nope_head_dim=128 v_head_dim=128 \
+                   head_dim=64 moe_intermediate_size=2048 n_routed_experts=256 \
+                   n_shared_experts=1 routed_scaling_factor=2.5 norm_topk_prob=true \
+                   n_group=8 topk_group=4 num_experts_per_tok=8",
+    },
+    Family {
+        // GLM-4.7-Flash.
+        classes: &["Glm4MoeLiteForCausalLM"],
+        name: "deepseek2",
+        kind: Kind::DeepSeek2,
+        defaults: "rms_norm_eps=1e-6",
+    },
+    Family {
+        classes: &["YoutuForCausalLM", "YoutuVLForConditionalGeneration"],
+        name: "deepseek2",
+        kind: Kind::DeepSeek2,
+        defaults: "rms_norm_eps=1e-6",
+    },
+    Family {
+        classes: &["NemotronForCausalLM"],
+        name: "nemotron",
+        kind: Kind::Nemotron,
+        defaults: "vocab_size=256000 max_position_embeddings=4096 norm_eps=1e-5 \
+                   rope_theta=10000.0 partial_rotary_factor=0.5",
+    },
+    Family {
+        classes: &["NemotronHForCausalLM"],
+        name: "nemotron_h",
+        kind: Kind::NemotronH,
+        defaults: "",
+    },
+    Family {
+        classes: &["StableLmForCausalLM"],
+        name: "stablelm",
+        kind: Kind::StableLm,
+        defaults: "vocab_size=50304 num_key_value_heads=32 max_position_embeddings=4096 \
+                   layer_norm_eps=1e-5 rope_theta=10000.0 partial_rotary_factor=0.25 \
+                   use_parallel_residual=false",
+    },
+    Family {
+        // The same before Hugging Face's library knew it.
+        classes: &["StableLMEpochForCausalLM"],
+        name: "stablelm",
+        kind: Kind::StableLm,
+        defaults: "",
+    },
+    Family {
+        classes: &["GPTNeoXForCausalLM"],
+        name: "gptneox",
+        kind: Kind::GptNeoX,
+        defaults: "vocab_size=50432 max_position_embeddings=2048 layer_norm_eps=1e-5 \
+                   rotary_pct=0.25 use_parallel_residual=true hidden_act=\"gelu\"",
+    },
+    Family {
+        classes: &["GPT2LMHeadModel"],
+        name: "gpt2",
+        kind: Kind::Gpt2,
+        defaults: "vocab_size=50257 layer_norm_epsilon=1e-5",
     },
 ];
 

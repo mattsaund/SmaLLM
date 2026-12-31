@@ -50,9 +50,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **`smallm convert` makes a GGUF file of a model as Hugging Face has them**, a folder
   with `.safetensors` files. It is the file that llama.cpp's `convert_hf_to_gguf.py`
   writes, to the byte, without Python: Qwen3 0.6B takes a Raspberry Pi 5 2 seconds in
-  place of 16. With a type such as Q4_K_M it is quantized in the same step. It knows 47
-  families, among them Llama, Mistral, Qwen 2 to 3.6, Gemma 1 to 3, Phi, Granite, OLMo,
-  LFM2, GLM-4, Cohere, EXAONE, ERNIE 4.5, Hunyuan, MiniCPM, Mamba and Falcon-H1.
+  place of 16. With a type such as Q4_K_M it is quantized in the same step. It knows 65
+  families, among them Llama, Mistral, Qwen 2 to 3.6, Gemma 1 to 4, gpt-oss, GLM-4 to
+  4.7, DeepSeek 1 and 2, Phi, Granite, OLMo, LFM2 and 3, Cohere, EXAONE, ERNIE 4.5,
+  Hunyuan, MiniCPM, Nemotron, Mamba and Falcon-H1.
 - **`smallm quantize` writes a model with fewer bits for each weight.** It has all 36
   types of llama.cpp's `llama-quantize`, takes the same options and an importance
   matrix, and writes the same files, to the byte. Weights go through in pieces, so a

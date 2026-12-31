@@ -389,6 +389,56 @@ fn template_of(folder: &Path, config: &Config) -> Result<Option<Json>> {
     Ok(config.get("chat_template").cloned())
 }
 
+/// Writes down with what words an LFM3 is asked to write or to speak a text, if the one
+/// in `folder` hears and speaks. Its own files only have those for a conversation.
+pub fn tell_spoken(folder: &Path, facts: &mut Facts) -> Result<()> {
+    /// What it speaks. A request may name a language by its code or in English.
+    const LANGUAGES: &str = concat!(
+        r#"{"ar": "Arabic", "da": "Danish", "de": "German", "el": "Greek", "#,
+        r#""en": "American English", "en-us": "American English", "#,
+        r#""en-gb": "British English", "fi": "Finnish", "fr": "French", "#,
+        r#""he": "Hebrew", "it": "Italian", "ja": "Japanese", "ko": "Korean", "#,
+        r#""nl": "Dutch", "pl": "Polish", "pt": "Portuguese", "es": "Spanish", "#,
+        r#""sv": "Swedish", "tr": "Turkish", "zh": "Chinese"}"#,
+    );
+    const WRITE: &str = concat!(
+        "{{- bos_token -}}",
+        r"{{- '<|im_start|>system\nPerform live ASR.<|im_end|>\n' -}}",
+        r"{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}",
+    );
+    const SPEAK: &str = concat!(
+        "{%- set code = (language | lower) if language is defined and language else 'en' -%}",
+        "{%- set lang = names[code] if code in names else language -%}",
+        "{%- set v = (voice | lower) if voice is defined and voice and (voice | lower) in \
+         ['female', 'male'] else 'female' -%}",
+        "{{- bos_token -}}",
+        r"{{- '<|im_start|>system\nPerform TTS in ' + lang + ' using a ' + v + ",
+        r"' voice.<|im_end|>\n' -}}",
+        r"{{- '<|im_start|>user\n' + messages[0]['content'] + '<|im_end|>\n' -}}",
+        r"{{- '<|im_start|>assistant\n",
+    );
+    let config = read_json(&folder.join("config.json"))?;
+    // LFM3-Omni begins each of its turns with an empty thought.
+    let (writes, thought) = match config.get("model_type").and_then(Json::as_str) {
+        Some("lfm3_audio") => (true, ""),
+        Some("lfm3_omni") => (false, "<think></think>"),
+        _ => return Ok(()),
+    };
+    let speak = format!("{{%- set names = {LANGUAGES} -%}}{SPEAK}{thought}<|audio_start|>' -}}}}");
+    let named = |name: &str, template: &str| {
+        Json::object([
+            ("name", Json::string(name)),
+            ("template", Json::string(template)),
+        ])
+    };
+    let mut templates = vec![named("tts", &speak)];
+    if writes {
+        templates.insert(0, named("asr", WRITE));
+    }
+    tell_templates(&templates, facts);
+    Ok(())
+}
+
 /// Writes down several templates by their names. The one called `default` is the usual
 /// one.
 fn tell_templates(templates: &[Json], facts: &mut Facts) {

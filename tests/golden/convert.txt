@@ -1,5 +1,5 @@
 # Checksums (XXH64) of the files that llama.cpp's convert_hf_to_gguf.py makes of the
-# models of src/convert/tests.rs. That file says how they are made.
+# models in src/convert/samples.rs. src/convert/tests.rs says how to write it.
 Tiny-Llama-3B-Instruct-v0.2 auto 61002567f66348ed
 Tiny-Llama-3B-Instruct-v0.2 f32 cee24f546c268fb1
 Tiny-Llama-3B-Instruct-v0.2 f16 61002567f66348ed
@@ -58,3 +58,22 @@ MiniCPM4-tiny auto 7e490466fd9f9227
 mamba-tiny-hf auto 21fe3a4938def687
 mamba2-tiny auto cf1a1cb28425751a
 Falcon-H1-tiny-Instruct auto 488b2a743335d3c0
+gemma-3n-tiny-it auto 4ed9ad14fc85a741
+gemma-4-tiny-it auto 194327c109f1576e
+gemma-4-tiny-A1B-it auto b9ca2c77ef04d73a
+LFM3-tiny auto 7a3de868ac8bceca
+LFM3-Omni-tiny auto 3d049379b57f7211
+gpt-oss-tiny auto 7da927164e3bfd9a
+gpt-oss-tiny-BF16 auto a696e86f74d0935a
+GLM-4.5-tiny auto fdd45d1be90f6922
+Solar-Open-tiny auto 2a3627aa39427dbc
+deepseek-moe-tiny-chat auto 3f7931ef717a21b9
+DeepSeek-V2-tiny auto e7f789f55b6d849c
+GLM-4.7-tiny-Flash auto 94012ecf1380d709
+Youtu-LLM-tiny auto 02c76c3d8781daf8
+Nemotron-tiny-Instruct auto 26ef1f5d8794daa1
+Nemotron-H-tiny auto 2ffafd9dc97f6c41
+Nemotron-3-tiny-A1B auto cf23bf83516c881b
+stablelm-2-tiny auto f39706396c78a14d
+pythia-tiny auto bf9a095ddb2095ce
+gpt2-tiny auto 3fa17d25a335c1dd

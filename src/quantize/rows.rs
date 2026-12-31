@@ -28,6 +28,12 @@ pub(crate) trait ReadRows: Sync {
     fn bytes(&self, _tensor: usize) -> Option<&[u8]> {
         None
     }
+
+    /// Reads a row as it is in a GGUF file, if its weights are packed already. Returns
+    /// whether they are.
+    fn read_packed(&self, _tensor: usize, _row: usize, _out: &mut [u8]) -> bool {
+        false
+    }
 }
 
 impl ReadRows for Gguf {
@@ -168,6 +174,9 @@ impl Rows<'_> {
         let (mut all, mut wrong) = (0.0, 0.0);
         for (at, packed) in packed.chunks_exact_mut(row_bytes).enumerate() {
             let at = first + at;
+            if self.is_exact && self.weights.read_packed(self.tensor, at, packed) {
+                continue;
+            }
             self.weights.read_row(self.tensor, at, &mut row);
             if self.is_exact {
                 encode(&row, None, packed);

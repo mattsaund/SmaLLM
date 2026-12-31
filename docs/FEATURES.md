@@ -491,10 +491,14 @@ These families can be converted, and models that were trained further from one o
 - Mistral, Mixtral, Ministral 3
 - Qwen 1.5, 2, 2.5, 3, 3-Next, 3.5 and 3.6, with and without experts, and Qwen2-VL,
   Qwen2.5-VL and Qwen3-VL
-- Gemma 1 to 3, Phi 2 to 4, OLMo 1 to 3 and OLMoE, GLM-4, Cohere's Command R and R7B
-- Granite 3 and 4, LFM2 and LFM2.5 with and without experts, SmolVLM
+- Gemma 1 to 4 and 3n, Phi 2 to 4, OLMo 1 to 3 and OLMoE, Cohere's Command R and R7B
+- gpt-oss, whose 4-bit weights are taken as they are
+- GLM-4 to 4.7, Solar Open, Youtu, DeepSeek 1 and 2, and 3 if its weights have 16 bits
+- Granite 3 and 4, LFM2 and LFM2.5 with and without experts, LFM3, SmolVLM
 - EXAONE 3 to 4, ERNIE 4.5 with and without experts, Hunyuan, MiniCPM 1, 2 and 4
+- Nemotron, Nemotron-H and Nemotron 3 with and without experts
 - Mamba 1 and 2, Falcon Mamba, Falcon-H1, Bamba
+- StableLM, GPT-NeoX such as Pythia, GPT-2
 
 The part of a model that sees or hears is left out. A vocabulary that nobody has a name
 for is recognized by the expressions in its `tokenizer.json`, and `--pre` names its kind

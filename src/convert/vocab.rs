@@ -15,7 +15,7 @@ use super::facts::Facts;
 use super::family::Kind;
 use super::pieces;
 use super::settings::Settings;
-use super::special::{Special, USUAL};
+use super::special::{Special, USUAL, tell_spoken};
 use super::{read_json, read_text};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
@@ -40,6 +40,18 @@ const MORE: &str = "HTTPServer camelCase snake_case __init__ x1y22z333 1234567 1
     \u{4f60}\u{597d}\u{ff0c}\u{4e16}\u{754c}\u{3002}\u{304b}\u{306a}\u{30ab}\u{30ca} \u{d55c}\u{ad6d} \
     \u{e20}\u{e32}\u{e29}\u{e32}\r\n\r\n  };\n\n\t#include <a>\n\u{a0}\u{3000}IT'S it's we'LL \
     \u{2019}s \u{2014}\u{2014} \u{20ac}5 \u{bd} \u{2160}\u{2161} a\u{200b}b";
+
+/// The tokens of a Gemma 4 that are shown, though they have a purpose. Whoever reads its
+/// answers has to see where a thought or a call begins.
+const SHOWN: [&str; 7] = [
+    "<|channel>",
+    "<channel|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "<|\"|>",
+];
 
 /// What SentencePiece writes in place of a space.
 const SPACE: &str = "\u{2581}";
@@ -103,9 +115,20 @@ pub fn tell(
             source.tell_pieces(facts)?;
             facts.set("tokenizer.ggml.add_space_prefix", false);
         }
-        Kind::Gemma3 if has_pieces => {
+        Kind::Gemma3 | Kind::Gemma3n if has_pieces => {
             source.tell_pieces(facts)?;
             facts.set("tokenizer.ggml.add_space_prefix", false);
+        }
+        Kind::Gemma4 => {
+            source.tell_paired_pieces(facts)?;
+            facts.set("tokenizer.ggml.add_space_prefix", false);
+            facts.set("tokenizer.ggml.add_bos_token", true);
+        }
+        Kind::DeepSeek if has_pieces => source.tell_pieces(facts)?,
+        Kind::Nemotron if has_pieces => {
+            source.tell_pieces(facts)?;
+            facts.set("tokenizer.ggml.padding_token_id", 0u32);
+            facts.set("tokenizer.ggml.unknown_token_id", 1u32);
         }
         Kind::Phi3 | Kind::PhiExperts
             if config.get("tokenizer_class").and_then(Json::as_str) != Some("GPT2Tokenizer") =>
@@ -129,6 +152,10 @@ pub fn tell(
             if let Some(end) = first_of_ends(folder)? {
                 facts.set("tokenizer.ggml.eot_token_id", end);
             }
+        }
+        Kind::Lfm3 => {
+            source.tell_words(facts)?;
+            tell_spoken(folder, facts)?;
         }
         _ => source.tell_words(facts)?,
     }
@@ -165,16 +192,31 @@ pub fn rows_of_gemma3(settings: &Settings, folder: &Path) -> Result<usize> {
 
 /// The numbers of two tokens in the `tokenizer.json` of the model in `folder`.
 pub fn ids_of(folder: &Path, texts: [&str; 2]) -> Result<[usize; 2]> {
-    let tokenizer = read_json(&folder.join("tokenizer.json"))?;
-    let (_, mut words) = words_in(&tokenizer)?;
-    let added = added_in(&tokenizer);
+    ids_in(&read_json(&folder.join("tokenizer.json"))?, texts)
+}
+
+/// The numbers of these tokens in a `tokenizer.json`.
+fn ids_in<const N: usize>(tokenizer: &Json, texts: [&str; N]) -> Result<[usize; N]> {
+    let (_, mut words) = words_in(tokenizer)?;
+    let added = added_in(tokenizer);
     words.extend(added.iter().map(|added| (&added.text[..], added.id)));
-    match texts.map(|text| words.get(text).copied()) {
-        [Some(first), Some(second)] => Ok([first, second]),
-        _ => Err(Error::format(format!(
-            "tokenizer.json does not have the tokens {texts:?}"
+    let missing = texts.iter().find(|text| !words.contains_key(**text));
+    match missing {
+        None => Ok(texts.map(|text| words[text])),
+        Some(missing) => Err(Error::format(format!(
+            "tokenizer.json does not have the token {missing}"
         ))),
     }
+}
+
+/// Whether the text of a token stands for a single byte.
+fn is_byte(text: &str) -> bool {
+    let digits = text
+        .strip_prefix("<0x")
+        .and_then(|rest| rest.strip_suffix('>'));
+    digits.is_some_and(|digits| {
+        digits.len() == 2 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+    })
 }
 
 /// Whether a `tokenizer.json` was made of a `tokenizer.model` like that of Llama 2.
@@ -276,8 +318,7 @@ impl Source<'_> {
         let size = self.settings.config.whole("vocab_size").unwrap_or(0);
         let mut words = Vocabulary::unused(size.max(count).max(last));
         for (text, id) in &base {
-            let is_byte = text.len() == 6 && text.starts_with("<0x") && text.ends_with('>');
-            let kind = if is_byte { BYTE } else { TEXT };
+            let kind = if is_byte(text) { BYTE } else { TEXT };
             words.put(*id, text.to_string(), kind, 0.0);
         }
         for (rank, [left, right]) in merges_in(tokenizer)?.into_iter().enumerate().rev() {
@@ -301,14 +342,46 @@ impl Source<'_> {
         self.tell_special(Some(words.texts.len()), facts)
     }
 
-    /// Writes down the BPE vocabulary in `tokenizer.json`.
-    fn tell_words(&self, facts: &mut Facts) -> Result<()> {
-        let Some(tokenizer) = self.tokenizer else {
-            return Err(Error::invalid(format!(
+    /// Writes down the vocabulary of a Gemma 4. It has the tokens of SentencePiece, and
+    /// joins pairs of them in the order of a list. GGUF files have that list as well, and
+    /// the scores mean nothing.
+    fn tell_paired_pieces(&self, facts: &mut Facts) -> Result<()> {
+        let tokenizer = self.tokenizer()?;
+        let (count, base) = words_in(tokenizer)?;
+        let added = added_in(tokenizer);
+        let last = added.iter().map(|added| added.id + 1).max().unwrap_or(0);
+        let mut words = Vocabulary::unused(count.max(last));
+        for (text, id) in &base {
+            let kind = if is_byte(text) { BYTE } else { TEXT };
+            words.put(*id, text.to_string(), kind, ADDED_SCORE);
+        }
+        for added in added {
+            let kind = match &added.text[..] {
+                text if SHOWN.contains(&text) => ADDED,
+                _ if added.is_special => CONTROL,
+                _ if added.id < count => TEXT,
+                _ => ADDED,
+            };
+            words.put(added.id, added.text, kind, ADDED_SCORE);
+        }
+        words.tell("gemma4", "", facts);
+        facts.set("tokenizer.ggml.merges", &pairs_in(tokenizer)?[..]);
+        self.tell_special(None, facts)
+    }
+
+    /// `tokenizer.json`, for a vocabulary that is nowhere else.
+    fn tokenizer(&self) -> Result<&Json> {
+        self.tokenizer.ok_or_else(|| {
+            Error::invalid(format!(
                 "{} has no tokenizer.json, which has the vocabulary",
                 self.folder.display()
-            )));
-        };
+            ))
+        })
+    }
+
+    /// Writes down the BPE vocabulary in `tokenizer.json`.
+    fn tell_words(&self, facts: &mut Facts) -> Result<()> {
+        let tokenizer = self.tokenizer()?;
         let kind = tokenizer.get("model").and_then(|model| model.get("type"));
         if kind.is_some_and(|kind| kind.as_str() != Some("BPE")) {
             return Err(Error::unsupported(format!(
@@ -327,8 +400,14 @@ impl Source<'_> {
             )));
         }
         let mut words = Vocabulary::unused(size);
+        let has_bytes = self.settings.family.kind == Kind::Nemotron;
         for (text, id) in &base {
-            words.put(*id, text.to_string(), TEXT, 0.0);
+            let kind = if has_bytes && is_byte(text) {
+                BYTE
+            } else {
+                TEXT
+            };
+            words.put(*id, text.to_string(), kind, 0.0);
         }
         for mut added in added {
             // It is written as it comes out again, which may be another text.
@@ -338,14 +417,10 @@ impl Source<'_> {
             words.add(added, true);
         }
         words.scores = Vec::new();
-        let merges = merges_in(tokenizer)?;
-        let merges: Vec<String> = match merges.is_empty() {
-            false => merges
-                .iter()
-                .map(|pair| pair.map(|part| part.replace(' ', "\u{120}")).join(" "))
-                .collect(),
-            true => self.merges_in_text()?,
-        };
+        let mut merges = pairs_in(tokenizer)?;
+        if merges.is_empty() {
+            merges = self.merges_in_text()?;
+        }
         let special = self.special(None)?;
 
         // How it splits text is found out with the rest of the vocabulary.
@@ -402,12 +477,32 @@ impl Source<'_> {
             purposes.retain(|purpose| *purpose != "pad");
         }
         let mut special = Special::read(self.folder, self.tokenizer, &purposes, count)?;
-        // The files of GLM-4 do not say what these are for.
-        if self.settings.family.kind == Kind::Glm4 {
-            let [end, user] = ids_of(self.folder, ["<|endoftext|>", "<|user|>"])?;
-            for (purpose, id) in [("eos", end), ("eot", user), ("unk", end), ("bos", end)] {
-                special.set(purpose, Some(id), count);
-            }
+        // The files of GLMs do not say what these are for.
+        let class = self.settings.config.class();
+        let named = match (self.settings.family.kind, class) {
+            (Kind::Glm4, _) => [
+                ("eos", "<|endoftext|>"),
+                ("eot", "<|user|>"),
+                ("unk", "<|endoftext|>"),
+                ("bos", "<|endoftext|>"),
+            ],
+            (_, Some("SolarOpenForCausalLM")) => [
+                ("eos", "<|endoftext|>"),
+                ("eot", "<|endoftext|>"),
+                ("unk", "<unk>"),
+                ("bos", "<|startoftext|>"),
+            ],
+            (Kind::GlmExperts, _) | (_, Some("Glm4MoeLiteForCausalLM")) => [
+                ("bos", "[gMASK]"),
+                ("eot", "<|user|>"),
+                ("unk", "<|endoftext|>"),
+                ("eom", "<|observation|>"),
+            ],
+            _ => return Ok(special),
+        };
+        let ids = ids_in(self.tokenizer()?, named.map(|(_, text)| text))?;
+        for ((purpose, _), id) in named.into_iter().zip(ids) {
+            special.set(purpose, Some(id), count);
         }
         Ok(special)
     }
@@ -582,6 +677,14 @@ fn merges_in(tokenizer: &Json) -> Result<Vec<[&str; 2]>> {
     }
     let pairs: Option<Vec<[&str; 2]>> = merges.iter().map(pair).collect();
     pairs.ok_or_else(|| Error::format("tokenizer.json has a pair that is none"))
+}
+
+/// The same as GGUF files have them: in one text, with a space between the two. A space
+/// in one of them is written as another letter.
+fn pairs_in(tokenizer: &Json) -> Result<Vec<String>> {
+    let merges = merges_in(tokenizer)?.into_iter();
+    let merges = merges.map(|pair| pair.map(|part| part.replace(' ', "\u{120}")).join(" "));
+    Ok(merges.collect())
 }
 
 /// What a single token becomes when its text is written out.

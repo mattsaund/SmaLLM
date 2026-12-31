@@ -335,10 +335,17 @@ impl<'a> Plan<'a> {
             return Err(Error::unsupported(format!("writing {}", ty.name())));
         }
         if old.block_len() > 1 && !self.options.again {
+            let better = match old {
+                // gpt-oss was published like this, so there is nothing better to begin with.
+                TensorType::Mxfp4 => "MXFP4_MOE keeps them as they are",
+                _ => {
+                    "That costs more than rounding them once, so begin with the model in 16 or \
+                     32 bits"
+                }
+            };
             return Err(Error::invalid(format!(
                 "tensor {name} is {} already, and its weights would be rounded a second time. \
-                 That costs more than rounding them once, so begin with the model in 16 or 32 \
-                 bits. --allow-requantize does it all the same",
+                 {better}. --allow-requantize does it all the same",
                 old.name()
             )));
         }

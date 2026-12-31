@@ -1,9 +1,10 @@
 //! What a GGUF file says about how to run a model, from the settings in `config.json`.
 //!
 //! Most models have the same settings, under one of a few names each
-//! ([`Settings::tell_usual`]). What a family has beyond that is in
-//! [`Settings::tell`], and for models with recurrent layers in `hybrids.rs`. The keys
-//! come in the order in which llama.cpp's converter writes them.
+//! ([`Settings::tell_usual`]). What a family has beyond that is in [`Settings::tell`].
+//! Gemmas, models with experts, those with recurrent layers and some older ones have
+//! files of their own for that. The keys come in the order in which llama.cpp's
+//! converter writes them.
 
 use std::path::Path;
 
@@ -39,7 +40,7 @@ const RANK: usize = 4;
 
 /// How the scores of experts become their shares, as GGUF files number it.
 const SOFTMAX: usize = 1;
-const SIGMOID: usize = 2;
+pub const SIGMOID: usize = 2;
 const SQRT_SOFTPLUS: usize = 4;
 
 /// What Qwen3's rerankers are asked, in the words of their makers.
@@ -58,10 +59,19 @@ impl Settings {
         let mut config = Config::read(folder)?;
         let family = Family::of(&config)?;
         config.complete(family.defaults());
-        if config.get("quantization_config").is_some() {
+        let packed = config.get("quantization_config");
+        let method = packed.and_then(|packed| packed.get("quant_method")?.as_str());
+        // The experts of gpt-oss stay as they are.
+        let is_known = family.kind == Kind::GptOss && method == Some("mxfp4");
+        if packed.is_some() && !is_known {
             return Err(Error::unsupported(
                 "converting a model whose weights are quantized already",
             ));
+        }
+        // The later Nemotrons list what each layer is.
+        let listed = config.get("layers_block_type").and_then(Json::as_array);
+        if let Some(count) = listed.map(<[Json]>::len) {
+            config.set("num_hidden_layers", Json::Whole(count as i128));
         }
         let layers = config.needed(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?;
         let answers = match family.name == "qwen3" && is_reranker(&config, folder) {
@@ -124,7 +134,7 @@ impl Settings {
         }
         let computes_head = matches!(
             self.family.name,
-            "llama" | "arcee" | "seed_oss" | "ernie4_5" | "cohere2"
+            "llama" | "arcee" | "seed_oss" | "ernie4_5" | "cohere2" | "nemotron"
         ) && !matches!(
             config.class(),
             Some("MistralForCausalLM" | "MixtralForCausalLM")
@@ -146,6 +156,17 @@ impl Settings {
             Kind::Lfm2 => {
                 let size = feed_forward_of_lfm2(config)?;
                 config.set("computed_feed_forward", Json::Whole(size as i128));
+            }
+            Kind::Gemma3n => self.complete_gemma3n(),
+            Kind::NemotronH => self.complete_nemotron_h()?,
+            // Their last layers guess the tokens after the next one.
+            Kind::GlmExperts | Kind::DeepSeek2 => {
+                let is_deepseek = self.family.kind == Kind::DeepSeek2;
+                let is_glm = config.class() == Some("Glm4MoeLiteForCausalLM");
+                if !is_deepseek || is_glm {
+                    let guessing = config.whole("num_nextn_predict_layers");
+                    self.guessing = guessing.unwrap_or(0);
+                }
             }
             _ if self.family.name == "smollm3" && config.get("no_rope_layers").is_none() => {
                 let every = config.needed(&["no_rope_layer_interval"])?.max(1);
@@ -176,6 +197,7 @@ impl Settings {
             Kind::Mamba => Some(own().unwrap_or(8)),
             Kind::Mamba2 => Some(own().unwrap_or(16)),
             Kind::GraniteHybrid if self.recurrent_layers()?.contains(&true) => Some(8),
+            Kind::NemotronH => Some(8),
             _ => None,
         })
     }
@@ -204,7 +226,12 @@ impl Settings {
 
     /// How many experts each layer has, if it has any.
     pub fn experts(&self) -> usize {
-        let names = ["num_local_experts", "num_experts", "moe_num_experts"];
+        let names = [
+            "num_local_experts",
+            "num_experts",
+            "moe_num_experts",
+            "n_routed_experts",
+        ];
         let count = self.config.first(&names);
         count.and_then(Json::as_usize).unwrap_or(0)
     }
@@ -227,6 +254,9 @@ impl Settings {
         match self.family.kind {
             Kind::Gemma | Kind::Gemma2 => self.tell_gemma(file_type, &mut told)?,
             Kind::Phi2 => self.tell_phi2(file_type, &mut told)?,
+            Kind::Gpt2 => self.tell_gpt2(file_type, &mut told)?,
+            Kind::GptNeoX => self.tell_neox(&mut told)?,
+            Kind::StableLm => self.tell_stablelm(file_type, &mut told)?,
             Kind::Phi3 | Kind::PhiExperts => self.tell_phi3(file_type, &mut told)?,
             Kind::Mamba => self.tell_mamba(file_type, &mut told)?,
             Kind::Mamba2 | Kind::FalconH1 => self.tell_mamba2(file_type, &mut told)?,
@@ -234,8 +264,12 @@ impl Settings {
         }
         match self.family.kind {
             Kind::Llama | Kind::Ministral3 | Kind::Apertus => self.tell_llama(&mut told)?,
-            Kind::Granite | Kind::GraniteHybrid => self.tell_granite(&mut told)?,
+            Kind::Granite | Kind::GraniteHybrid | Kind::NemotronH => {
+                self.tell_granite(&mut told)?
+            }
             Kind::Qwen => self.tell_qwen(folder, &mut told)?,
+            Kind::Gemma3 | Kind::Gemma3n | Kind::Gemma4 => self.tell_gemma3(&mut told)?,
+            Kind::GlmExperts | Kind::DeepSeek | Kind::DeepSeek2 => self.tell_experts(&mut told)?,
             _ => self.tell_own(&mut told)?,
         }
         match self.name {
@@ -291,8 +325,8 @@ impl Settings {
             );
         }
         match self.family.kind {
-            Kind::GraniteHybrid => self.tell_granite_hybrid(told),
-            _ => Ok(()),
+            Kind::Granite => Ok(()),
+            _ => self.tell_granite_hybrid(told),
         }
     }
 
@@ -335,14 +369,6 @@ impl Settings {
                     self.tell_linear(told)?;
                 }
             }
-            Kind::Gemma3 => {
-                // These are said a second time there, and keep their places.
-                let cap = config.number("final_logit_softcapping");
-                told.maybe_real("final_logit_softcapping", cap.filter(|cap| *cap != 0.0));
-                if config.whole("sliding_window_pattern") != Some(1) {
-                    told.whole("attention.sliding_window", whole("sliding_window")?);
-                }
-            }
             Kind::PhiExperts => {
                 told.whole("expert_used_count", whole("num_experts_per_tok")?);
                 told.whole("expert_count", self.experts());
@@ -371,6 +397,18 @@ impl Settings {
                 told.whole("vocab_size", whole("vocab_size")?);
                 told.whole("shortconv.l_cache", whole("conv_L_cache")?);
             }
+            Kind::Lfm3 => {
+                told.whole("rope.dimension_count", whole("head_dim")?);
+                let slides = self.sliding_layers();
+                told.set("attention.sliding_window_pattern", &slides[..]);
+                told.whole("attention.sliding_window", whole("sliding_window")?);
+                told.whole("shortconv.l_cache", whole("conv_L_cache")?);
+            }
+            Kind::GptOss => {
+                told.whole("attention.sliding_window", whole("sliding_window")?);
+                told.whole("expert_feed_forward_length", whole("intermediate_size")?);
+            }
+            Kind::Nemotron => self.tell_nemotron(told)?,
             Kind::Exaone => told.whole("rope.dimension_count", self.turned()?),
             Kind::Exaone4 => {
                 told.whole("vocab_size", whole("vocab_size")?);
@@ -429,6 +467,28 @@ impl Settings {
         Ok(())
     }
 
+    /// What Nemotron says beyond the usual settings.
+    fn tell_nemotron(&self, told: &mut Told<'_>) -> Result<()> {
+        let config = &self.config;
+        told.whole("vocab_size", config.needed(&["vocab_size"])?);
+        let epsilon = [
+            "layer_norm_eps",
+            "layer_norm_epsilon",
+            "norm_epsilon",
+            "norm_eps",
+        ];
+        let epsilon = config.first(&epsilon).and_then(Json::as_f64);
+        told.maybe_real("attention.layer_norm_epsilon", epsilon);
+        let part = self.rope.number("partial_rotary_factor").unwrap_or(1.0);
+        let turned = part * self.head()? as f64;
+        told.whole("rope.dimension_count", turned as usize);
+        let factor = config.number("factor").or(self.rope.number("factor"));
+        let kind = if factor.is_some() { "linear" } else { "none" };
+        told.set("rope.scaling.type", kind);
+        told.maybe_real("rope.scaling.factor", factor);
+        Ok(())
+    }
+
     /// After how many of its layers a Qwen3-VL adds what it sees in an image once more.
     fn layers_with_images(&self) -> usize {
         let vision = self.config.get("vision_config");
@@ -455,8 +515,8 @@ impl Settings {
         );
         told.maybe_whole("embedding_length", whole(&["hidden_size", "n_embd", "dim"]));
         let feed_forward = match self.family.kind {
-            Kind::Lfm2 => whole(&["computed_feed_forward"]),
-            _ => whole(&[
+            Kind::Lfm2 => config.get("computed_feed_forward"),
+            _ => config.first(&[
                 "prefix_dense_intermediate_size",
                 "dense_intermediate_size",
                 "intermediate_size",
@@ -464,20 +524,30 @@ impl Settings {
                 "hidden_dim",
             ]),
         };
-        told.maybe_whole("feed_forward_length", feed_forward);
+        match feed_forward {
+            // One for each layer.
+            Some(Json::Array(sizes)) => {
+                let sizes = sizes.iter().filter_map(Json::as_usize);
+                let sizes: Vec<i32> = sizes.map(|size| size as i32).collect();
+                told.set("feed_forward_length", &sizes[..]);
+            }
+            size => told.maybe_whole("feed_forward_length", size.and_then(Json::as_usize)),
+        }
         told.whole("attention.head_count", self.heads()?);
         match self.family.kind {
             // Layers without attention have no heads.
-            Kind::Lfm2 | Kind::Lfm2Experts => {
+            Kind::Lfm2 | Kind::Lfm2Experts | Kind::Lfm3 => {
                 let heads = self.key_heads()? as i32;
                 let attends = |kind: &str| match self.family.kind {
-                    Kind::Lfm2 => kind != "conv",
-                    _ => kind == "full_attention",
+                    Kind::Lfm2Experts => kind == "full_attention",
+                    _ => kind != "conv",
                 };
                 let of_layer = |kind: &String| if attends(kind) { heads } else { 0 };
                 let heads: Vec<i32> = self.layer_types().iter().map(of_layer).collect();
                 told.set("attention.head_count_kv", &heads[..]);
             }
+            // The short vector that it keeps, see `ShortHeads`.
+            Kind::DeepSeek2 => told.whole("attention.head_count_kv", 1),
             _ => told.whole("attention.head_count_kv", self.key_heads()?),
         }
         let sees_all = [("is_causal", false), ("use_bidirectional_attention", true)]
@@ -551,70 +621,6 @@ impl Settings {
         Ok(())
     }
 
-    /// The settings of the first two Gemmas.
-    fn tell_gemma(&self, file_type: u32, told: &mut Told<'_>) -> Result<()> {
-        let config = &self.config;
-        told.whole(
-            "context_length",
-            config.needed(&["max_position_embeddings"])?,
-        );
-        told.whole("embedding_length", config.needed(&["hidden_size"])?);
-        told.whole("block_count", self.layers);
-        told.whole(
-            "feed_forward_length",
-            config.needed(&["intermediate_size"])?,
-        );
-        told.whole("attention.head_count", self.heads()?);
-        told.whole("attention.head_count_kv", self.key_heads()?);
-        told.maybe_real(
-            "attention.layer_norm_rms_epsilon",
-            config.number("rms_norm_eps"),
-        );
-        told.whole("attention.key_length", config.needed(&["head_dim"])?);
-        told.whole("attention.value_length", config.needed(&["head_dim"])?);
-        told.set("general.file_type", file_type);
-        told.maybe_real("rope.freq_base", self.rope.number("rope_theta"));
-        if self.family.kind == Kind::Gemma2 {
-            told.maybe_real(
-                "attn_logit_softcapping",
-                config.number("attn_logit_softcapping"),
-            );
-            told.maybe_real(
-                "final_logit_softcapping",
-                config.number("final_logit_softcapping"),
-            );
-            told.whole(
-                "attention.sliding_window",
-                config.needed(&["sliding_window"])?,
-            );
-        }
-        Ok(())
-    }
-
-    /// The settings of Phi 1 and 2.
-    fn tell_phi2(&self, file_type: u32, told: &mut Told<'_>) -> Result<()> {
-        let config = &self.config;
-        let (width, heads) = (config.needed(&["hidden_size", "n_embd"])?, self.heads()?);
-        told.whole(
-            "context_length",
-            config.needed(&["n_positions", "max_position_embeddings"])?,
-        );
-        told.whole("embedding_length", width);
-        told.whole("feed_forward_length", 4 * width);
-        told.whole("block_count", self.layers);
-        told.whole("attention.head_count", heads);
-        told.whole("attention.head_count_kv", heads);
-        let epsilon = config.first(&["layer_norm_epsilon", "layer_norm_eps"]);
-        told.maybe_real(
-            "attention.layer_norm_epsilon",
-            epsilon.and_then(Json::as_f64),
-        );
-        told.whole("rope.dimension_count", self.turned()?);
-        told.set("general.file_type", file_type);
-        told.set("tokenizer.ggml.add_bos_token", false);
-        Ok(())
-    }
-
     /// The settings of Phi 3 and 4, also of those with experts.
     fn tell_phi3(&self, file_type: u32, told: &mut Told<'_>) -> Result<()> {
         let config = &self.config;
@@ -662,7 +668,7 @@ impl Settings {
 
     /// Which layers only see what is near. A model may say it for each, by a letter for
     /// each in turns, or by which one of so many sees everything.
-    fn sliding_layers(&self) -> Vec<bool> {
+    pub fn sliding_layers(&self) -> Vec<bool> {
         match self.config.get("layer_types").is_some() {
             true => {
                 let types = self.layer_types();

@@ -686,11 +686,11 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [ ] The rest of quantizing: types for a size that was asked for (`--target-size`), a new file in as many parts as the
       old one (`--keep-split`), and `quantize` in Ollama's `/api/create`.
 - [x] `smallm convert` makes a GGUF file of a model in Hugging Face's format, and quantizes it in the same step if
-      asked to. It knows 47 families. The files are those of llama.cpp's `convert_hf_to_gguf.py` to the byte
+      asked to. It knows 65 families. The files are those of llama.cpp's `convert_hf_to_gguf.py` to the byte
       (`src/convert/tests.rs`).
-- [ ] More families for it: Gemma 4 and 3n, LFM3, Qwen4, gpt-oss with its packed weights, GLM-4.5, DeepSeek, GPT-NeoX,
-      StableLM, Nemotron and BERT. Encoders of images and sounds, and LoRA adapters. Vocabularies that only have
-      `vocab.json` and `merges.txt`, and models that only have PyTorch's `.bin` files.
+- [ ] More families for it: Qwen4, DeepSeek 3 with its 8-bit floats, K-EXAONE, Cohere 2 and Hunyuan with experts, and
+      BERT. Encoders of images and sounds, and LoRA adapters. Vocabularies that only have `vocab.json` and `merges.txt`,
+      and models that only have PyTorch's `.bin` files.
 - [ ] EXAONE 3 and 3.5 were trained on text in Unicode's plainest form (NFKC), where `²` is `2` and a wide letter is a
       usual one. Neither this nor llama.cpp does that to a prompt.
 - [x] `smallm perplexity`, which scores a text as `llama-perplexity` does. On eight models the two agree within

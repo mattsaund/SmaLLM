@@ -17,7 +17,7 @@ use crate::screen::Screen;
 
 const USAGE: &str = "smallm convert [options] <folder> [new.gguf] [type]";
 
-const SPECS: [Spec; 9] = [
+const SPECS: [Spec; 10] = [
     value(
         "outfile",
         None,
@@ -34,6 +34,11 @@ const SPECS: [Spec; 9] = [
         None,
         "An importance matrix, a file of 'smallm imatrix' or llama-imatrix, for types with few \
          bits",
+    ),
+    switch(
+        "allow-requantize",
+        None,
+        "Round weights again that have few bits already, as in gpt-oss. MXFP4_MOE keeps those",
     ),
     value(
         "model-name",
@@ -105,8 +110,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let pool = ThreadPool::new(threads.unwrap_or_else(threads::default_batch_threads));
     let target = || target(folder, &model, output);
 
-    let is_plain = matches!(model.mix(), Mix::F32 | Mix::F16 | Mix::Bf16);
-    if is_plain {
+    if model.is_whole() {
         return match args.has("dry-run") {
             true => {
                 show(&model);
@@ -116,6 +120,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         };
     }
     let mut packing = quantize::Options::new(model.mix());
+    packing.again = args.has("allow-requantize");
     if let Some(path) = args.get("imatrix") {
         let read = Importance::read(path).map_err(|error| format!("{path}: {error}"))?;
         packing.importance = Some(read);

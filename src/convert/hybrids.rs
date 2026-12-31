@@ -1,8 +1,8 @@
 //! Models that keep what they have read in a state, at least in some of their layers.
 //!
-//! Such a recurrent layer does not look back at every token. Mamba, Falcon-H1 and
-//! Granite 4 have one kind of them, Qwen3-Next and Qwen3.5 have another one. This has
-//! their settings, and what becomes of their tensors beyond a new name.
+//! Such a recurrent layer does not look back at every token. Mamba, Falcon-H1, Granite 4
+//! and Nemotron-H have one kind of them, Qwen3-Next and Qwen3.5 have another one. This
+//! has their settings, and what becomes of their tensors beyond a new name.
 
 use super::family::Kind;
 use super::rows::{Change, Rows};
@@ -19,6 +19,15 @@ pub struct Mamba2 {
     pub inner: usize,
     /// In how many groups these are scaled.
     pub groups: usize,
+}
+
+/// What a layer of a Nemotron-H is. Each has one part only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    Recurrent,
+    Attention,
+    /// With experts or without.
+    FeedForward,
 }
 
 /// The heads of a linear attention, as Qwen3-Next and Qwen3.5 have it.
@@ -99,9 +108,47 @@ impl Settings {
                 }
                 Ok(layers.map(|layer| !attend.contains(&layer)).collect())
             }
+            Kind::NemotronH => {
+                let layers = self.layers_of_nemotron()?;
+                Ok(layers.iter().map(|is| *is == Layer::Recurrent).collect())
+            }
             Kind::Mamba | Kind::Mamba2 | Kind::FalconH1 => Ok(vec![true; self.layers]),
             _ => Ok(vec![false; self.layers]),
         }
+    }
+
+    /// What the layers of a Nemotron-H are. Its settings have a letter or a word for each.
+    fn layers_of_nemotron(&self) -> Result<Vec<Layer>> {
+        let of_word = |word: &str| match word {
+            "M" | "mamba" | "linear_attention" => Ok(Layer::Recurrent),
+            "*" | "attention" | "full_attention" => Ok(Layer::Attention),
+            "-" | "E" | "moe" => Ok(Layer::FeedForward),
+            other => Err(Error::unsupported(format!(
+                "a layer that config.json calls {other}"
+            ))),
+        };
+        let names = ["hybrid_override_pattern", "layers_block_type"];
+        let layers: Vec<Layer> = match self.config.first(&names) {
+            Some(Json::String(letters)) => {
+                let letters = letters.chars();
+                letters
+                    .map(|letter| of_word(letter.encode_utf8(&mut [0; 4])))
+                    .collect::<Result<_>>()?
+            }
+            Some(Json::Array(words)) => {
+                let words = words.iter().map(|word| word.as_str().unwrap_or(""));
+                words.map(of_word).collect::<Result<_>>()?
+            }
+            _ => Vec::new(),
+        };
+        if layers.len() != self.layers {
+            return Err(Error::format(format!(
+                "config.json says what {} layers are, and there are {}",
+                layers.len(),
+                self.layers
+            )));
+        }
+        Ok(layers)
     }
 
     /// The sizes of its recurrent layers, if they are those of a Mamba 2.
@@ -110,6 +157,10 @@ impl Settings {
         let expand = || self.of_mamba(&["expand"]).unwrap_or(2);
         let inner = match self.family.kind {
             Kind::GraniteHybrid => expand() * width()?,
+            Kind::NemotronH => {
+                let heads = self.of_mamba(&["num_heads"]).unwrap_or(0);
+                heads * self.config.needed(&["mamba_head_dim"])?
+            }
             Kind::Mamba2 | Kind::FalconH1 => {
                 let own = self
                     .config
@@ -121,8 +172,8 @@ impl Settings {
             }
             _ => return Ok(None),
         };
-        let groups = self.of_mamba(&["n_groups"]).unwrap_or(1);
-        if inner % groups != 0 {
+        let groups = self.of_mamba(&["n_groups", "num_groups"]).unwrap_or(1);
+        if inner == 0 || inner % groups != 0 {
             return Err(Error::format(format!(
                 "config.json has {inner} values in {groups} groups"
             )));
@@ -226,7 +277,8 @@ impl Settings {
             })
         };
         told.whole("ssm.conv_kernel", needed(&["conv_kernel", "d_conv"])?);
-        told.whole("ssm.state_size", needed(&["state_size", "d_state"])?);
+        let state = ["state_size", "d_state", "state_dim", "ssm_state_size"];
+        told.whole("ssm.state_size", needed(&state)?);
         told.whole("ssm.group_count", needed(&["n_groups", "num_groups"])?);
         told.whole(
             "ssm.inner_size",
@@ -238,9 +290,19 @@ impl Settings {
             .filter(|turned| *turned != 0);
         told.maybe_whole("rope.dimension_count", turned);
         let recurrent = self.recurrent_layers()?;
+        let attends: Vec<bool> = match self.family.kind {
+            Kind::NemotronH => {
+                let layers = self.layers_of_nemotron()?;
+                let of_all = layers.iter().map(|is| *is == Layer::Attention);
+                of_all.chain((0..self.guessing).map(|_| true)).collect()
+            }
+            _ => recurrent.iter().map(|is_recurrent| !is_recurrent).collect(),
+        };
         let heads = self.key_heads()? as i32;
-        let of_layer = |is_recurrent: &bool| if *is_recurrent { 0 } else { heads };
-        let heads: Vec<i32> = recurrent.iter().map(of_layer).collect();
+        let heads: Vec<i32> = attends
+            .iter()
+            .map(|attends| heads * i32::from(*attends))
+            .collect();
         told.set("attention.head_count_kv", &heads[..]);
         // A state knows what came first. So only Bamba turns its queries and keys as well.
         let turns =
@@ -249,7 +311,100 @@ impl Settings {
         if !turns && !config.has("max_position_embeddings") {
             told.whole("context_length", ENDLESS);
         }
+        match self.family.kind {
+            Kind::NemotronH => self.tell_nemotron_h(told),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fills in what follows from the settings of a Nemotron-H.
+    pub fn complete_nemotron_h(&mut self) -> Result<()> {
+        let config = &mut self.config;
+        // The usual settings have no place for it, see `tell_nemotron_h`.
+        let head = config.first(&["head_dim", "attention_head_dim"]).cloned();
+        config.remove("head_dim");
+        config.set("attention_head_dim", head.unwrap_or(Json::Null));
+        if config.has("num_experts_per_tok") {
+            self.name = "nemotron_h_moe";
+            self.guessing = config.whole("num_nextn_predict_layers").unwrap_or(0);
+        }
+        if self.guessing > 1 {
+            return Err(Error::unsupported(format!(
+                "a Nemotron-H that guesses {} tokens ahead",
+                self.guessing
+            )));
+        }
         Ok(())
+    }
+
+    /// What a Nemotron-H says beyond a Granite 4.
+    fn tell_nemotron_h(&self, told: &mut Told<'_>) -> Result<()> {
+        let config = &self.config;
+        let whole = |key: &str| config.needed(&[key]);
+        let head = whole("attention_head_dim")?;
+        told.whole("attention.key_length", head);
+        told.whole("attention.value_length", head);
+        let has_experts = self.name == "nemotron_h_moe";
+        let width = match has_experts {
+            true => whole("moe_intermediate_size")?,
+            false => config.needed(&["intermediate_size", "n_inner", "hidden_dim"])?,
+        };
+        let layers = self.layers_of_nemotron()?;
+        let widths = layers.iter().map(|is| match is {
+            Layer::FeedForward => width as i32,
+            _ => 0,
+        });
+        // The layer that guesses ahead has both parts.
+        let widths: Vec<i32> = widths
+            .chain((0..self.guessing).map(|_| width as i32))
+            .collect();
+        told.set("feed_forward_length", &widths[..]);
+        if !has_experts {
+            return Ok(());
+        }
+        for (key, setting) in [
+            ("expert_used_count", "num_experts_per_tok"),
+            ("expert_feed_forward_length", "moe_intermediate_size"),
+            (
+                "expert_shared_feed_forward_length",
+                "moe_shared_expert_intermediate_size",
+            ),
+            ("expert_count", "n_routed_experts"),
+            ("expert_shared_count", "n_shared_experts"),
+        ] {
+            told.whole(key, whole(setting)?);
+        }
+        let adds_up = config.get("norm_topk_prob").and_then(Json::as_bool);
+        told.set("expert_weights_norm", adds_up.unwrap_or(false));
+        told.maybe_real(
+            "expert_weights_scale",
+            config.number("routed_scaling_factor"),
+        );
+        told.whole("expert_group_count", whole("n_group")?);
+        told.maybe_whole("moe_latent_size", config.whole("moe_latent_size"));
+        if self.guessing > 0 {
+            told.whole("nextn_predict_layers", self.guessing);
+        }
+        Ok(())
+    }
+
+    /// The name of a tensor of the two layers of a Nemotron-H that guess ahead. They are
+    /// one in a GGUF file: the first has the attention, the second the experts. `place` is
+    /// the name without `mtp.layers.` before it.
+    pub fn name_of_guessing_nemotron(&self, place: &str) -> Option<String> {
+        let layer = self.layers;
+        let name = match place {
+            "0.enorm.weight" => "enorm.weight",
+            "0.hnorm.weight" => "hnorm.weight",
+            "0.eh_proj.weight" => "eh_proj.weight",
+            "1.norm.weight" => "post_attention_layernorm.weight",
+            "1.final_layernorm.weight" => "shared_head.norm.weight",
+            _ => {
+                let place = place.strip_prefix("0.").or(place.strip_prefix("1."))?;
+                return Some(format!("backbone.layers.{layer}.{place}"));
+            }
+        };
+        Some(format!("model.layers.{layer}.{name}"))
     }
 
     /// The heads of the recurrent layers of a Qwen.

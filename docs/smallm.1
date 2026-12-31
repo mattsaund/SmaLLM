@@ -758,6 +758,9 @@ The type of the weights, as may be said after the file (default: the one they ha
 \fB\-\-imatrix\fR \fIvalue\fR
 An importance matrix, a file of 'smallm imatrix' or llama\-imatrix, for types with few bits
 .TP
+\fB\-\-allow\-requantize\fR
+Round weights again that have few bits already, as in gpt\-oss. MXFP4_MOE keeps those
+.TP
 \fB\-\-model\-name\fR \fIvalue\fR
 What the model is called (default: what its files say, or the folder)
 .TP

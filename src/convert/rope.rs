@@ -53,12 +53,15 @@ impl Settings {
                 }
             }
             (Some("su" | "longrope"), _) => told.set("rope.scaling.type", "longrope"),
-            // The one of Llama 3 becomes a tensor. A dynamic one is computed anew for
-            // each length, and does nothing within the length of the training. For
+            // Those of Llama 3 and Gemma 4 become a tensor. A dynamic one is computed anew
+            // for each length, and does nothing within the length of the training. For
             // Hunyuan see `tell_stretched`. The one for images follows below.
             (
                 None
-                | Some("default" | "llama3" | "linear" | "yarn" | "dynamic" | "xdrope" | "mrope"),
+                | Some(
+                    "default" | "llama3" | "linear" | "yarn" | "dynamic" | "xdrope" | "mrope"
+                    | "proportional",
+                ),
                 _,
             ) => {}
             (Some(other), _) => {
@@ -160,8 +163,25 @@ impl Settings {
                 Ok(made)
             }
             Kind::MiniCpm => self.long_factors(),
+            Kind::Gemma4 | Kind::Lfm3 => {
+                let head = match self.family.kind {
+                    Kind::Gemma4 => self.head_of_full()?,
+                    _ => self.head()?,
+                };
+                Ok(vec![("rope_freqs.weight", self.factors_of_part(head))])
+            }
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// The factors of a model that turns only the first part of each head in the layers
+    /// that see everything. The waves of the others get so long that they never turn.
+    fn factors_of_part(&self, head: usize) -> Vec<f32> {
+        const NEVER: f32 = 1e30;
+        let part = self.rope_of_full().number("partial_rotary_factor");
+        let turned = (head as f64 * part.unwrap_or(1.0)) as usize / 2;
+        let factor = |wave| if wave < turned { 1.0 } else { NEVER };
+        (0..head / 2).map(factor).collect()
     }
 
     /// The factors for each frequency of a Phi 3 or a MiniCPM with a long context: for texts

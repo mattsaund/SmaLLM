@@ -82,10 +82,16 @@ impl Rows {
     /// The columns of matrices, `each` from each. Such a matrix has `width` columns. The
     /// place of the first value is given with it.
     pub fn turned(from: Vec<(usize, usize)>, each: usize, width: usize) -> Rows {
+        Rows::stepped(from, each, [1, width])
+    }
+
+    /// `each` rows from each of these tensors. The place of the first value is given with
+    /// each. `steps` says how far it is from there to the next row and to the next value.
+    pub fn stepped(from: Vec<(usize, usize)>, each: usize, steps: [usize; 2]) -> Rows {
         Rows {
             from,
             each: each.max(1),
-            steps: [1, width],
+            steps,
             heads: 0,
             places: Vec::new(),
             change: Change::Nothing,
@@ -129,9 +135,11 @@ impl Rows {
             && self.from.iter().all(|from| old(from) == Number::Weight(ty))
     }
 
-    /// Reads the row `row` into `out`.
+    /// Reads the row `row` into `out`. One after the last has only zeros.
     pub fn read(&self, weights: &Weights, row: usize, out: &mut [f32]) {
-        let (index, first) = self.from[row / self.each];
+        let Some(&(index, first)) = self.from.get(row / self.each) else {
+            return out.fill(0.0);
+        };
         let old = match (row % self.each, self.heads) {
             (row, 0) => row,
             (row, heads) => old_place(row, self.each / heads),
