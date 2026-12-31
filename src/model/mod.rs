@@ -87,13 +87,14 @@ use crate::tokenizer::Tokenizer;
 pub use adapter::{Adapter, Adapters, Applied, Scales};
 pub use config::{
     ARCHITECTURES, Activation, BlockRows, Candidates, Chunks, Compress, Config, Cross, CrossSource,
-    Decay, Decision, DeltaKind, DeltaNet, Diffusion, Draft, DraftKind, Engram, EngramLayer, Gating,
-    Hyper, Index, Indexer, Inkling, LayerSpec, Lightning, Loop, Merge, Mixer, Mixing, Mla, Passes,
-    QkNorms, Rope, Routing, RowSlot, Rwkv, Scored, Ssm, Switch, Temperature, Yarn,
+    Decay, Decision, DecisionFamily, DeltaKind, DeltaNet, Diffusion, Draft, DraftKind, Engram,
+    EngramLayer, Gating, Hyper, Index, Indexer, Inkling, LayerSpec, Lightning, Loop, Merge, Mixer,
+    Mixing, Mla, Passes, QkNorms, Rope, Routing, RowSlot, Rwkv, Scored, Ssm, Switch, Temperature,
+    Yarn,
 };
 pub(crate) use cost::Cost;
 pub use cross::{CrossStack, CrossWeights};
-pub use decide::{Asked, DecisionHead, QuestionKind};
+pub use decide::{Asked, DecisionHead, Labeled, QuestionKind};
 pub use draft::{DraftWeights, Next, Pick, Place};
 pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;
@@ -359,9 +360,16 @@ impl Model {
         self.config.diffusion.is_some()
     }
 
-    /// True for decision models, which score the options of questions. A
-    /// [`Decider`](crate::decide::Decider) runs them.
+    /// True for decision models, which score the options of questions and
+    /// write nothing. A [`Decider`](crate::decide::Decider) runs them.
     pub fn is_decision(&self) -> bool {
+        let decision = self.config.decision;
+        decision.is_some_and(|decision| !decision.family.writes())
+    }
+
+    /// True for models that a [`Decider`](crate::decide::Decider) runs:
+    /// decision models, and those that write text as well (Granite Switch).
+    pub fn decides(&self) -> bool {
         self.config.decision.is_some()
     }
 

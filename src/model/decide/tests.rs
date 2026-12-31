@@ -450,6 +450,81 @@ fn media_is_read_like_the_tokens_it_could_be() {
     assert!(session.decide(&text(&tokens), &asked[..1]).is_ok());
 }
 
+/// The scores of labels are the logits after the prompt, whatever a prompt has
+/// in common with the ones before it, and also where the blocks keep more than
+/// keys and values of what they read. The cache rounds to 16 bits, so now and
+/// then a last digit in it goes the other way.
+#[test]
+fn labels_are_scored_by_the_logits_after_their_prompts() {
+    let labels = [vec![3], vec![4, 9, 5], vec![30, 3], vec![17]];
+    for arch in ["llama", "qwen35", "lfm2"] {
+        let file = crate::testing::TinyModel::new(arch, TensorType::F32);
+        let model = Arc::new(Model::from_bytes(file.build()).unwrap());
+        let text = |n: usize, salt: usize| -> Vec<u32> {
+            let ids = (0..n).map(|i| 3 + (i * 7 + i / 5 + salt) % (file.n_vocab - 3));
+            ids.map(|id| id as u32).collect()
+        };
+        let prompt = |start: &[u32], end: &[u32]| Labeled {
+            prompt: Prompt::from_tokens([start, end].concat()),
+            labels: labels.to_vec(),
+        };
+        let (long, short) = (text(90, 0), text(7, 5));
+        let requests = [
+            // One alone, and several that begin alike, one of which is the
+            // start of another.
+            vec![prompt(&long, &[8])],
+            vec![
+                prompt(&long, &text(20, 1)),
+                prompt(&long, &text(3, 2)),
+                prompt(&long, &text(20, 1)[..9]),
+                prompt(&long, &text(20, 1)),
+            ],
+            // Nothing in common, and what the last request left behind.
+            vec![prompt(&short, &[4]), prompt(&text(9, 3), &[4])],
+            vec![prompt(&long, &text(20, 1)), prompt(&long, &[5])],
+        ];
+        let mut held = session(&model, 2, 16);
+        for asked in &requests {
+            let expected = asked.iter().map(|own| {
+                let mut alone = session(&model, 1, 64);
+                alone.eval(own.prompt.tokens()).unwrap();
+                let logits = alone.logits();
+                let label = |tokens: &Vec<u32>| {
+                    let scores = tokens
+                        .iter()
+                        .map(|&token| f64::from(logits[token as usize]));
+                    scores.fold(f64::NEG_INFINITY, f64::max)
+                };
+                own.labels.iter().map(label).collect::<Vec<f64>>()
+            });
+            let expected: Vec<Vec<f64>> = expected.collect();
+            for (threads, batch) in [(1, 64), (3, 7)] {
+                let got = session(&model, threads, batch).decide_by_labels(asked);
+                for (got, expected) in got.unwrap().iter().zip(&expected) {
+                    let error = relative_error(got, expected);
+                    assert!(error < 1e-3, "{arch}: error {error}");
+                }
+            }
+            let got = held.decide_by_labels(asked).unwrap();
+            assert_eq!(got.len(), expected.len());
+            for (got, expected) in got.iter().zip(&expected) {
+                assert!(relative_error(got, expected) < 1e-3, "{arch}");
+            }
+            let last = asked.last().unwrap();
+            assert_eq!(held.tokens(), last.prompt.tokens());
+        }
+        assert!(held.decide_by_labels(&[]).unwrap().is_empty());
+        for bad in [prompt(&[], &[]), prompt(&text(9000, 0), &[])] {
+            assert!(held.decide_by_labels(&[bad]).is_err());
+        }
+        let outside = Labeled {
+            labels: vec![vec![file.n_vocab as u32]],
+            ..prompt(&short, &[])
+        };
+        assert!(held.decide_by_labels(&[outside]).is_err());
+    }
+}
+
 #[test]
 fn what_cannot_be_decided_is_refused() {
     // Options from a token up to another.

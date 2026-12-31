@@ -660,6 +660,14 @@ impl Tokenizer {
             .is_some_and(|flags| flags & attr::CONTROL != 0)
     }
 
+    /// True when `token` was added to the vocabulary for a use of its own. Its
+    /// text becomes this token wherever it stands, also in what a user says.
+    pub fn is_user_defined(&self, token: u32) -> bool {
+        self.attrs
+            .get(token as usize)
+            .is_some_and(|flags| flags & attr::USER_DEFINED != 0)
+    }
+
     /// The pre-tokenizer name from the file, and whether it was recognized.
     /// An unrecognized name falls back to a default that may split text
     /// differently from the model's training.

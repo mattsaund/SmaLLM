@@ -327,8 +327,18 @@ pub fn open_model(
     );
     let parallel = parallel(args)?;
     let refused = encoders::refused(&session);
+    // Granite Switch makes decisions as well, in a context of its own.
+    let decider = model.decides().then(|| Decider::over(session.sibling()));
     let pool = Pool::new(session, parallel.unwrap_or(PARALLEL), parallel.is_some());
     let mut server = Server::new(model.clone(), pool, template);
+    match decider {
+        Some(Ok(decider)) => {
+            eprintln!("answers questions with decisions at /v1/systemone");
+            server.set_decider(decider);
+        }
+        Some(Err(error)) => eprintln!("smallm: makes no decisions: {error}"),
+        None => {}
+    }
     let own = voice.as_ref();
     let own = own.map(|(file, voice)| (file.as_path(), voice.projector()));
     if let Some(path) = encoders {
@@ -349,8 +359,8 @@ pub fn open_model(
 }
 
 /// A server of a decision model, which answers questions without generating
-/// anything. Clef's may be about images too, and Clef Omni's about sounds,
-/// through the encoders of `--mmproj` or those found next to the model.
+/// anything. Those of some are about images and sounds too, through the
+/// encoders of `--mmproj` or those found next to the model.
 fn open_decider(
     args: &Args,
     model: &Arc<smallm::Model>,

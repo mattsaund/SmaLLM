@@ -29,12 +29,13 @@ encoders of images and sounds, and 23 that speech models need.
   RWKV-7.
 - Ternary models: BitNet, and Prism ML's Bonsai 2 and 2.5, whose weights are
   stored times a Hadamard matrix.
-- Diffusion models (Dream, LLaDA), decision models (Clef, Clef 2, Clef Omni
-  and vLLM's Decision 2), draft models
-  (EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr, Gemma 4's assistant, and the
-  blocks for multi-token prediction that Qwen3.5 to 3.8 and NemoChonk have in
-  their own files or in one apart), and the text sides of image and speech
-  models.
+- Diffusion models (Dream, LLaDA).
+- Decision models: Clef, Clef 2, Clef Omni, vLLM's Decision 2, OpenJev, Lev,
+  Nimble, PPLX Decider, H2O Lightning, Granite Switch and LFM2's D1.
+- Draft models (EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr, Gemma 4's
+  assistant, and the blocks for multi-token prediction that Qwen3.5 to 3.8 and
+  NemoChonk have in their own files or in one apart), and the text sides of
+  image and speech models.
 - Speech: OuteTTS 0.2 and 0.3 say texts through the WavTokenizer vocoder, as
   llama.cpp's former `tts` tool did. Kokoro, tiny-voca, Pocket TTS, Phonon,
   Qwen3-TTS, VoxCPM2, ZONOS3, Chatterbox Turbo, Fish S2 Pro, Drama 3, Reverb,
@@ -426,8 +427,9 @@ its GPU and leaves them unused.
 
 **Decisions.** A decision model answers questions about a text with numbers and
 writes nothing. `smallm serve` asks one at `/v1/systemone`, as llama.cpp's
-server does. A `noul` question is one of yes or no, a `choice` has options, and
-a `score` has levels from the lowest to the highest:
+server does, and the request is the same for every kind of model. A `noul`
+question is one of yes or no, a `choice` has options, and a `score` has levels
+from the lowest to the highest:
 
 ```sh
 curl localhost:8080/v1/systemone -d '{"state": "The parcel has not come.",
@@ -437,9 +439,13 @@ curl localhost:8080/v1/systemone -d '{"state": "The parcel has not come.",
              "criteria": {"billing": null, "shipping": "parcels and letters"}}}}'
 ```
 
-Clef reads images as well, and Clef Omni sounds too, through the encoders in
-their `mmproj` file. They come as data URLs in `images` and `audio`, or in the
-messages that the state is made of, eight at most.
+Most of them read images as well, and Clef Omni sounds too, through the encoders
+in their `mmproj` file. They come as data URLs in `images` and `audio`, or in
+the messages that the state is made of, eight at most. Granite Switch also
+writes text, so its server answers chats and questions.
+
+What a request says is read as text. The name of a control token in it, such as
+`<|im_end|>`, does not end a message.
 
 **Measuring a model.** `smallm perplexity <model> -f text.txt` says how well a
 model predicts a text. What quantizing cost it shows in the KL divergence, for

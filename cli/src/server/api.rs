@@ -270,10 +270,15 @@ impl Server {
     /// A server for a decision model.
     pub fn for_decider(decider: Decider) -> Server {
         let model = Arc::clone(decider.model());
-        Server {
-            decider: Some(Mutex::new(decider)),
-            ..Server::without_text(model)
-        }
+        let mut server = Server::without_text(model);
+        server.set_decider(decider);
+        server
+    }
+
+    /// Lets the server answer questions with decisions, beside what else it
+    /// does.
+    pub fn set_decider(&mut self, decider: Decider) {
+        self.decider = Some(Mutex::new(decider));
     }
 
     /// A server for a model that does not generate text.
@@ -769,9 +774,10 @@ impl Server {
             Json::Array(have.map(|(_, name)| Json::string(name)).collect())
         };
         // Models of embeddings count as text there.
+        let writes = !self.model.is_decision() && !self.model.is_speech();
         let output = vec![
+            (writes, "text"),
             (self.decider.is_some(), "decisions"),
-            (self.decider.is_none() && !self.model.is_speech(), "text"),
             (self.listening.is_some(), "text"),
             (self.speaks(), "audio"),
         ];
@@ -1250,6 +1256,8 @@ mod tests {
     //! These run real models from the folder in `SMALLM_TEST_MODELS`, and are
     //! skipped without them.
 
+    use smallm::{Session, SessionConfig};
+
     use super::super::testing::{ask, server, test_model};
     use super::*;
 
@@ -1298,6 +1306,59 @@ mod tests {
             }
         }
         (calls, ended)
+    }
+
+    /// Granite Switch writes text and makes decisions, in contexts of their
+    /// own. What a question leaves behind does not change an answer.
+    #[test]
+    fn one_model_writes_and_decides() {
+        let file = "decide/tiny-granite-switch-4.1-8b-for-testing-Q4_0.gguf";
+        let Some(path) = test_model(file) else {
+            return;
+        };
+        let model = Arc::new(Model::load(path).unwrap());
+        let config = SessionConfig {
+            n_ctx: 512,
+            threads: 2,
+            ..Default::default()
+        };
+        let session = Session::new(model.clone(), config).unwrap();
+        let decider = Decider::over(session.sibling()).unwrap();
+        let template = model.chat_format();
+        let mut server = Server::new(model, Pool::new(session, 1, false), template);
+        let say = r#"{"messages": [{"role": "user", "content": "Hi"}], "temperature": 0,
+            "max_tokens": 8, "cache_prompt": true}"#;
+        let question = r#"{"state": "It rains.", "questions": {"wet": {"type": "noul",
+            "instructions": "Is the street wet?"}}}"#;
+        let post = |server: &Server, path: &str, body: &str| {
+            let (status, _, answer) = ask(server, path, "application/json", body.as_bytes());
+            (
+                status,
+                Json::parse(&String::from_utf8(answer).unwrap()).unwrap(),
+            )
+        };
+        let text = |server: &Server| {
+            let (status, answer) = post(server, "/v1/chat/completions", say);
+            assert_eq!(status, 200, "{answer:?}");
+            let choices = answer.get("choices").and_then(Json::as_array).unwrap();
+            choices[0].get("message").unwrap().clone()
+        };
+        let before = text(&server);
+        assert_eq!(post(&server, "/v1/systemone", question).0, 501);
+        server.set_decider(decider);
+        let sure = |server: &Server| {
+            let (status, answer) = post(server, "/v1/systemone", question);
+            assert_eq!(status, 200, "{answer:?}");
+            let answer = answer.get("answers").and_then(|all| all.get("wet"));
+            answer.unwrap().get("noul").and_then(Json::as_f64).unwrap()
+        };
+        let first = sure(&server);
+        assert!(first > 0.0 && first < 1.0, "{first}");
+        assert_eq!(text(&server), before);
+        assert_eq!(sure(&server), first);
+        let does = server.modalities();
+        let output = does.get("output_modalities").unwrap().to_text();
+        assert_eq!(output, r#"["text","decisions"]"#);
     }
 
     /// Whatever notation a model has, its calls are of the tools there are, with

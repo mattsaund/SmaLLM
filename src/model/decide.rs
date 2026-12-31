@@ -1,14 +1,13 @@
-//! The heads of decision models, which score the options of questions
-//! instead of writing text.
+//! Where decision models, which score the options of questions instead of
+//! writing text, have their scores.
 //!
-//! The blocks read a prompt in which the questions and their options are
-//! spans of tokens. A head then reads what came out there. There are two:
-//!
-//! - vLLM's Decision 2 answers one question per prompt. It compares the last
-//!   token of each option with the last one of the question.
-//! - Clef answers all questions of a prompt together. The options read the
-//!   prompt, the questions read their options, each other and the prompt, and
-//!   then each option is compared with its question.
+//! - Most answer with a label. The score of an option is the logit of its
+//!   label after the prompt, as if the model went on to write it.
+//! - vLLM's Decision 2 has a head that compares the last token of each option
+//!   with the last one of the question, of which a prompt has one.
+//! - Clef's head answers all questions of a prompt together. The options read
+//!   the prompt, the questions read their options, each other and the prompt,
+//!   and then each option is compared with its question.
 
 #[cfg(test)]
 mod tests;
@@ -19,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 use crate::kernels::{self, Kernels};
 
-use super::config::{Config, Decision};
+use super::config::{Config, Decision, DecisionFamily};
 use super::forward::read_row;
 use super::media::{Prompt, Run};
 use super::rwkv::layer_norm;
@@ -43,6 +42,14 @@ pub struct Asked {
     pub kind: QuestionKind,
     pub text: Range<usize>,
     pub options: Vec<Range<usize>>,
+}
+
+/// A prompt that is answered with one of several labels.
+#[derive(Clone, Debug)]
+pub struct Labeled {
+    pub prompt: Prompt,
+    /// The tokens that say each of them. The likeliest one counts.
+    pub labels: Vec<Vec<u32>>,
 }
 
 /// The head of a decision model.
@@ -172,11 +179,22 @@ impl Network {
 }
 
 impl DecisionHead {
-    /// Binds the head of a model with these settings.
-    pub(super) fn bind(file: &Gguf, config: &Config, decision: &Decision) -> Result<DecisionHead> {
-        Ok(match decision.heads {
-            0 => DecisionHead::Each(Box::new(EachHead::bind(file, config.n_embd)?)),
-            _ => DecisionHead::Joint(Box::new(JointHead::bind(file, config.n_embd, decision)?)),
+    /// Binds the head of a model with these settings, if it has one.
+    pub(super) fn bind(
+        file: &Gguf,
+        config: &Config,
+        decision: &Decision,
+    ) -> Result<Option<DecisionHead>> {
+        let d = config.n_embd;
+        Ok(match decision.family {
+            DecisionFamily::Decision2 => {
+                Some(DecisionHead::Each(Box::new(EachHead::bind(file, d)?)))
+            }
+            DecisionFamily::Clef => {
+                let head = JointHead::bind(file, d, decision)?;
+                Some(DecisionHead::Joint(Box::new(head)))
+            }
+            _ => None,
         })
     }
 }
@@ -474,13 +492,47 @@ fn unit(row: &mut [f32]) {
 const CHUNK: usize = 256;
 
 impl Session {
+    /// The scores of the labels of every prompt: how likely the model is to
+    /// write each of them after it. What all of them begin with is read once.
+    pub(crate) fn decide_by_labels(&mut self, prompts: &[Labeled]) -> Result<Vec<Vec<f32>>> {
+        let Some((first, others)) = prompts.split_first() else {
+            return Ok(Vec::new());
+        };
+        // At least the last token is left to read of each.
+        let mut shared = match others {
+            [] => 0,
+            _ => first.prompt.len().saturating_sub(1),
+        };
+        for other in others {
+            let both = first.prompt.tokens().iter().zip(other.prompt.tokens());
+            let same = both.take_while(|(a, b)| a == b).count();
+            shared = shared.min(same).min(other.prompt.len().saturating_sub(1));
+        }
+        let shared = first.prompt.floor(shared);
+        let scores = prompts.iter().map(|own| {
+            let state = self.read_to_end(&own.prompt, shared)?;
+            let tokens = own.labels.iter().flatten();
+            let tokens: Vec<Range<u32>> = tokens.map(|&token| token..token + 1).collect();
+            let logits = self.logits_among(&state, &tokens)?;
+            let mut rest = &logits[..];
+            let scores = own.labels.iter().map(|label| {
+                let (own, others) = rest.split_at(label.len());
+                rest = others;
+                own.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            });
+            Ok(scores.collect())
+        });
+        scores.collect()
+    }
+
     /// The scores of every option of the questions in `prompt`, in order.
-    /// Only for decision models. The questions and their options are text.
+    /// Only for models that have a head for it. The questions and their
+    /// options are text.
     pub(crate) fn decide(&mut self, prompt: &Prompt, asked: &[Asked]) -> Result<Vec<f32>> {
         let model = std::sync::Arc::clone(self.model());
         let decision = model.config().decision;
         let (Some(head), Some(decision)) = (&model.weights().extras.decision, decision) else {
-            return Err(Error::invalid("this is not a decision model"));
+            return Err(Error::invalid("this model has no head for decisions"));
         };
         let spans = || {
             let options = asked.iter().flat_map(|question| &question.options);

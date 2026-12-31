@@ -63,8 +63,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         };
         row("encoder", encoder);
     }
-    if model.is_decision() {
-        row("head", "scores the options of questions".to_string());
+    if let Some(decision) = &config.decision {
+        let family = decision.family.name();
+        row(
+            "decisions",
+            format!("scores the options of questions ({family})"),
+        );
     }
     if model.is_speech() {
         row("speech", "the text side of a speech model".to_string());

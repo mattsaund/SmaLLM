@@ -746,14 +746,93 @@ pub struct Diffusion {
     pub blocks: bool,
 }
 
-/// The settings of a decision model's head. See `decide.rs`.
+/// The families of decision models. Each was trained on prompts of its own,
+/// and its answers are read in a place of its own. A file names its family in
+/// `<architecture>.decision.type`. What sets them apart in the prompt and the
+/// answer is in `decide/family.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionFamily {
+    /// Its head compares the options of all questions of a request with
+    /// their questions.
+    Clef,
+    /// vLLM's Decision 2. Its head compares the options of one question with
+    /// the question.
+    Decision2,
+    /// These answer with the logits of a code for each option, such as `A`.
+    OpenJev,
+    Lev,
+    Nimble,
+    PplxDecider,
+    H2oLightning,
+    /// This one writes text too.
+    GraniteSwitch,
+    /// The same, read both ways: every token of the prompt sees the others.
+    VllmD3,
+    /// Liquid AI's D1. A code may have several tokens.
+    Lfm2D1,
+    /// D1 on LFM3, which reads up to 16 questions after one state, both ways.
+    Lfm3D1,
+    Lfm3D1Omni,
+    /// It compares what comes out at the end of each option with what comes
+    /// out at the end of the prompt.
+    Kev,
+    /// Two more blocks score each option at a mark of its own.
+    Laya,
+    Lfm2D1Omni,
+    /// It tells whether a text says what an image shows.
+    MiniCpmOcrJev,
+}
+
+impl DecisionFamily {
+    /// Every family, by the name that files have for it.
+    const NAMES: [(&'static str, DecisionFamily); 16] = [
+        ("clef", DecisionFamily::Clef),
+        ("vllm-decision2", DecisionFamily::Decision2),
+        ("openjev", DecisionFamily::OpenJev),
+        ("lev", DecisionFamily::Lev),
+        ("nimble", DecisionFamily::Nimble),
+        ("pplx-decider", DecisionFamily::PplxDecider),
+        ("h2o-lightning", DecisionFamily::H2oLightning),
+        ("granite-switch", DecisionFamily::GraniteSwitch),
+        ("vllm-d3", DecisionFamily::VllmD3),
+        ("lfm2-d1", DecisionFamily::Lfm2D1),
+        ("lfm3-d1", DecisionFamily::Lfm3D1),
+        ("lfm3-d1-omni", DecisionFamily::Lfm3D1Omni),
+        ("kev", DecisionFamily::Kev),
+        ("laya", DecisionFamily::Laya),
+        ("lfm2-d1-omni", DecisionFamily::Lfm2D1Omni),
+        ("openbmb-minicpm-ocr-jev", DecisionFamily::MiniCpmOcrJev),
+    ];
+
+    /// The family that a file calls `name`.
+    pub fn from_name(name: &str) -> Option<DecisionFamily> {
+        let found = DecisionFamily::NAMES
+            .iter()
+            .find(|(known, _)| *known == name);
+        found.map(|&(_, family)| family)
+    }
+
+    /// What files call it.
+    pub fn name(self) -> &'static str {
+        let found = DecisionFamily::NAMES
+            .iter()
+            .find(|(_, known)| *known == self);
+        found.map_or("", |&(name, _)| name)
+    }
+
+    /// Whether its models write text as well.
+    pub fn writes(self) -> bool {
+        self == DecisionFamily::GraniteSwitch
+    }
+}
+
+/// The settings of a decision model. See `decide.rs`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Decision {
-    /// What its norms add to the variance.
+    pub family: DecisionFamily,
+    /// What the norms of its head add to the variance.
     pub eps: f32,
-    /// The attention heads of one that decides all questions of a prompt
-    /// together, and its blocks of either kind. Zero for one that scores each
-    /// option by itself.
+    /// Clef's head: its attention heads, and its blocks of either kind.
     pub heads: usize,
     pub routing: usize,
     pub joint: usize,
@@ -1195,7 +1274,7 @@ pub struct Config {
     pub cross: Option<Cross>,
     /// The settings of a diffusion model.
     pub diffusion: Option<Diffusion>,
-    /// The settings of a decision model's head.
+    /// The settings of a decision model.
     pub decision: Option<Decision>,
     /// How a draft model guesses for another model.
     pub draft: Option<Draft>,

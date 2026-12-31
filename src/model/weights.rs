@@ -1331,7 +1331,7 @@ impl Extras {
                 None => None,
             },
             decision: match &config.decision {
-                Some(decision) => Some(DecisionHead::bind(file, config, decision)?),
+                Some(decision) => DecisionHead::bind(file, config, decision)?,
                 None => None,
             },
             draft: match &config.draft {

@@ -546,52 +546,74 @@ fn every_golden_file_has_a_test() {
     }
 }
 
-/// What a decision model answers about texts, images and sounds, against
-/// llama.cpp's server. The model is a tiny one with random weights.
-/// `golden/decide.json` comes from `tools/reference/decide.py`.
+/// What decision models answer about texts, images and sounds, against
+/// llama.cpp's server. The models are tiny ones with random weights, one of
+/// every family. `golden/decide.json` comes from `tools/reference/decide.py`.
 #[test]
-fn tiny_clef_omni_decides() {
+fn tiny_models_decide() {
     use smallm::decide::Decider;
     use smallm::media::Projector;
-    let name = "tiny-clef-omni";
-    let (Some(model), Some(encoders)) = (
-        find_model(name, "decide/tiny-clef-omni-for-testing-Q4_0.gguf"),
-        find_model(name, "decide/mmproj-tiny-clef-omni-for-testing-Q8_0.gguf"),
-    ) else {
-        return;
-    };
-    let config = SessionConfig {
-        n_ctx: 2048,
-        threads: 4,
-        ..Default::default()
-    };
-    let mut decider = Decider::new(Arc::new(Model::load(&model).unwrap()), config).unwrap();
-    let encoders = Projector::open(&encoders).unwrap();
-    decider.set_encoders(Arc::new(encoders)).unwrap();
     let text = std::fs::read_to_string(golden_dir().join("decide.json")).unwrap();
     let golden = Json::parse(&text).unwrap();
     let questions = golden.get("questions").unwrap();
-    for case in golden.get("cases").and_then(Json::as_array).unwrap() {
+    let cases = golden.get("cases").and_then(Json::as_array).unwrap();
+    let requests = cases.iter().map(|case| {
         let Json::Object(mut request) = with_files(case, "") else {
             panic!("a case is an object")
         };
-        let asked = match case.get("asked").and_then(Json::as_array) {
-            None => questions.clone(),
-            Some(names) => {
-                let names = names.iter().filter_map(Json::as_str);
-                let asked = names.map(|name| {
-                    let question = questions.get(name).unwrap();
-                    (name.to_string(), question.clone())
-                });
-                Json::Object(asked.collect())
-            }
+        let names = case.get("asked").and_then(Json::as_array).unwrap();
+        let names = names.iter().filter_map(Json::as_str);
+        let asked = names.map(|name| {
+            let question = questions.get(name).unwrap();
+            (name.to_string(), question.clone())
+        });
+        request.push(("questions".to_string(), Json::Object(asked.collect())));
+        Json::Object(request)
+    });
+    let requests: Vec<Json> = requests.collect();
+    let Some(Json::Object(models)) = golden.get("models") else {
+        panic!("models")
+    };
+    for (name, about) in models {
+        let file = format!("decide/{name}-for-testing-Q4_0.gguf");
+        let Some(model) = find_model(name, &file) else {
+            continue;
         };
-        request.push(("questions".to_string(), asked));
-        let decisions = decider.answer(&Json::Object(request)).unwrap();
-        let what = case.get("state").unwrap().to_text();
-        let tokens = case.get("tokens").and_then(Json::as_usize);
-        assert_eq!(Some(decisions.input_tokens), tokens, "{what}");
-        assert_same_answers(&decisions.answers, case.get("answers").unwrap(), &what);
+        let config = SessionConfig {
+            n_ctx: 8192,
+            threads: 4,
+            ..Default::default()
+        };
+        let mut decider = Decider::new(Arc::new(Model::load(&model).unwrap()), config).unwrap();
+        if about.get("sees") == Some(&Json::Bool(true)) {
+            let file = format!("decide/mmproj-{name}-for-testing-Q8_0.gguf");
+            let encoders = Projector::open(find_model(name, &file).unwrap()).unwrap();
+            decider.set_encoders(Arc::new(encoders)).unwrap();
+        }
+        // How the two engines round rows of quantized weights shows in the
+        // answers of models with random weights, most of all in this one's.
+        // With the weights as floats they agree to 0.00003.
+        let within = if name == "tiny-clef" { 0.004 } else { 0.001 };
+        let answers = about.get("answers").and_then(Json::as_array).unwrap();
+        assert_eq!(answers.len(), requests.len(), "{name}");
+        for ((case, request), expected) in cases.iter().zip(&requests).zip(answers) {
+            let what = format!("{name}: {}", case.to_text());
+            let answer = match expected {
+                // One for other models.
+                Json::Null => continue,
+                Json::String(_) => {
+                    assert!(decider.answer(request).is_err(), "{what}");
+                    continue;
+                }
+                _ => decider.answer(request),
+            };
+            let answer = answer.unwrap_or_else(|error| panic!("{what}: {error}"));
+            let [tokens, answers] = expected.as_array().unwrap() else {
+                panic!("{what}")
+            };
+            assert_eq!(Some(answer.input_tokens), tokens.as_usize(), "{what}");
+            assert_same_answers(&answer.answers, answers, within, &what);
+        }
     }
 }
 
@@ -635,11 +657,11 @@ fn with_files(value: &Json, key: &str) -> Json {
     })
 }
 
-/// Checks that two answers have the same members, and numbers that are about
-/// the same.
-fn assert_same_answers(got: &Json, expected: &Json, what: &str) {
+/// Checks that two answers have the same members, and numbers that differ by
+/// less than `within`.
+fn assert_same_answers(got: &Json, expected: &Json, within: f64, what: &str) {
     if let (Some(a), Some(b)) = (got.as_f64(), expected.as_f64()) {
-        assert!((a - b).abs() < 0.002, "{what}: {a}, not {b}");
+        assert!((a - b).abs() < within, "{what}: {a}, not {b}");
         return;
     }
     match (got, expected) {
@@ -647,7 +669,7 @@ fn assert_same_answers(got: &Json, expected: &Json, what: &str) {
             assert_eq!(a.len(), b.len(), "{what}: {got:?}");
             for (name, part) in b {
                 let ours = got.get(name).unwrap_or(&Json::Null);
-                assert_same_answers(ours, part, &format!("{what} {name}"));
+                assert_same_answers(ours, part, within, &format!("{what} {name}"));
             }
         }
         _ => assert_eq!(got, expected, "{what}"),

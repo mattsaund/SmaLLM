@@ -7,9 +7,9 @@
 
 use super::meta::{Meta, latent};
 use super::{
-    Activation, Beside, Chunks, Config, Cross, CrossSource, Decay, Decision, DeltaNet, Diffusion,
-    Draft, Gating, Hyper, Indexer, LayerSpec, Lightning, MAX_TAPS, Merge, Mixer, Mixing, Mla,
-    Passes, QkNorms, Rope, Rwkv, Scored, Ssm, Temperature,
+    Activation, Beside, Chunks, Config, Cross, CrossSource, Decay, Decision, DecisionFamily,
+    DeltaNet, Diffusion, Draft, Gating, Hyper, Indexer, LayerSpec, Lightning, MAX_TAPS, Merge,
+    Mixer, Mixing, Mla, Passes, QkNorms, Rope, Rwkv, Scored, Ssm, Temperature,
 };
 use crate::error::{Error, Result};
 
@@ -412,33 +412,42 @@ fn deepstack(meta: &Meta, n_layer: usize) -> Result<usize> {
     }
 }
 
-/// The settings of Clef's head, which decides all questions of a request
-/// together. It is on the layers of Qwen3.5, or Qwen3-Omni's (Clef Omni), or
-/// Qwen 4 Exp's (Clef 2).
-fn joint_decision(meta: &Meta) -> Result<Decision> {
+/// The settings of a decision model, for a file that says it is one. Clef's
+/// head is on the layers of Qwen3.5, or Qwen3-Omni's (Clef Omni), or Qwen 4
+/// Exp's (Clef 2), and Decision 2's on those of Qwen3. The other families are
+/// models of known architectures.
+fn decision(meta: &Meta) -> Result<Option<Decision>> {
+    let family = match (meta.text("decision.type"), meta.arch) {
+        (_, "clef" | "clef-omni" | "clef2") => DecisionFamily::Clef,
+        (_, "vllm-decision2") => DecisionFamily::Decision2,
+        (Some(name), _) => DecisionFamily::from_name(name)
+            .ok_or_else(|| Error::unsupported(format!("decision models of the type {name}")))?,
+        (None, _) => return Ok(None),
+    };
+    let mut decision = Decision {
+        family,
+        eps: 0.0,
+        heads: 0,
+        routing: 0,
+        joint: 0,
+    };
     let blocks = |key: &str| {
         let blocks = meta.usize(key).filter(|&blocks| blocks <= 512);
         blocks.ok_or_else(|| Error::format(format!("missing or invalid {key}")))
     };
-    Ok(Decision {
-        heads: Some(meta.required("decision.head_count")?)
+    if matches!(family, DecisionFamily::Clef | DecisionFamily::Decision2) {
+        let eps = meta.f32("attention.layer_norm_epsilon");
+        let missing = || Error::format("a decision head without an epsilon");
+        decision.eps = eps.ok_or_else(missing)?;
+    }
+    if family == DecisionFamily::Clef {
+        decision.heads = Some(meta.required("decision.head_count")?)
             .filter(|heads| (1..=1 << 12).contains(heads))
-            .ok_or_else(|| Error::format("a decision head without attention heads"))?,
-        routing: blocks("decision.routing_block_count")?,
-        joint: blocks("decision.block_count")?,
-        ..decision(meta)?
-    })
-}
-
-/// The settings of a head that scores the options of one question.
-fn decision(meta: &Meta) -> Result<Decision> {
-    let eps = meta.f32("attention.layer_norm_epsilon");
-    Ok(Decision {
-        eps: eps.ok_or_else(|| Error::format("a decision head without an epsilon"))?,
-        heads: 0,
-        routing: 0,
-        joint: 0,
-    })
+            .ok_or_else(|| Error::format("a decision head without attention heads"))?;
+        decision.routing = blocks("decision.routing_block_count")?;
+        decision.joint = blocks("decision.block_count")?;
+    }
+    Ok(Some(decision))
 }
 
 /// The multipliers of Granite models, which MiniCPM shares.
@@ -521,9 +530,7 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
     let (window, rope_scale) = (*window, *rope_scale);
     let (n_embd, n_layer) = (config.n_embd, config.n_layer);
     let arch = config.arch.clone();
-    if matches!(arch.as_str(), "clef" | "clef-omni" | "clef2") {
-        config.decision = Some(joint_decision(meta)?);
-    }
+    config.decision = decision(meta)?;
 
     match arch.as_str() {
         // Llama weights are stored so that neighbors rotate together.
@@ -535,9 +542,10 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
             config.rope = Rope::Pairs;
             config.norm_after_rotation = true;
         }
-        "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" | "exaone" | "openelm" => {}
-        // Qwen3, with a head that scores the options of a question.
-        "vllm-decision2" => config.decision = Some(decision(meta)?),
+        // Decision 2 is a Qwen3 with a head that scores the options of a
+        // question.
+        "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "olmoe" | "exaone" | "openelm"
+        | "vllm-decision2" => {}
         // Qwen3-Next and Qwen3.5: three of four layers are gated delta nets.
         // The attention of the others has a gate on every output. Clover is
         // built like Qwen3.5. Clef is one with a head that decides the

@@ -176,7 +176,7 @@ SmaLLM/
 │   │   ├── draft/listed.rs  which tokens a draft model scores
 │   │   ├── draft/tests.rs   its tests
 │   │   ├── given.rs         the hidden states that one gives to its draft model
-│   │   ├── decide.rs        the heads of decision models
+│   │   ├── decide.rs        what the options of decision models score, and their heads
 │   │   ├── decide/tests.rs  its tests
 │   │   ├── encoder.rs       encoder models (BERT), and T5's encoder
 │   │   ├── encoder/pass.rs  the pass through an encoder's blocks
@@ -363,7 +363,14 @@ SmaLLM/
 │   ├── sampler/infill.rs    the step that ends what fills a gap in code
 │   ├── request.rs           requests as JSON, for the server and the C API
 │   ├── decide.rs            decision models: questions answered without text
-│   ├── decide/tests.rs      its tests
+│   ├── decide/              its parts
+│   │   ├── family.rs        what sets the families of these models apart
+│   │   ├── request.rs       the questions, images and sounds of a request
+│   │   ├── texts.rs         texts as the models were trained to read them
+│   │   ├── labels.rs        the labels of options, and their tokens
+│   │   ├── spans.rs         prompts with marks around questions and options
+│   │   ├── answer.rs        answers from scores
+│   │   └── tests.rs         its tests
 │   ├── evaluate.rs          measures of a model: how well it predicts a text
 │   ├── evaluate/            the other measures
 │   │   ├── saved.rs         probabilities in a file, and how far others are from them
@@ -554,7 +561,7 @@ SmaLLM/
 │       ├── prompt.cpp       the prompts of speech models' templates, for tests/golden/tts
 │       ├── sampling.py      odds after llama.cpp's sampling steps, for
 │       │                    tests/golden/sampling.json
-│       ├── decide.py        answers of a decision model in llama.cpp's server,
+│       ├── decide.py        answers of decision models in llama.cpp's server,
 │       │                    for tests/golden/decide.json
 │       ├── standard.patch   llama.cpp's encoders as the models were trained
 │       ├── quant.c          the vectors in tests/golden/quant

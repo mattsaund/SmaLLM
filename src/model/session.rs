@@ -1146,6 +1146,36 @@ impl Session {
     /// [`eval_prompt`](Self::eval_prompt) for a goal of the last place, or of
     /// the media that ends the prompt.
     fn read_prompt(&mut self, prompt: &Prompt, from: usize, goal: Goal<'_>) -> Result<()> {
+        self.admit_prompt(prompt, from)?;
+        self.run_prompt(prompt, from, goal);
+        Ok(())
+    }
+
+    /// Reads `prompt` for the final hidden state of its last place, which
+    /// [`logits_among`](Self::logits_among) reads. The context goes back to
+    /// where the prompt differs from it.
+    ///
+    /// The prompts of a group all begin with the first `shared` places. The
+    /// recurrent states are kept there, where the next prompt goes back to,
+    /// and not before the last token.
+    pub(super) fn read_to_end(&mut self, prompt: &Prompt, shared: usize) -> Result<Vec<f32>> {
+        let held = common(self.tokens(), prompt.tokens());
+        self.truncate(prompt.floor(held.min(prompt.len().saturating_sub(1))));
+        let mut from = self.tokens().len();
+        self.admit_prompt(prompt, from)?;
+        if from < shared {
+            self.run_prompt(&prompt.slice(0..shared), from, Goal::Start);
+            self.context_mut().save_recurrent();
+            from = shared;
+        }
+        let mut state = vec![0.0; self.model.config().n_embd];
+        self.run_prompt(prompt, from, Goal::End(&mut state));
+        Ok(state)
+    }
+
+    /// Whether places `from..` of `prompt` can be appended to the context.
+    /// Makes room for them.
+    fn admit_prompt(&mut self, prompt: &Prompt, from: usize) -> Result<()> {
         if from >= prompt.len() {
             return Err(Error::invalid("nothing to evaluate"));
         }
@@ -1176,7 +1206,6 @@ impl Session {
         let needed = self.tokens().len() + tokens.len();
         self.context_mut().kv.reserve_devices(needed)?;
         self.context_mut().share_media(prompt);
-        self.run_prompt(prompt, from, goal);
         Ok(())
     }
 
@@ -1273,6 +1302,8 @@ impl Session {
             let tokens = &prompt.tokens()[at..];
             match goal_at(len) {
                 goal @ (Goal::State | Goal::Last) => self.run(tokens, goal),
+                // These say themselves where a recurrent state is kept.
+                goal @ (Goal::Start | Goal::End(_)) => self.run_batches(tokens, &[], goal, false),
                 goal => self.run_batches(tokens, &[], goal, true),
             }
         }
@@ -1682,7 +1713,16 @@ impl Session {
                 };
                 match &mut goal {
                     Goal::Last if final_batch => forward(Want::Last(logits)),
-                    Goal::Last | Goal::State | Goal::Rows => forward(Want::State),
+                    Goal::End(state) if final_batch => {
+                        forward(Want::Hidden(&mut |index, hidden| {
+                            if done + index + 1 == end {
+                                state.copy_from_slice(hidden);
+                            }
+                        }));
+                    }
+                    Goal::Last | Goal::End(_) | Goal::State | Goal::Start | Goal::Rows => {
+                        forward(Want::State);
+                    }
                     // The numbers of the tokens are those of the whole call.
                     Goal::Logits(each) => {
                         forward(Want::Logits(&mut |index, scores| {
@@ -1837,8 +1877,12 @@ fn placed<'a>(
 enum Goal<'e> {
     /// What later tokens need, and nothing else.
     State,
+    /// The same for the start that several prompts have in common.
+    Start,
     /// The logits after the last token.
     Last,
+    /// The final hidden state of the last token.
+    End(&'e mut [f32]),
     /// The logits after each of a few tokens.
     Rows,
     /// The logits after every token, after some of them, or the hidden state
