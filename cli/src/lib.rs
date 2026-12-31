@@ -3,6 +3,7 @@
 //! | File          | Role                                               |
 //! |---------------|----------------------------------------------------|
 //! | `args.rs`     | Parses options.                                    |
+//! | `names.rs`    | The names that llama.cpp has for options.          |
 //! | `commands/`   | One file per command.                              |
 //! | `server/`     | The HTTP API behind `smallm serve`.                |
 //! | `batch/`      | The jobs of `smallm batch`.                        |
@@ -22,6 +23,7 @@ mod config;
 mod crc32;
 mod failure;
 mod models;
+mod names;
 mod screen;
 mod server;
 mod term;

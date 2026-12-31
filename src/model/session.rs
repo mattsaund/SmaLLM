@@ -35,6 +35,10 @@ use crate::pulse;
 /// Context length used when the caller does not choose one.
 const DEFAULT_CONTEXT: usize = 4096;
 
+/// A context window as long as the one that the model was trained with
+/// ([`SessionConfig::n_ctx`]).
+pub const WHOLE_CONTEXT: usize = usize::MAX;
+
 /// What [`Session::tokens`] has at positions that embeddings took. No
 /// vocabulary has it. Rows of media have numbers of their own, which are
 /// not this one (see [`Media::tokens`]).
@@ -78,7 +82,8 @@ fn readable(prompt: Prompt) -> Prompt {
 #[derive(Clone, Default)]
 pub struct SessionConfig {
     /// Context window in tokens. Zero picks the model's training context,
-    /// capped at 4096. Any size is accepted: the cache grows as it fills.
+    /// capped at 4096, and [`WHOLE_CONTEXT`] all of it. Any size is accepted:
+    /// the cache grows as it fills.
     pub n_ctx: usize,
     /// Threads to generate with. Zero picks one per performance core, and
     /// uses fewer of them where steps of one token are faster so.
@@ -275,10 +280,10 @@ impl Session {
     /// once. Such an input must fit in one batch.
     pub(crate) fn unchecked(model: Arc<Model>, config: SessionConfig) -> Result<Session> {
         let c = model.config();
-        let n_ctx = if config.n_ctx == 0 {
-            c.n_ctx_train.min(DEFAULT_CONTEXT)
-        } else {
-            config.n_ctx
+        let n_ctx = match config.n_ctx {
+            0 => c.n_ctx_train.min(DEFAULT_CONTEXT),
+            WHOLE_CONTEXT => c.n_ctx_train,
+            n_ctx => n_ctx,
         };
         if c.learned_positions && n_ctx > c.n_ctx_train {
             return Err(Error::invalid(format!(

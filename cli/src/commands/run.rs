@@ -31,7 +31,7 @@ use super::{
 use crate::args::{self, Args, Spec, switch, value};
 use crate::term;
 
-const SPECS: [Spec; 9] = [
+const SPECS: [Spec; 10] = [
     value(
         "max-tokens",
         Some('n'),
@@ -49,6 +49,11 @@ const SPECS: [Spec; 9] = [
         "The prompt, for one that begins with a dash, or as llama.cpp takes it",
     ),
     value("file", Some('f'), "Read the prompt from a file"),
+    switch(
+        "escape",
+        Some('e'),
+        "Take \\n, \\t and the like in the prompt for what they stand for",
+    ),
     value("stop", None, "Stop when this text appears. May be repeated"),
     value(
         "session",
@@ -91,7 +96,8 @@ pub fn help() -> String {
     format!(
         "Usage: smallm run <model> [prompt] [options]\n\n\
          Answers the prompt and exits. Without a prompt, opens a chat.\n\
-         The model is a .gguf file or the name of a downloaded model.\n\
+         The model is a .gguf file, the name of a downloaded model, or\n\
+         hf.co/user/name:quantization, downloaded the first time.\n\
          With --image, a model that sees answers about images, and with\n\
          --audio, a model that hears writes sounds down when there is no\n\
          prompt. Their encoders, an mmproj file, are found next to the\n\
@@ -138,7 +144,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     super::add_drafter(&mut session, &args)?;
     let (overflow, keep) = super::overflow_options(&args)?;
     let options = Options {
-        max_tokens: args.number("max-tokens")?.unwrap_or(0),
+        max_tokens: args.count("max-tokens")?.unwrap_or(0),
         reasoning_budget: super::reasoning_budget(&args)?,
         sampler: sampler_config(&args, model)?,
         stop: args.all("stop"),
@@ -479,17 +485,22 @@ fn one_shot_prompt(args: &Args) -> Result<Option<String>, String> {
 
 /// The prompt from the command line or from the file it names.
 fn given_prompt(args: &Args) -> Result<Option<String>, String> {
-    if let Some(path) = args.get("file") {
-        return std::fs::read_to_string(path)
-            .map(Some)
-            .map_err(|error| format!("{path}: {error}"));
-    }
     let words = args.rest(1);
-    match args.get("prompt") {
-        Some(_) if !words.is_empty() => Err(format!("there is a second prompt: '{}'", words[0])),
-        Some(prompt) => Ok(Some(prompt.to_string())),
-        None => Ok((!words.is_empty()).then(|| words.join(" "))),
-    }
+    let prompt = match (args.get("file"), args.get("prompt")) {
+        (Some(path), _) => {
+            let text = std::fs::read_to_string(path);
+            Some(text.map_err(|error| format!("{path}: {error}"))?)
+        }
+        (None, Some(_)) if !words.is_empty() => {
+            return Err(format!("there is a second prompt: '{}'", words[0]));
+        }
+        (None, Some(prompt)) => Some(prompt.to_string()),
+        (None, None) => (!words.is_empty()).then(|| words.join(" ")),
+    };
+    Ok(match args.has("escape") {
+        true => prompt.as_deref().map(super::unescape),
+        false => prompt,
+    })
 }
 
 /// Prints a piece of the answer as it arrives. Returns false to stop the
@@ -797,6 +808,11 @@ mod tests {
         let args = parse(&["model", "-p", "- 1 is"]);
         assert_eq!(one_shot_prompt(&args).unwrap().as_deref(), Some("- 1 is"));
         assert!(one_shot_prompt(&parse(&["model", "Why?", "-p", "What?"])).is_err());
+        // As llama.cpp takes it, with what a shell makes awkward to type.
+        let args = parse(&["-e", "-m", "model", "-n", "8", "-p", r"One.\nTwo\'s."]);
+        let prompt = one_shot_prompt(&args).unwrap();
+        assert_eq!(prompt.as_deref(), Some("One.\nTwo's."));
+        assert_eq!(args.positional(0), Some("model"));
 
         let path = std::env::temp_dir().join(format!("smallm-prompt-{}", std::process::id()));
         std::fs::write(&path, "from a file").unwrap();

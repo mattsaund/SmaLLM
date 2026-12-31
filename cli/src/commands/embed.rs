@@ -88,7 +88,7 @@ fn embedder(args: &Args, usage: &str) -> Result<Embedder, String> {
             "{name} generates text: use 'smallm run'. To make embeddings with it, choose a --pooling"
         ));
     };
-    let threads = args.number("threads")?.unwrap_or(0);
+    let threads = args.count("threads")?.unwrap_or(0);
     Embedder::with_pooling(Arc::clone(&loaded.model), threads, pooling)
         .map_err(|error| error.to_string())
 }
@@ -144,7 +144,7 @@ fn vocoder(args: &Args) -> Result<Option<Vocoder>, String> {
     let Some(file) = file.ok().and_then(|file| file.ok()).filter(Vocoder::is_in) else {
         return Ok(None);
     };
-    let threads = args.number("threads")?.unwrap_or(0);
+    let threads = args.count("threads")?.unwrap_or(0);
     let vocoder = Vocoder::from_gguf(file, threads);
     vocoder.map(Some).map_err(|error| error.to_string())
 }

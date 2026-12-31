@@ -112,7 +112,7 @@ pub use media::{
     Canvas, Layout, Lead, MEDIA_BIT, Media, Placed, Prompt, hash_bytes, is_media, media_token,
 };
 pub use profile::{Phase, Profile};
-pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start};
+pub use session::{Input, NO_TOKEN, Session, SessionConfig, Start, WHOLE_CONTEXT};
 pub(crate) use shared::Batch;
 pub use vocoder::Vocoder;
 pub use weights::{

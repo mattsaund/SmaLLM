@@ -3767,8 +3767,26 @@ fn limits_are_enforced() {
         Err(Error::ContextFull { .. })
     ));
 
+    // As long as the model was trained for, up to a limit unless all of it is
+    // wanted.
+    for (arch, wanted, n_ctx) in [
+        ("llama", 0, 512),
+        ("rwkv7", 0, 4096),
+        ("rwkv7", WHOLE_CONTEXT, 1 << 20),
+    ] {
+        let config = SessionConfig {
+            n_ctx: wanted,
+            threads: 1,
+            ..Default::default()
+        };
+        let model = load(&TinyModel::new(arch, TensorType::F32));
+        assert_eq!(
+            Session::new(model, config).unwrap().n_ctx(),
+            n_ctx,
+            "{arch}"
+        );
+    }
     let mut session = Session::new(Arc::clone(&model), SessionConfig::default()).unwrap();
-    assert_eq!(session.n_ctx(), 512);
     assert!(matches!(session.eval(&[40]), Err(Error::Invalid(_))));
     assert!(session.tokens().is_empty());
 

@@ -106,7 +106,17 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Images and sounds in the C API and the Python binding**, from files, and from
   pixels or samples in memory, as a camera or a microphone gives them. What the
   encoder made of one may be asked about as often as you like.
-- `smallm run` takes its prompt after `-p` too, as llama.cpp's programs do.
+- **Commands written for llama.cpp work as they are.** `smallm serve` and
+  `smallm run` know the names that `llama-server` and `llama-cli` have for options, and
+  say so when one does nothing here. `-hf user/name:quantization` takes a model from
+  Hugging Face and downloads it the first time, and so does
+  `smallm run hf.co/user/name:quantization`, as with Ollama. A token in `HF_TOKEN`
+  opens gated models.
+- `smallm serve` has a name for its model (`--alias`), several keys (`--api-key a,b` and
+  `--api-key-file`), a limit for answers to requests without one (`--max-tokens`) and
+  `--no-mmproj`. `-c 0` is all of the context that a model was trained with.
+- `smallm run` takes its prompt after `-p` too, as llama.cpp's programs do, and `-e`
+  reads `\n` in it as the end of a line.
 - One model that loads no longer keeps a server of several from answering for the
   others. A client that stops reading gives its context back after ten minutes.
   A request that is too large is told so, where its connection was reset.

@@ -13,8 +13,9 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 
 use crate::args::{self, Args, Spec, switch};
 use crate::models::{self, human_bytes};
@@ -30,7 +31,9 @@ const PREFERRED: [&str; 5] = ["q4_k_m", "q4_0", "q5_k_m", "q8_0", "q6_k"];
 pub fn pull_help() -> String {
     "Usage: smallm pull <user/repo>[:quantization]\n       smallm pull <url>\n\n\
      Downloads a GGUF model from Hugging Face, or from any URL. A\n\
-     repository's encoder of images, its mmproj file, comes with the model.\n\n\
+     repository's encoder of images, its mmproj file, comes with the model.\n\
+     A token of yours in HF_TOKEN opens your private repositories, and models\n\
+     whose terms you have accepted on Hugging Face.\n\n\
      Examples:\n\
      \x20 smallm pull bartowski/SmolLM2-135M-Instruct-GGUF\n\
      \x20 smallm pull Qwen/Qwen2.5-0.5B-Instruct-GGUF:q8_0\n"
@@ -44,6 +47,86 @@ enum Source {
     Url(String),
     /// A Hugging Face repository and an optional quantization tag.
     Repo { repo: String, tag: Option<String> },
+}
+
+/// Whether a model is named by where it comes from, rather than by its file or its
+/// name here: `hf.co/user/name:quantization`, as Ollama has it too, or a URL.
+pub fn is_place(name: &str) -> bool {
+    let places = ["hf.co/", "huggingface.co/", "https://", "http://"];
+    places.iter().any(|place| name.starts_with(place))
+}
+
+/// The file of a model that is named by where it comes from, downloaded unless
+/// it is here. Nothing is asked of the network when it is, so a server starts
+/// without one too.
+pub fn find_or_fetch(place: &str) -> Result<PathBuf, String> {
+    // A command wants to know several times, for the encoders next to the model
+    // and the like.
+    static FOUND: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+    let mut found = FOUND
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, path)) = found.iter().find(|(other, _)| other == place) {
+        return Ok(path.clone());
+    }
+    let source = parse_source(place)?;
+    let dir = models::models_dir();
+    let here = match &source {
+        Source::Url(url) => {
+            let path = url.split(['?', '#']).next().unwrap_or(url);
+            let file = dir.join(base_name(path));
+            file.is_file().then_some(file)
+        }
+        Source::Repo { repo, tag } => {
+            let tag = tag.as_ref().map(|tag| [tag.as_str()]);
+            let tags = tag.as_ref().map_or(&PREFERRED[..], |tag| &tag[..]);
+            came_from(&dir, place).or_else(|| models::of_repository(&dir, repo, tags))
+        }
+    };
+    let path = match here {
+        Some(path) => path,
+        None => {
+            let path = fetch(source)?;
+            note(&dir, place, &path);
+            path
+        }
+    };
+    found.push((place.to_string(), path.clone()));
+    Ok(path)
+}
+
+/// The file in the folder of the models that says which of them came from where, for
+/// those whose names do not tell. It has a line for each, the place and the file.
+const PLACES: &str = "places.txt";
+
+/// The file in `dir` that was downloaded for `place`, if it still is there.
+fn came_from(dir: &Path, place: &str) -> Option<PathBuf> {
+    let places = std::fs::read_to_string(dir.join(PLACES)).ok()?;
+    let mut lines = places
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once('\t'));
+    let (_, name) = lines.find(|(other, _)| *other == place)?;
+    let path = dir.join(base_name(name));
+    path.is_file().then_some(path)
+}
+
+/// Writes down that `path` was downloaded for `place`. Where that fails, the network
+/// is asked again the next time.
+fn note(dir: &Path, place: &str, path: &Path) {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let mut open = OpenOptions::new();
+    if let Ok(mut file) = open.create(true).append(true).open(dir.join(PLACES)) {
+        let _ = file.write_all(format!("{place}\t{name}\n").as_bytes());
+    }
+}
+
+/// The last part of a path, which is all that is taken from the names in a repository.
+/// A file has to end up in the folder of the models.
+fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or_default()
 }
 
 /// Parses the argument of `smallm pull`.
@@ -169,11 +252,10 @@ fn choose_file(files: &[(String, u64)], tag: Option<&str>) -> Result<String, Str
 /// 8-bit file, which is half the size of 16-bit floats and sees as well,
 /// else 16-bit floats, else the file with the shortest name.
 fn choose_encoder(files: &[(String, u64)]) -> Option<String> {
-    let base = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
     let encoders: Vec<&String> = files
         .iter()
         .map(|(path, _)| path)
-        .filter(|path| models::is_encoder_file(&base(path)))
+        .filter(|path| models::is_encoder_file(base_name(path)))
         .collect();
     let with = |tag: &str| {
         let found = encoders
@@ -194,21 +276,61 @@ fn choose_encoder(files: &[(String, u64)]) -> Option<String> {
         })
 }
 
+/// The line of curl's settings that shows Hugging Face `token`. It opens the models of
+/// its owner, and those whose terms the owner has accepted.
+fn credentials(url: &str, token: Option<&str>) -> Option<String> {
+    let token = token?.trim();
+    let is_token = !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    (is_token && url.starts_with("https://huggingface.co/"))
+        .then(|| format!("header = \"Authorization: Bearer {token}\"\n"))
+}
+
+/// Starts curl for `url`. The token in `HF_TOKEN` goes through its input, as everyone on
+/// a machine can read the arguments of a program. curl keeps it from other hosts.
+fn curl(arguments: &[&str], url: &str) -> Result<Child, String> {
+    let token = std::env::var("HF_TOKEN").ok();
+    let settings = credentials(url, token.as_deref());
+    let mut command = Command::new("curl");
+    command.args(arguments);
+    match settings {
+        Some(_) => command.args(["--config", "-"]).stdin(Stdio::piped()),
+        None => command.stdin(Stdio::null()),
+    };
+    command
+        .arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(curl_missing)?;
+    if let (Some(mut input), Some(settings)) = (child.stdin.take(), settings) {
+        // If it has ended already, its own message says why.
+        let _ = input.write_all(settings.as_bytes());
+    }
+    Ok(child)
+}
+
+/// Whether curl was told that something is not there, or not for everyone. Hugging Face
+/// says the same of a repository that is private and of one that does not exist.
+fn is_refused(complaint: &str) -> bool {
+    let codes = ["error: 401", "error: 403", "error: 404"];
+    codes.iter().any(|code| complaint.contains(code))
+}
+
 /// Runs curl and returns what it printed.
 fn curl_text(url: &str) -> Result<String, String> {
-    let output = Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-time",
-            "60",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(curl_missing)?;
+    let arguments = [
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-time",
+        "60",
+    ];
+    let output = curl(&arguments, url)?
+        .wait_with_output()
+        .map_err(|error| format!("could not run curl: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "could not fetch {url}: {}",
@@ -236,9 +358,17 @@ struct RepoFile {
 
 /// Lists the files of a Hugging Face repository.
 fn repo_files(repo: &str) -> Result<Vec<RepoFile>, String> {
-    let listing = curl_text(&format!(
-        "https://huggingface.co/api/models/{repo}/tree/main?recursive=true"
-    ))?;
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
+    let listing = curl_text(&url).map_err(|complaint| {
+        let has_token = std::env::var_os("HF_TOKEN").is_some();
+        match (is_refused(&complaint), has_token) {
+            (false, _) => complaint,
+            (true, false) => format!("Hugging Face has no repository {repo}, or it is private"),
+            (true, true) => format!(
+                "Hugging Face has no repository {repo}, or does not show it for the token in HF_TOKEN"
+            ),
+        }
+    })?;
     let json = Json::parse(&listing)
         .map_err(|error| format!("unexpected answer from Hugging Face: {error}"))?;
     let entries = json
@@ -265,19 +395,15 @@ fn repo_files(repo: &str) -> Result<Vec<RepoFile>, String> {
 /// The size of the file at `url`, from the headers of a request that reads
 /// none of it. `None` when the server does not say.
 fn remote_size(url: &str) -> Option<u64> {
-    let output = Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--location",
-            "--head",
-            "--max-time",
-            "60",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let arguments = [
+        "--fail",
+        "--silent",
+        "--location",
+        "--head",
+        "--max-time",
+        "60",
+    ];
+    let output = curl(&arguments, url).ok()?.wait_with_output().ok()?;
     // After redirects, the last length is the file's own.
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -339,25 +465,19 @@ fn download(screen: &mut Screen, item: &Download<'_>, dest: &Path) -> Result<(),
         );
     }
 
-    let mut command = Command::new("curl");
-    command.args([
+    let mut arguments = vec![
         "--fail",
         "--location",
         "--silent",
         "--show-error",
         "--retry",
         "3",
-    ]);
+    ];
+    let start = already.to_string();
     if already > 0 {
-        command.args(["--continue-at", &already.to_string()]);
+        arguments.extend(["--continue-at", &start]);
     }
-    let mut child = command
-        .arg(item.url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(curl_missing)?;
+    let mut child = curl(&arguments, item.url)?;
     let mut output = child.stdout.take().ok_or("curl gave no output")?;
     let mut file = OpenOptions::new()
         .create(true)
@@ -407,10 +527,18 @@ fn download(screen: &mut Screen, item: &Download<'_>, dest: &Path) -> Result<(),
         .wait()
         .map_err(|error| format!("could not run curl: {error}"))?;
     if !status.success() {
-        return Err(format!(
-            "the download failed: {}. Run the command again to resume it.",
-            complaint.trim().trim_start_matches("curl: ")
-        ));
+        if received == 0 {
+            let _ = std::fs::remove_file(&partial);
+        }
+        let complaint = complaint.trim().trim_start_matches("curl: ");
+        let next = match is_refused(complaint) && item.url.contains("//huggingface.co/") {
+            true => {
+                "Some models are only for people who have accepted their terms on Hugging Face. \
+                 A token in HF_TOKEN shows that you have"
+            }
+            false => "Run the command again to resume it",
+        };
+        return Err(format!("the download failed: {complaint}. {next}."));
     }
     screen.log(
         "Received",
@@ -478,9 +606,30 @@ struct Fetch {
 
 pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &[])?;
-    let source = parse_source(args.positional(0).ok_or_else(pull_help)?)?;
+    let first = fetch(parse_source(args.positional(0).ok_or_else(pull_help)?)?)?;
+    let file = first.file_name().unwrap_or_default().to_string_lossy();
+    let name = match Part::parse(&file) {
+        Some(part) => part.name.to_string(),
+        None => file.trim_end_matches(".gguf").to_string(),
+    };
+    // A speech model speaks and does not chat, unless it sees as well, as
+    // LFM3-Omni does.
+    let file = Gguf::open(models::encoders_beside(&first)).ok();
+    let has = |key: &str| file.as_ref().and_then(|file| file.get_bool(key)) == Some(true);
+    let speaks = has("clip.has_gen_audio_encoder");
+    if !speaks || has("clip.has_vision_encoder") {
+        println!("Run it with: smallm run {name}");
+    }
+    if speaks {
+        println!("Have it speak with: smallm speak {name} \"Hello there.\"");
+    }
+    Ok(())
+}
+
+/// Downloads a model and what goes with it, as far as it is not here. Returns
+/// its file, the first one when it is in several.
+fn fetch(source: Source) -> Result<PathBuf, String> {
     let mut screen = Screen::new();
-    let base_name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_string();
     // The encoder of images, fetched after the model and named for it.
     let mut encoder: Option<Fetch> = None;
     let mut fetches: Vec<Fetch> = match source {
@@ -491,7 +640,7 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
                 return Err("the URL must point at a .gguf file".to_string());
             }
             let fetch = |path: String| Fetch {
-                name: base_name(&path),
+                name: base_name(&path).to_string(),
                 url: path + rest,
                 size: 0,
                 sha256: None,
@@ -531,7 +680,7 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
                     .ok_or("the chosen file is not in the listing")?;
                 fetches.push(Fetch {
                     url: format!("https://huggingface.co/{repo}/resolve/main/{path}"),
-                    name: base_name(&path),
+                    name: base_name(&path).to_string(),
                     size: file.size,
                     sha256: file.sha256.clone(),
                 });
@@ -561,10 +710,6 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let first = dir.join(&fetches[0].name);
-    let name = match Part::parse(&fetches[0].name) {
-        Some(part) => part.name.to_string(),
-        None => fetches[0].name.trim_end_matches(".gguf").to_string(),
-    };
     let encoder_file = models::encoders_beside(&first);
     if let Some(mut fetch) = encoder.take() {
         screen.log(
@@ -639,18 +784,7 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
         screen.log("Saved", &first.display().to_string());
     }
     screen.finish();
-    // A speech model speaks and does not chat, unless it sees as well, as
-    // LFM3-Omni does.
-    let file = Gguf::open(&encoder_file).ok();
-    let has = |key: &str| file.as_ref().and_then(|file| file.get_bool(key)) == Some(true);
-    let speaks = has("clip.has_gen_audio_encoder");
-    if !speaks || has("clip.has_vision_encoder") {
-        println!("Run it with: smallm run {name}");
-    }
-    if speaks {
-        println!("Have it speak with: smallm speak {name} \"Hello there.\"");
-    }
-    Ok(())
+    Ok(first)
 }
 
 /// The options of `smallm rm`.
@@ -762,6 +896,61 @@ mod tests {
         Source::Repo {
             repo: repo.to_string(),
             tag: tag.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_place_is_not_taken_for_a_file() {
+        for place in ["hf.co/a/b", "huggingface.co/a/b:q8_0", "https://a.b/c.gguf"] {
+            assert!(is_place(place) && parse_source(place).is_ok(), "{place}");
+        }
+        for name in ["models/a.gguf", "a/b", "qwen", "hf.co"] {
+            assert!(!is_place(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_found_by_the_place_it_came_from() {
+        let dir = std::env::temp_dir().join(format!("smallm-places-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = "hf.co/ggml-org/test-model-stories260K";
+        assert_eq!(came_from(&dir, place), None);
+        for (place, name) in [
+            (place, "old.gguf"),
+            ("hf.co/a/b:q8_0", "b.gguf"),
+            (place, "stories260K-f32.gguf"),
+        ] {
+            std::fs::write(dir.join(name), "").unwrap();
+            note(&dir, place, &dir.join(name));
+        }
+        let newest = dir.join("stories260K-f32.gguf");
+        assert_eq!(came_from(&dir, place), Some(newest.clone()));
+        assert_eq!(came_from(&dir, "hf.co/a/b"), None);
+        // One that was deleted is downloaded again.
+        std::fs::remove_file(newest).unwrap();
+        assert_eq!(came_from(&dir, place), None);
+        // Nothing outside of the folder is taken for a model.
+        std::fs::write(dir.join(PLACES), "hf.co/a/b\t../../etc/passwd\n").unwrap();
+        assert_eq!(came_from(&dir, "hf.co/a/b"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(base_name("a/b\\..\\c.gguf"), "c.gguf");
+    }
+
+    #[test]
+    fn a_token_is_shown_to_hugging_face_only() {
+        let file = "https://huggingface.co/a/b/resolve/main/c.gguf";
+        let line = "header = \"Authorization: Bearer hf_Ab1\"\n";
+        assert_eq!(credentials(file, Some("hf_Ab1\n")).as_deref(), Some(line));
+        assert_eq!(credentials(file, None), None);
+        assert_eq!(credentials(file, Some("")), None);
+        // This would be another line of settings.
+        assert_eq!(credentials(file, Some("a\"\nurl = \"b")), None);
+        for other in [
+            "http://huggingface.co/a",
+            "https://huggingface.co.example.com/a",
+            "https://example.com/huggingface.co/a.gguf",
+        ] {
+            assert_eq!(credentials(other, Some("hf_Ab1")), None, "{other}");
         }
     }
 

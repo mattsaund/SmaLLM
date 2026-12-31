@@ -532,7 +532,7 @@ fn answer(args: &Args, model: &Arc<Model>, path: &Path) -> Result<(), String> {
     let sound = sound::read_sound(heard)?;
     let listener = open_listener(args, model, path)?;
     let config = SessionConfig {
-        n_ctx: args.number("ctx")?.unwrap_or(listener.context()),
+        n_ctx: super::context_option(args)?.unwrap_or(listener.context()),
         ..session_config(args)?
     };
     let mut session = Session::new(Arc::clone(model), config).map_err(|e| e.to_string())?;
@@ -623,7 +623,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let mut talker = Talker::new(&args, model, &path)?;
     let config = SessionConfig {
-        n_ctx: args.number("ctx")?.unwrap_or(talker.context()),
+        n_ctx: super::context_option(&args)?.unwrap_or(talker.context()),
         ..session_config(&args)?
     };
     let mut session = match talker.needs_session() {
@@ -689,8 +689,8 @@ pub fn open_vocoder(args: &Args, model: &Path) -> Result<Vocoder, String> {
         )?,
     };
     let threads = args
-        .number("threads-batch")?
-        .or(args.number("threads")?)
+        .count("threads-batch")?
+        .or(args.count("threads")?)
         .unwrap_or(0);
     let shown = path.display();
     let file = Gguf::open(&path).map_err(|error| format!("{shown}: {error}"))?;
@@ -739,8 +739,8 @@ fn options(args: &Args, defaults: Options) -> Result<Options, String> {
     sampler.top_k = args.number("top-k")?.unwrap_or(sampler.top_k);
     let clock = SystemTime::now().duration_since(UNIX_EPOCH);
     let clock = clock.map_or(0, |time| time.as_nanos() as u64);
-    sampler.seed = args.number("seed")?.unwrap_or(clock);
-    options.max_tokens = args.number("max-tokens")?.unwrap_or(options.max_tokens);
+    sampler.seed = args.count("seed")?.unwrap_or(clock);
+    options.max_tokens = args.count("max-tokens")?.unwrap_or(options.max_tokens);
     options.guide = args.has("guide");
     options.stream = args.has("stream");
     options.steps = args.number("steps")?.unwrap_or(options.steps);

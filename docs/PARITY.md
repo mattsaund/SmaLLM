@@ -292,6 +292,8 @@ seconds (llama.cpp 1.3 and 2.3).
 | Split across machines | No | Yes (RPC) | No |
 | Ready-made programs | Linux (x86-64, ARM64, ARMv7, ARMv6, RISC-V), macOS, Windows, FreeBSD, OpenBSD, NetBSD, DragonFly BSD and illumos. [PLATFORMS.md](PLATFORMS.md) has the systems it is built from source on | Linux (x86-64, ARM64, IBM Z), macOS on Apple silicon, Windows and Android (b13598) | Linux, macOS and Windows (0.40.25) |
 | CPU affinity option | Yes (`--cpus`, Linux and Android) | Yes | No |
+| Commands of `llama-server` and `llama-cli` | Taken as they are, for the options that both have | Yes | No |
+| Models by their place on Hugging Face | Yes (`hf.co/user/name:quantization`, `-hf`, `HF_TOKEN` for gated ones) | Yes (`-hf`) | Yes (`hf.co/...`) |
 | Locking weights in memory | Yes (`--mlock`) | Yes (`--mlock`) | Yes |
 
 ## Models and formats

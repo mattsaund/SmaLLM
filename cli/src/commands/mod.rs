@@ -35,7 +35,7 @@ use smallm::model::CacheType;
 use smallm::request;
 use smallm::sampler::Step;
 use smallm::tensor::type_name;
-use smallm::{Model, SamplerConfig, Session, SessionConfig};
+use smallm::{Model, SamplerConfig, Session, SessionConfig, WHOLE_CONTEXT};
 
 use crate::args::{Args, Spec, switch, value};
 use crate::models;
@@ -597,12 +597,21 @@ fn device_option(args: &Args) -> Result<DeviceChoice, String> {
     Ok(DeviceChoice::Devices(chosen))
 }
 
+/// The context window of `--ctx`, if there is one. Zero is as long a one as the
+/// model was trained with, as in llama.cpp.
+pub fn context_option(args: &Args) -> Result<Option<usize>, String> {
+    Ok(match args.number("ctx")? {
+        Some(0) => Some(WHOLE_CONTEXT),
+        other => other,
+    })
+}
+
 /// Reads the session options.
 pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
     Ok(SessionConfig {
-        n_ctx: args.number("ctx")?.unwrap_or(0),
-        threads: args.number("threads")?.unwrap_or(0),
-        batch_threads: args.number("threads-batch")?.unwrap_or(0),
+        n_ctx: context_option(args)?.unwrap_or(0),
+        threads: args.count("threads")?.unwrap_or(0),
+        batch_threads: args.count("threads-batch")?.unwrap_or(0),
         batch: args.number("batch")?.unwrap_or(0),
         steady: false,
         kernels: None,
@@ -612,7 +621,7 @@ pub fn session_config(args: &Args) -> Result<SessionConfig, String> {
                 .ok_or_else(|| format!("unknown cache type '{name}'. Known: f16, q8, q4, f32"))?,
         },
         device: device_option(args)?,
-        gpu_layers: args.number("gpu-layers")?,
+        gpu_layers: args.count("gpu-layers")?,
     })
 }
 
@@ -703,12 +712,12 @@ pub fn sampler_config(args: &Args, model: &Model) -> Result<SamplerConfig, Strin
             }
         },
         logit_bias,
-        seed: args.number("seed")?.unwrap_or(clock_seed),
+        seed: args.count("seed")?.unwrap_or(clock_seed),
     })
 }
 
-/// Replaces `\n`, `\r`, `\t`, `\"` and `\\` with what they stand for, as a
-/// shell makes them awkward to type.
+/// Replaces `\n`, `\r`, `\t`, `\'`, `\"` and `\\` with what they stand for, as
+/// a shell makes them awkward to type.
 fn unescape(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars();
@@ -721,7 +730,7 @@ fn unescape(text: &str) -> String {
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
-            Some(c @ ('"' | '\\')) => out.push(c),
+            Some(c @ ('\'' | '"' | '\\')) => out.push(c),
             Some(c) => out.extend(['\\', c]),
             None => out.push('\\'),
         }
@@ -765,6 +774,10 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
         let source = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
         let format = Format::own(&source, model.tokenizer());
         Some(format.map_err(|error| format!("{path}: {error}"))?)
+    } else if let Some(source) = args.get("template").filter(|name| name.contains('{')) {
+        // llama.cpp takes the text of a template in the place of a name.
+        let format = Format::own(source, model.tokenizer());
+        Some(format.map_err(|error| format!("--template: {error}"))?)
     } else if let Some(name) = args.get("template") {
         let template = Template::from_name(name).ok_or_else(|| {
             let known: Vec<&str> = Template::ALL.iter().map(|t| t.name()).collect();

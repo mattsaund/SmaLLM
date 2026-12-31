@@ -175,6 +175,12 @@ def main():
         ".TP",
         "\\fBSMALLM_CONFIG\\fR",
         roff("The settings file to use instead of the usual one."),
+        ".TP",
+        "\\fBHF_TOKEN\\fR",
+        roff(
+            "A token of Hugging Face, for downloads of private models and of those whose "
+            "terms its owner has accepted."
+        ),
         ".SH EXAMPLES",
         ".nf",
         roff("smallm pull bartowski/SmolLM2-135M-Instruct-GGUF"),

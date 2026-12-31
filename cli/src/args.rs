@@ -6,6 +6,8 @@
 
 use std::str::FromStr;
 
+use crate::names::{self, Here};
+
 /// One option a command accepts.
 pub struct Spec {
     /// The long name, used as `--name`.
@@ -16,6 +18,19 @@ pub struct Spec {
     pub takes_value: bool,
     /// One line for the help text.
     pub help: &'static str,
+}
+
+impl Spec {
+    /// Whether `name` means this option, as it is typed, with its dashes.
+    fn is_called(&self, name: &str) -> bool {
+        match name.strip_prefix("--") {
+            Some(long) => self.long == long,
+            None => {
+                let mut letters = name[1..].chars();
+                letters.next() == self.short && letters.next().is_none()
+            }
+        }
+    }
 }
 
 /// Shorthand for an option that takes a value.
@@ -48,11 +63,15 @@ pub struct Args {
 }
 
 impl Args {
-    /// Parses `raw` against the options in `specs`.
+    /// Parses `raw` against the options in `specs`, which may also have the names that
+    /// llama.cpp has for them.
     pub fn parse(raw: impl Iterator<Item = String>, specs: &[Spec]) -> Result<Args, String> {
         let mut args = Args::default();
         let mut raw = raw.peekable();
         let mut options_ended = false;
+        let mut idle = Vec::new();
+        // What `-ub` says goes before what `-b` says, whichever comes first.
+        let mut together = None;
         while let Some(arg) = raw.next() {
             if options_ended || arg == "-" || !arg.starts_with('-') {
                 args.positional.push(arg);
@@ -67,26 +86,53 @@ impl Args {
                 Some((name, value)) if arg.starts_with("--") => (name, Some(value.to_string())),
                 _ => (arg.as_str(), None),
             };
-            let spec = specs
-                .iter()
-                .find(|spec| match name.strip_prefix("--") {
-                    Some(long) => spec.long == long,
-                    None => {
-                        let mut letters = name[1..].chars();
-                        letters.next() == spec.short && letters.next().is_none()
-                    }
-                })
-                .ok_or_else(|| format!("unknown option '{name}'"))?;
-            let value = match (spec.takes_value, inline) {
-                (true, Some(value)) => Some(value),
-                (true, None) => Some(
-                    raw.next()
-                        .ok_or_else(|| format!("option '{name}' needs a value"))?,
-                ),
-                (false, None) => None,
+            let is_ours = |long: &str| specs.iter().any(|spec| spec.long == long);
+            let here = match specs.iter().find(|spec| spec.is_called(name)) {
+                Some(spec) if spec.takes_value => Some(Here::Value(spec.long, names::same)),
+                Some(spec) => Some(Here::Switch(spec.long)),
+                None => names::here(name).filter(|here| here.option().is_none_or(is_ours)),
+            };
+            let here = here.ok_or_else(|| format!("unknown option '{name}'"))?;
+            let value = match (here.takes_value(raw.peek().map(String::as_str)), inline) {
+                (true, Some(value)) => value,
+                (true, None) => raw
+                    .next()
+                    .ok_or_else(|| format!("option '{name}' needs a value"))?,
+                (false, None) => String::new(),
+                (false, Some(value)) if here.is_nothing() => value,
                 (false, Some(_)) => return Err(format!("option '{name}' does not take a value")),
             };
-            args.options.push((spec.long, value));
+            match here {
+                Here::Value(long, read) => {
+                    let value = read(&value);
+                    if names::is_micro_batch(name) {
+                        together.clone_from(&value);
+                    }
+                    args.options.push((long, value));
+                }
+                Here::Switch(long) => args.options.push((long, None)),
+                Here::Set(long, value) => args.options.push((long, Some(value.to_string()))),
+                Here::Model(read) => {
+                    if let Some(model) = read(&value) {
+                        args.positional.insert(0, model);
+                    }
+                }
+                Here::Only(values) if !values.contains(&&value[..]) => {
+                    let values = values.join(" or ");
+                    return Err(format!("option '{name}' is {values} here, not '{value}'"));
+                }
+                Here::Usual(_) | Here::Only(_) => {}
+                Here::Idle(_) => idle.push(name.to_string()),
+            }
+        }
+        if let Some(value) = together {
+            args.options.push(("batch", Some(value)));
+        }
+        if !idle.is_empty() {
+            eprintln!(
+                "smallm: options of llama.cpp that do nothing here: {}",
+                idle.join(", ")
+            );
         }
         // Settings from the settings file fill in options not given here.
         if let Some(settings) = crate::config::get() {
@@ -155,6 +201,16 @@ impl Args {
             .collect();
         lines.sort();
         lines.into_iter().map(|(_, _, line)| line).collect()
+    }
+
+    /// The value of option `long`, a number of something. Below zero stands for none, as in
+    /// llama.cpp, where that is no limit, a random number or what the program finds best.
+    pub fn count<T: FromStr>(&self, long: &str) -> Result<Option<T>, String> {
+        let is_none = |text: &str| text.parse::<i64>().is_ok_and(|number| number < 0);
+        match self.get(long) {
+            Some(text) if is_none(text) => Ok(None),
+            _ => self.number(long),
+        }
     }
 
     /// The value of option `long`, parsed as a number.
@@ -251,6 +307,51 @@ mod tests {
                 .is_err()
         );
         assert_eq!(parse(&[]).unwrap().number::<usize>("threads"), Ok(None));
+    }
+
+    /// The options of a server, as far as the test below needs them.
+    const SERVE: [Spec; 8] = [
+        value("ctx", Some('c'), ""),
+        value("batch", Some('b'), ""),
+        value("gpu-layers", None, ""),
+        value("cache-type", None, ""),
+        value("parallel", None, ""),
+        value("port", Some('p'), ""),
+        value("overflow", None, ""),
+        value("threads", Some('t'), ""),
+    ];
+
+    #[test]
+    fn a_command_of_llama_server_works_as_it_is() {
+        let serve = |command: &str| {
+            let words = command.split_whitespace().map(str::to_string);
+            Args::parse(words, &SERVE)
+        };
+        let args = serve(
+            "-m models/a.gguf --ctx-size 8192 -ub 256 -b 2048 -ngl all -ctk q8_0 -np 2 -fa --port \
+             80 --jinja --metrics --no-mmap --cache-reuse 256 --no-context-shift -fa on -t -1",
+        )
+        .unwrap();
+        assert_eq!(args.rest(0), ["models/a.gguf"]);
+        assert_eq!(args.number::<usize>("ctx"), Ok(Some(8192)));
+        assert_eq!(args.number::<usize>("batch"), Ok(Some(256)));
+        assert_eq!(args.number::<usize>("gpu-layers"), Ok(Some(usize::MAX)));
+        assert_eq!(args.get("cache-type"), Some("q8"));
+        assert_eq!(args.count::<usize>("parallel"), Ok(Some(2)));
+        assert_eq!(args.number::<u16>("port"), Ok(Some(80)));
+        assert_eq!(args.get("overflow"), Some("stop"));
+        assert_eq!(args.count::<usize>("threads"), Ok(None));
+        // One that is as it would be without the option goes before the settings file.
+        let args = serve("-ngl auto").unwrap();
+        assert!(args.has("gpu-layers") && args.get("gpu-layers").is_none());
+        // What this command has no option for, and what nothing here does.
+        assert!(serve("--temperature 0.5").is_err());
+        assert!(serve("--rope-scaling yarn").is_err());
+        assert!(serve("--reasoning-format auto").is_ok());
+        assert!(serve("--reasoning-format none").is_err());
+        // The model comes first, wherever it is named.
+        let run = Args::parse(["hello", "-m", "a"].map(str::to_string).into_iter(), &[]).unwrap();
+        assert_eq!(run.rest(0), ["a", "hello"]);
     }
 
     #[test]

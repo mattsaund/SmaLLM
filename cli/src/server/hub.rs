@@ -77,8 +77,8 @@ pub struct Hub {
     open: Open,
     /// How many models stay loaded.
     most: usize,
-    /// When set, requests must carry it as a bearer token.
-    api_key: Option<String>,
+    /// Requests must carry one of these as a bearer token, if there are any.
+    api_keys: Vec<String>,
     connections: AtomicUsize,
     /// Requests so far, which numbers them.
     requests: AtomicUsize,
@@ -111,7 +111,7 @@ impl Hub {
         models: Vec<(String, String)>,
         open: Open,
         most: usize,
-        api_key: Option<String>,
+        api_keys: Vec<String>,
     ) -> Hub {
         let single = models.len() == 1;
         let entries = models.into_iter().map(|(name, id)| Entry {
@@ -126,7 +126,7 @@ impl Hub {
             single,
             open,
             most,
-            api_key,
+            api_keys,
             connections: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
         }
@@ -267,7 +267,7 @@ impl Hub {
         let local = out
             .local_addr()
             .is_ok_and(|address| address.ip().is_loopback());
-        if self.api_key.is_none() && websocket::is_from_elsewhere(request, local) {
+        if self.api_keys.is_empty() && websocket::is_from_elsewhere(request, local) {
             let message = "pages of other sites may not connect to a server without an API key";
             return send_error(out, 403, message);
         }
@@ -291,7 +291,8 @@ impl Hub {
 
     /// Whether a client with `key` may use the server.
     fn admits(&self, key: Option<&str>) -> bool {
-        self.api_key.is_none() || key == self.api_key.as_deref()
+        self.api_keys.is_empty()
+            || key.is_some_and(|key| self.api_keys.iter().any(|own| own == key))
     }
 
     /// Answers a request, or hands it to the model it is for.
@@ -505,7 +506,9 @@ mod tests {
         let hub = |key: Option<&str>| {
             let open = Box::new(|_: &str| Err("no model is here".to_string()));
             let models = vec![("a".to_string(), "a".to_string())];
-            let hub = Arc::new(Hub::new(models, open, 1, key.map(str::to_string)));
+            // One of two keys, where it needs any.
+            let keys = key.map(|key| vec!["another".to_string(), key.to_string()]);
+            let hub = Arc::new(Hub::new(models, open, 1, keys.unwrap_or_default()));
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             std::thread::spawn(move || hub.run(listener));
@@ -570,7 +573,7 @@ mod tests {
             Err(format!("{name} is broken"))
         });
         let names = ["a", "b"].map(|name| (name.to_string(), name.to_string()));
-        let hub = &Hub::new(names.to_vec(), open, 2, None);
+        let hub = &Hub::new(names.to_vec(), open, 2, Vec::new());
         std::thread::scope(|scope| {
             let load = |name: &'static str| {
                 scope.spawn(move || {
@@ -598,7 +601,7 @@ mod tests {
     fn a_request_that_is_too_large_is_told_so() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let hub = Hub::new(Vec::new(), Box::new(|_| Err(String::new())), 1, None);
+        let hub = Hub::new(Vec::new(), Box::new(|_| Err(String::new())), 1, Vec::new());
         std::thread::scope(|scope| {
             scope.spawn(|| hub.connection(listener.accept().unwrap().0));
             let mut client = TcpStream::connect(address).unwrap();
@@ -620,7 +623,7 @@ mod tests {
     fn a_model_that_cannot_be_loaded_says_why() {
         let names = ["a", "b"].map(|name| (format!("/models/{name}.gguf"), name.to_string()));
         let open = Box::new(|name: &str| Err(format!("{name} is broken")));
-        let hub = Hub::new(names.to_vec(), open, 1, None);
+        let hub = Hub::new(names.to_vec(), open, 1, Vec::new());
         let (status, body) = ask(&hub, "GET", "/v1/models", "");
         assert_eq!(status, 200);
         assert!(

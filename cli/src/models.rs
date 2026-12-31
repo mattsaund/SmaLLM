@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use smallm::gguf::{Part, parts};
 
+use crate::commands::pull;
+
 /// The folder downloaded models are kept in.
 ///
 /// `SMALLM_MODELS`, then the `models` setting, override the default, which
@@ -111,13 +113,33 @@ pub fn list(dir: &Path) -> Vec<Entry> {
 ///
 /// A path to an existing file is used as it is. Anything else is looked up
 /// among the downloaded models: first by exact name, then as a part of a
-/// name, ignoring case, when that singles out one model.
+/// name, ignoring case, when that singles out one model. One that is named by
+/// where it comes from is downloaded the first time.
 pub fn resolve(name: &str) -> Result<PathBuf, String> {
     let path = Path::new(name);
     if path.is_file() {
         return Ok(path.to_path_buf());
     }
+    if pull::is_place(name) {
+        return pull::find_or_fetch(name);
+    }
     resolve_in(&models_dir(), name)
+}
+
+/// The model in `dir` that comes from the repository `repo` on Hugging Face, as
+/// far as names tell: its files are called like the repository, and then after
+/// the quantization, for which `tags` has some in the order to look for them.
+pub fn of_repository(dir: &Path, repo: &str, tags: &[&str]) -> Option<PathBuf> {
+    let base = repo.rsplit('/').next().unwrap_or(repo).to_lowercase();
+    let base = base.trim_end_matches("-gguf");
+    let models = list(dir);
+    let is_called = |model: &&Entry, tag: &str| {
+        let name = model.name.to_lowercase();
+        let rest = name.strip_prefix(base);
+        rest.is_some_and(|rest| rest.trim_start_matches(['-', '.', '_']) == tag.to_lowercase())
+    };
+    let find = |tag: &&str| models.iter().find(|model| is_called(model, tag));
+    tags.iter().find_map(find).map(|model| model.path.clone())
 }
 
 /// The lookup half of [`resolve`], in a given folder.
@@ -242,6 +264,26 @@ mod tests {
         assert_eq!(file("135m").unwrap(), "SmolLM2-135M-Instruct-Q4_K_M.gguf");
         assert!(file("smollm2").unwrap_err().contains("several"));
         assert!(file("llama").unwrap_err().contains("smallm pull"));
+    }
+
+    #[test]
+    fn a_model_of_a_repository_is_found_by_its_name() {
+        let dir = TempDir::new("repository");
+        dir.add("smollm2-135m-instruct-q4_k_m.gguf", 1);
+        dir.add("SmolLM2-135M-Instruct-Q8_0.gguf", 1);
+        dir.add("gemma-3-1b-it-qat-Q4_0.gguf", 1);
+        let file = |repo: &str, tags: &[&str]| {
+            let path = of_repository(&dir.0, repo, tags)?;
+            Some(path.file_name()?.to_str()?.to_string())
+        };
+        let smol = "bartowski/SmolLM2-135M-Instruct-GGUF";
+        let q8 = "SmolLM2-135M-Instruct-Q8_0.gguf";
+        assert_eq!(file(smol, &["q8_0"]).as_deref(), Some(q8));
+        assert_eq!(file(smol, &["q6_k", "Q8_0", "q4_k_m"]).as_deref(), Some(q8));
+        assert_eq!(file(smol, &["q6_k"]), None);
+        // Another model whose name goes on differently.
+        assert_eq!(file("ggml-org/gemma-3-1b-it-GGUF", &["q4_0"]), None);
+        assert!(file("ggml-org/gemma-3-1b-it-qat-GGUF", &["q4_0"]).is_some());
     }
 
     #[test]

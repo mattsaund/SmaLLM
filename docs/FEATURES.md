@@ -583,6 +583,29 @@ generates 4 to 10 percent faster than on all of them.
 `--threads N` keeps the number for generating at N, and `--threads-batch N` the one
 for prompts. `smallm bench` shows what was found, as in `2 of 4 threads`.
 
+## Coming from llama.cpp or Ollama
+
+A command that was written for `llama-server` or `llama-cli` works with
+`smallm serve` or `smallm run` in its place:
+
+```sh
+smallm serve -hf ggml-org/gemma-3-1b-it-GGUF -c 8192 -ngl 99 -fa on --jinja -a gemma
+```
+
+Options that both have take llama.cpp's names as well as ours, the short ones
+too, and values such as `q8_0` for the cache or `-1` for no limit. `-c 0` is as
+much context as the model was trained with. What asks for something that SmaLLM
+does anyway is taken, such as `--jinja` or `--metrics`. What only has to do with
+how llama.cpp works, such as `--no-mmap` or `--cache-reuse`, is taken too, and a
+line says that it does nothing here. Every other option is an error, so none is
+left out in silence. A letter that means something here keeps its meaning: `-s`
+is the system message of `smallm run`, and the seed for `smallm serve`.
+
+`hf.co/user/name:quantization` in the place of a model is one on Hugging Face, as
+for `ollama run`, and `-hf user/name:quantization` is the same. It is downloaded the
+first time. After that nothing is asked of the network. A token in `HF_TOKEN` opens
+your private repositories, and models whose terms you have accepted.
+
 ## Serving
 
 Requests that come at the same time run together, four by default

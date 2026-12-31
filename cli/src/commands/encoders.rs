@@ -297,8 +297,8 @@ pub fn path(
 /// The threads that encoders run on: those that read prompts.
 pub fn threads(args: &Args) -> Result<usize, String> {
     Ok(args
-        .number("threads-batch")?
-        .or(args.number("threads")?)
+        .count("threads-batch")?
+        .or(args.count("threads")?)
         .unwrap_or(0))
 }
 

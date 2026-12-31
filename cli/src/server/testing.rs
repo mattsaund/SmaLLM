@@ -79,7 +79,8 @@ pub fn listen(server: Server, api_key: Option<&str>) -> u16 {
         server.ok_or("it was opened before".to_string())
     };
     let models = vec![("model".to_string(), "model".to_string())];
-    let hub = Hub::new(models, Box::new(open), 1, api_key.map(str::to_string));
+    let keys = api_key.map(str::to_string).into_iter().collect();
+    let hub = Hub::new(models, Box::new(open), 1, keys);
     std::thread::spawn(move || Arc::new(hub).run(listener));
     port
 }

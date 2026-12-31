@@ -80,8 +80,11 @@ fn options(args: &Args, model: &Model, prompt: usize) -> Result<Options, String>
             return Err("give one of --diffusion-eps and --diffusion-block-length".to_string());
         }
     };
-    let canvas = match args.number::<usize>("max-tokens")? {
-        None | Some(0) => args.number("ctx")?.unwrap_or(defaults.canvas),
+    let canvas = match args.count::<usize>("max-tokens")? {
+        None | Some(0) => {
+            let canvas = args.number("ctx")?.filter(|canvas| *canvas > 0);
+            canvas.unwrap_or(defaults.canvas)
+        }
         Some(tokens) => prompt.saturating_add(tokens),
     };
     Ok(Options {

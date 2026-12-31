@@ -96,6 +96,9 @@ pub struct Server {
     /// A seed for every request that gives none. Without it, each request
     /// draws its own.
     pub seed: Option<u64>,
+    /// The most tokens of an answer where the request does not say, from
+    /// `--max-tokens`.
+    pub max_tokens: Option<usize>,
     /// Tokens to guess ahead, from `--draft-max`.
     pub guess: Option<usize>,
     /// Whether the model reads what is after a gap in code before what is
@@ -115,6 +118,7 @@ impl Server {
             sampler: SamplerConfig::from_model_file(model.gguf()),
             model,
             seed: None,
+            max_tokens: None,
             guess: None,
             suffix_first: false,
             reasoning_budget: None,
@@ -297,6 +301,7 @@ impl Server {
             keep: None,
             sampler: SamplerConfig::default(),
             seed: None,
+            max_tokens: None,
             guess: None,
             suffix_first: false,
             reasoning_budget: None,
@@ -657,7 +662,8 @@ impl Server {
         }
         // A model that never ends its answer would keep a context for good.
         if job.options.max_tokens == 0 {
-            job.options.max_tokens = pool.longest();
+            let longest = pool.longest();
+            job.options.max_tokens = self.max_tokens.map_or(longest, |most| most.min(longest));
         }
         job.options.guess = self.guess;
         if job.options.reasoning_budget.is_none() {

@@ -109,8 +109,8 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     is_free(&output, &args)?;
 
     let mut config = session_config(&args)?;
-    let chunk = match config.n_ctx {
-        n_ctx if args.given("ctx") && n_ctx > 0 => n_ctx,
+    let chunk = match args.number("ctx")? {
+        Some(n_ctx) if args.given("ctx") && n_ctx > 0 => n_ctx,
         _ => DEFAULT_CHUNK,
     };
     if chunk < 4 {

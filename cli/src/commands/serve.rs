@@ -21,7 +21,7 @@ use super::speak::{
 };
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, chat_template,
-    describe, load_model, overflow_options, sampler_config, session_config,
+    context_option, describe, load_model, overflow_options, sampler_config, session_config,
 };
 use crate::args::{self, Args, Spec, switch, value};
 use crate::failure::{AGAIN, Failure};
@@ -43,14 +43,33 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 16] = [
+const SPECS: [Spec; 20] = [
     value(
         "host",
         None,
         "Address to listen on (default: 127.0.0.1, this machine only)",
     ),
     value("port", Some('p'), "Port to listen on (default: 8080)"),
-    value("api-key", None, "Require this key as a bearer token"),
+    value(
+        "api-key",
+        None,
+        "Require this key as a bearer token, or one of several with commas between them",
+    ),
+    value(
+        "api-key-file",
+        None,
+        "Require one of the keys in this file, which has one on each line",
+    ),
+    value(
+        "alias",
+        Some('a'),
+        "The name that clients know the model by (default: that of its file)",
+    ),
+    value(
+        "max-tokens",
+        Some('n'),
+        "Stop an answer after this many tokens where the request does not say (default: no limit)",
+    ),
     value(
         "parallel",
         None,
@@ -76,6 +95,11 @@ const SPECS: [Spec; 16] = [
     CHECK_WEIGHTS,
     POOLING,
     MMPROJ,
+    switch(
+        "no-mmproj",
+        None,
+        "Leave an mmproj file that is next to the model alone",
+    ),
     VOICE,
     VOICE_TEXT,
     LANG,
@@ -100,7 +124,9 @@ pub fn help() -> String {
          Serves the model over HTTP, in the API that OpenAI clients speak:\n\
          /v1/chat/completions, /v1/responses and /v1/models. With several\n\
          models, or with none for all that are downloaded, a request's\n\
-         'model' says which. They are loaded when one is wanted.\n\
+         'model' says which. They are loaded when one is wanted. A model\n\
+         named as hf.co/user/name:quantization is downloaded the first time.\n\
+         Options also have the names that llama-server has for them.\n\
          Also /tokenize and /detokenize. An embedding model is served at\n\
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
          model is served at /v1/rerank, and a decision model at\n\
@@ -129,7 +155,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     WATCH.start(stall_limit(&args)?, || term::leave(AGAIN));
     let host = args.get("host").unwrap_or("127.0.0.1");
     let port: u16 = args.number("port")?.unwrap_or(8080);
-    let api_key = args.get("api-key").map(str::to_string);
+    let api_keys = api_keys(&args)?;
     let most = args.number("models-max")?.unwrap_or(MODELS).max(1);
 
     // Clients name the model in requests. The file name is what people know
@@ -154,6 +180,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         return Err(Failure::never(message.to_string()));
     }
     for option in [
+        "alias",
         "lora",
         "control-vector",
         "model-draft",
@@ -166,6 +193,9 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
             return Err(Failure::never(message));
         }
     }
+    if let Some(name) = alias(&args) {
+        list[0].1 = name.to_string();
+    }
 
     let listener = TcpListener::bind((host, port))
         .map_err(|error| Failure::of_system(&format!("cannot listen on {host}:{port}"), &error))?;
@@ -174,7 +204,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         .map_or_else(|_| format!("{host}:{port}"), |address| address.to_string());
     let (first, count) = (list[0].1.clone(), list.len());
     let reachable_by_others = !matches!(host, "127.0.0.1" | "localhost" | "::1");
-    if reachable_by_others && api_key.is_none() {
+    if reachable_by_others && api_keys.is_empty() {
         eprintln!("smallm: warning: other machines can reach this server and no --api-key is set");
     }
     // This comes before anything is read from the model.
@@ -187,7 +217,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         None => None,
     };
     let open = Box::new(move |name: &str| open(name, &args));
-    let hub = Hub::new(list, open, most, api_key);
+    let hub = Hub::new(list, open, most, api_keys);
     // A model that was asked for is loaded now, so that a fault in it shows.
     if given || weights.is_some() {
         hub.model(Some(&first))?;
@@ -204,6 +234,40 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
 
     Arc::new(hub).run(listener);
     Ok(())
+}
+
+/// The name of `--alias`. Of several with commas between them it is the first. The
+/// others find the model as well, as it is the only one.
+fn alias(args: &Args) -> Option<&str> {
+    let names = args.get("alias")?.split(',').map(str::trim);
+    names.into_iter().find(|name| !name.is_empty())
+}
+
+/// The keys that `--api-key` and `--api-key-file` give, of which a request has to
+/// carry one. Without any the server is open to all, so an option that gives none
+/// is an error.
+fn api_keys(args: &Args) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    if let Some(given) = args.get("api-key") {
+        keys.extend(given.split(',').map(str::trim).map(str::to_string));
+    }
+    if let Some(path) = args.get("api-key-file") {
+        let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+        let lines = text.lines().map(str::trim);
+        let before = keys.len();
+        keys.extend(
+            lines
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_string),
+        );
+        if keys.len() == before {
+            return Err(format!("{path} has no keys"));
+        }
+    }
+    match keys.iter().any(|key| key.is_empty()) {
+        true => Err("--api-key has an empty key".to_string()),
+        false => Ok(keys),
+    }
 }
 
 /// Looks at the model once a minute from now on. When a bit of it has flipped,
@@ -261,7 +325,7 @@ pub fn open_model(
     // a context.
     if let Some((_, voice)) = voice.as_ref().filter(|(_, voice)| !voice.needs_session()) {
         let mut server = Server::for_speech(model.clone(), speaking(args, voice.clone())?);
-        server.seed = args.number("seed")?;
+        server.seed = args.count("seed")?;
         return Ok(server);
     }
 
@@ -274,8 +338,8 @@ pub fn open_model(
             return Err("the server makes one vector of a text: choose a --pooling".into());
         }
         let threads = args
-            .number("threads-batch")?
-            .or(args.number("threads")?)
+            .count("threads-batch")?
+            .or(args.count("threads")?)
             .unwrap_or(0);
         let config = SessionConfig {
             threads,
@@ -307,6 +371,7 @@ pub fn open_model(
     let encoders = match args.get("mmproj") {
         _ if model.is_speech() => None,
         Some(path) => Some(models::resolve(path)?),
+        None if args.has("no-mmproj") => None,
         None => find_encoders(&path, model),
     };
     let mut config = match args.given("mmproj") && encoders.is_some() {
@@ -350,7 +415,8 @@ pub fn open_model(
     };
     (server.overflow, server.keep) = overflow_options(args)?;
     server.sampler = sampler_config(args, model)?;
-    server.seed = args.number("seed")?;
+    server.seed = args.count("seed")?;
+    server.max_tokens = args.count("max-tokens")?.filter(|most| *most > 0);
     server.guess = super::guess_option(args)?;
     server.reasoning_budget = super::reasoning_budget(args)?;
     server.slot_folder = args.get("slot-save-path").map(PathBuf::from);
@@ -379,7 +445,7 @@ fn open_decider(
     );
     let encoders = match args.get("mmproj") {
         Some(path) => Some(models::resolve(path)?),
-        None if !decider.takes_media() => None,
+        None if !decider.takes_media() || args.has("no-mmproj") => None,
         None => find_encoders(path, model),
     };
     let mut opened = None;
@@ -408,7 +474,7 @@ fn open_listening(args: &Args, model: &Arc<smallm::Model>, path: &Path) -> Resul
     let listener = open_listener(args, model, path)?;
     eprintln!("{}", describe(model));
     let mut config = session_config(args)?;
-    config.n_ctx = args.number("ctx")?.unwrap_or(listener.context());
+    config.n_ctx = context_option(args)?.unwrap_or(listener.context());
     let session = Session::new(model.clone(), config).map_err(|error| error.to_string())?;
     eprintln!("{}, context {}", super::engine(&session), session.n_ctx());
     eprintln!("listens and speaks at once over a WebSocket at /v1/realtime");
@@ -421,13 +487,13 @@ fn open_listening(args: &Args, model: &Arc<smallm::Model>, path: &Path) -> Resul
         options,
     };
     let mut server = Server::for_listening(model.clone(), listening);
-    server.seed = args.number("seed")?;
+    server.seed = args.count("seed")?;
     Ok(server)
 }
 
 /// The contexts that `--parallel` asks for.
 pub fn parallel(args: &Args) -> Result<Option<usize>, String> {
-    let count: Option<usize> = args.number("parallel")?;
+    let count: Option<usize> = args.count("parallel")?;
     match count {
         Some(count) if !(1..=64).contains(&count) => Err("--parallel must be 1 to 64".into()),
         count => Ok(count),
@@ -508,6 +574,7 @@ fn voice(
     };
     let file = match &named {
         Some(file) => encoders::is_synth(file).then(|| file.clone()),
+        None if args.has("no-mmproj") => None,
         None => encoders::find_synth(path),
     };
     let Some(file) = file else {
@@ -581,4 +648,75 @@ fn outetts(
     let options = speech_options(args, Options::default())?;
     let talker = Talker::OuteTts { speech, vocoder };
     Ok(Some(Speaking::new(talker, options)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(words: &[&str]) -> Args {
+        let words = words.iter().map(|word| word.to_string());
+        Args::parse(words, &specs()).unwrap()
+    }
+
+    #[test]
+    fn a_server_has_keys_or_an_error_says_that_it_has_none() {
+        let keys = |words: &[&str]| api_keys(&parse(words));
+        assert_eq!(keys(&["model"]), Ok(Vec::new()));
+        assert_eq!(keys(&["--api-key", "a, b"]).unwrap(), ["a", "b"]);
+        // A variable of the shell that is not set leaves this.
+        assert!(keys(&["--api-key", ""]).is_err());
+        let path = std::env::temp_dir().join(format!("smallm-keys-{}", std::process::id()));
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, "# Two people.\n\nfirst\r\nsecond\n").unwrap();
+        assert_eq!(
+            keys(&["--api-key-file", file]).unwrap(),
+            ["first", "second"]
+        );
+        let both = keys(&["--api-key", "a", "--api-key-file", file]);
+        assert_eq!(both.unwrap(), ["a", "first", "second"]);
+        std::fs::write(&path, "# Nobody yet.\n").unwrap();
+        assert!(keys(&["--api-key-file", file]).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(keys(&["--api-key-file", file]).is_err());
+    }
+
+    /// What the documentation of llama.cpp starts servers with.
+    #[test]
+    fn commands_of_llama_server_are_read() {
+        let args = parse(&[
+            "-hf",
+            "ggml-org/tiny-GGUF:Q8_0",
+            "-c",
+            "0",
+            "-fa",
+            "-np",
+            "2",
+            "-n",
+            "256",
+            "-ngl",
+            "99",
+            "-a",
+            "tiny,small",
+            "--jinja",
+            "-cb",
+            "--no-mmproj",
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
+            "--api-key-file",
+            "keys",
+            "--chat-template-kwargs",
+            "{\"enable_thinking\": false}",
+        ]);
+        assert_eq!(args.rest(0), ["hf.co/ggml-org/tiny-GGUF:Q8_0"]);
+        assert_eq!(alias(&args), Some("tiny"));
+        assert_eq!(context_option(&args), Ok(Some(smallm::WHOLE_CONTEXT)));
+        assert_eq!(parallel(&args), Ok(Some(2)));
+        assert_eq!(args.count::<usize>("max-tokens"), Ok(Some(256)));
+        assert!(args.has("no-mmproj"));
+        assert!(session_config(&args).is_ok());
+        assert_eq!(parallel(&parse(&["-np", "-1"])), Ok(None));
+    }
 }

@@ -89,7 +89,7 @@ pub use smallm_text::{chat, error, grammar, jinja, json};
 pub use chat::{Format, Thinking};
 pub use error::{Error, Result};
 pub use grammar::Grammar;
-pub use model::{Model, Session, SessionConfig};
+pub use model::{Model, Session, SessionConfig, WHOLE_CONTEXT};
 pub use sampler::{Sampler, SamplerConfig};
 pub use tokenizer::Tokenizer;
 
