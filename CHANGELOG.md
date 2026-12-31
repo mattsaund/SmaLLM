@@ -26,6 +26,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   minute. systemd hears the same, so `WatchdogSec=` restarts a server that hangs.
   With `--stall-limit SECONDS` it ends by itself. `/slots` shows how far each
   request is, and `/metrics` has the same numbers.
+- **The same request gets the same answer every time** with `smallm serve --repeatable`,
+  or `"repeatable": true` in a request, although its prompt is partly in the cache.
+  Before, only `cache_prompt: false` did that, which reads the whole prompt again.
 - **`smallm serve` and `smallm batch` end with status 75** when it may help to
   start them again, as with a port that is taken, and with 1 when it cannot.
 - **Generation finds the fastest number of threads by itself.** Two cores keep the

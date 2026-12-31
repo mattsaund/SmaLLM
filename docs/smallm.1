@@ -344,6 +344,9 @@ Unload a model that nobody has used for this long, in seconds or as in 10m. The 
 \fB\-\-slot\-save\-path\fR \fIvalue\fR
 Folder that clients may save the context to and load it from (default: none)
 .TP
+\fB\-\-repeatable\fR
+Give the same request the same answer every time, whatever was asked before it. Less of the cache is used again, and the seed is 0 unless one is given
+.TP
 \fB\-\-spm\-infill\fR
 Have the model read what is after a gap in code before what is ahead of it, as some models prefer
 .TP

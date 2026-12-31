@@ -105,6 +105,8 @@ pub struct Server {
     pub max_tokens: Option<usize>,
     /// Whether answers go on where the model would end them, from `--ignore-eos`.
     pub ignore_end: bool,
+    /// Whether the same request gets the same answer every time, from `--repeatable`.
+    pub repeatable: bool,
     /// Tokens to guess ahead, from `--draft-max`.
     pub guess: Option<usize>,
     /// Whether the model reads what is after a gap in code before what is
@@ -126,6 +128,7 @@ impl Server {
             seed: None,
             max_tokens: None,
             ignore_end: false,
+            repeatable: false,
             guess: None,
             suffix_first: false,
             reasoning_budget: None,
@@ -312,6 +315,7 @@ impl Server {
             seed: None,
             max_tokens: None,
             ignore_end: false,
+            repeatable: false,
             guess: None,
             suffix_first: false,
             reasoning_budget: None,
@@ -713,6 +717,9 @@ impl Server {
         if ignores_end {
             let ends = self.model.tokenizer().end_tokens();
             job.options.sampler.ban(ends);
+        }
+        if job.repeatable.unwrap_or(self.repeatable) {
+            job.options.exact = true;
         }
         // A model that never ends its answer would keep a context for good.
         if job.options.max_tokens == 0 {

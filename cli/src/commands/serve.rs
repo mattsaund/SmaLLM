@@ -46,7 +46,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 25] = [
+const SPECS: [Spec; 26] = [
     value(
         "host",
         None,
@@ -117,6 +117,12 @@ const SPECS: [Spec; 25] = [
         "slot-save-path",
         None,
         "Folder that clients may save the context to and load it from (default: none)",
+    ),
+    switch(
+        "repeatable",
+        None,
+        "Give the same request the same answer every time, whatever was asked before it. Less of \
+         the cache is used again, and the seed is 0 unless one is given",
     ),
     switch(
         "spm-infill",
@@ -374,7 +380,7 @@ fn open(name: &str, args: &Args) -> Result<Server, String> {
     let args = &found.settle(args);
     let name = &*found.path.to_string_lossy();
     let loaded = load_model(name, args)?;
-    let mut server = open_model(&loaded.model, name, args, false)?;
+    let mut server = open_model(&loaded.model, name, args, args.has("repeatable"))?;
     server.made = found.made;
     Ok(server)
 }
@@ -401,7 +407,7 @@ pub fn open_model(
     // a context.
     if let Some((_, voice)) = voice.as_ref().filter(|(_, voice)| !voice.needs_session()) {
         let mut server = Server::for_speech(model.clone(), speaking(args, voice.clone())?);
-        server.seed = args.count("seed")?;
+        server.seed = seed(args)?;
         return Ok(server);
     }
 
@@ -492,7 +498,8 @@ pub fn open_model(
     (server.overflow, server.keep) = overflow_options(args)?;
     server.sampler = sampler_settings(args, model)?;
     server.ignore_end = args.has("ignore-eos");
-    server.seed = args.count("seed")?;
+    server.repeatable = args.has("repeatable");
+    server.seed = seed(args)?;
     server.max_tokens = args.count("max-tokens")?.filter(|most| *most > 0);
     server.guess = super::guess_option(args)?;
     server.reasoning_budget = super::reasoning_budget(args)?;
@@ -564,8 +571,14 @@ fn open_listening(args: &Args, model: &Arc<smallm::Model>, path: &Path) -> Resul
         options,
     };
     let mut server = Server::for_listening(model.clone(), listening);
-    server.seed = args.count("seed")?;
+    server.seed = seed(args)?;
     Ok(server)
+}
+
+/// The seed for requests that give none, if there is one for all of them.
+fn seed(args: &Args) -> Result<Option<u64>, String> {
+    let fixed = args.has("repeatable").then_some(0);
+    Ok(args.count("seed")?.or(fixed))
 }
 
 /// The contexts that `--parallel` asks for.

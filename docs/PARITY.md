@@ -339,6 +339,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | OpenAI chat and completions, streaming | Yes | Yes | Yes |
 | Other APIs | OpenAI Responses, embeddings, rerank, Anthropic Messages, Ollama, llama.cpp's own (`/completion`, `/infill` for code and others), transcription, conversations and live transcripts in real time (`/v1/realtime`), and speech at `/v1/audio/speech` and `/tts` with every model that speaks, streamed, in named and cloned voices | The same, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
+| The same answer to the same request every time, with its prompt in the cache | Yes (`--repeatable`, or in a request) | Not promised, `cache_prompt: false` reads all of it again | Seed only |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand, and unloaded when nobody uses them | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded, and `--unload-after`) | Yes | Yes |
 | Loading and unloading them by request, with events of what becomes of them | Yes, llama.cpp's requests (`/models/load`, `/models/unload`, `/models/sse`), and Ollama's `keep_alive` | Yes | `keep_alive` |

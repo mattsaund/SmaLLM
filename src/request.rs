@@ -168,6 +168,9 @@ pub struct Job {
     /// Whether to go on when the model ends its answer, up to the limit. `None` leaves it
     /// to the server.
     pub ignore_end: Option<bool>,
+    /// Whether the answer is the same every time, whatever was read and answered before it.
+    /// `None` leaves it to the server.
+    pub repeatable: Option<bool>,
     /// The context to use, out of those that a server keeps.
     pub slot: Option<usize>,
     /// How much of some of the model's LoRA adapters is added, over the
@@ -565,6 +568,9 @@ impl Job {
         let clock_seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_nanos() as u64);
+        // Other servers do not have this one. Such an answer needs a seed that stays, too.
+        let repeatable = body.get("repeatable").and_then(Json::as_bool);
+        let fixed_seed = (repeatable == Some(true)).then_some(0);
         let mirostat = match whole("mirostat") {
             Some(version) if version > 2 => return Err("'mirostat' is 0, 1 or 2".to_string()),
             Some(version) => version as u8,
@@ -618,7 +624,10 @@ impl Job {
                 _ => defaults.order.clone(),
             },
             logit_bias,
-            seed: whole("seed").map_or(seed.unwrap_or(clock_seed), |seed| seed as u64),
+            seed: match whole("seed") {
+                Some(seed) => seed as u64,
+                None => seed.or(fixed_seed).unwrap_or(clock_seed),
+            },
         };
         let stop = match body.get("stop") {
             Some(Json::String(text)) => vec![text.clone()],
@@ -665,6 +674,7 @@ impl Job {
                 .or_else(|| whole("reasoning_budget_tokens"))
                 .or_else(|| whole("thinking_budget_tokens")),
             fresh: body.get("cache_prompt") == Some(&Json::Bool(false)),
+            exact: repeatable == Some(true),
             indent: whole("n_indent").unwrap_or(0),
             time_limit: above_zero("t_max_predict_ms").map(|ms| Duration::from_millis(ms as u64)),
             ids: flag("return_tokens"),
@@ -705,6 +715,7 @@ impl Job {
             count,
             echo: kind == Kind::Text && flag("echo"),
             ignore_end: body.get("ignore_eos").and_then(Json::as_bool),
+            repeatable,
             slot: whole("id_slot"),
             lora: match body.get("lora") {
                 None | Some(Json::Null) => Vec::new(),
@@ -1755,6 +1766,7 @@ mod tests {
         let options = job.options;
         assert!(!options.fresh && !options.ids && !options.prompt_only);
         assert_eq!((options.indent, options.time_limit), (0, None));
+        assert_eq!((job.repeatable, options.exact), (None, false));
 
         let job = read(
             r#", "id_slot": 2, "n_keep": 5, "ignore_eos": true, "cache_prompt": false,
@@ -1780,6 +1792,20 @@ mod tests {
         let sampler = options.sampler;
         assert_eq!((sampler.top_k, sampler.repeat_last_n), (0, usize::MAX));
         assert_eq!(sampler.dry_penalty_last_n, usize::MAX);
+
+        // One that is the same every time has a seed that is.
+        for (fields, repeatable, seed) in [
+            (r#", "repeatable": true"#, true, Some(0)),
+            (r#", "repeatable": true, "seed": 7"#, true, Some(7)),
+            (r#", "repeatable": true, "seed": -1"#, true, Some(0)),
+            (r#", "repeatable": false"#, false, None),
+        ] {
+            let job = read(fields);
+            assert_eq!(job.repeatable, Some(repeatable), "{fields}");
+            assert_eq!(job.options.exact, repeatable, "{fields}");
+            let of_job = job.options.sampler.seed;
+            assert!(seed.map_or(of_job > 7, |seed| of_job == seed), "{fields}");
+        }
 
         // A grammar may wait for tokens and words.
         let lazy = r#", "grammar": "root ::= [a-z]", "grammar_lazy": true"#;

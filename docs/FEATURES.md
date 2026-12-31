@@ -757,6 +757,16 @@ request loads it again. That frees its contexts, and all it has on a GPU. A requ
 Ollama's API may give its own model another time (`keep_alive`), and one without a prompt
 only loads the model, or unloads it with a time of 0.
 
+**The same answer every time.** A prompt that is read in one go leaves other last digits
+in the cache than one of which a few tokens are read, or written, at a time. So a request
+whose prompt is partly in the cache may be answered in other words than one that is read
+whole, even at temperature 0. With `smallm serve --repeatable`, or `"repeatable": true`
+in a request, the same request gets the same answer every time, down to the odds of its
+tokens, whatever was asked before it. It still starts from the cache, as far as that was
+read in whole batches: a long system prompt was, and the model's own answers were not, so
+a conversation reads those again. The seed is 0 unless one is given. This holds for the
+same model file, options and kind of processor. `smallm batch` works like that by itself.
+
 **OpenAI's Responses API.** `/v1/responses` takes a conversation as a list of
 items: messages, reasoning, calls of tools and what those gave. Coding agents and
 other clients that speak only this API run on local models with it. An answer

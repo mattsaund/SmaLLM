@@ -475,7 +475,8 @@ What is left for GPUs and NPUs is at the top of this page.
 - [ ] The same bits from the prompts' kernels and from those for single tokens on x86 and ARM, as on RISC-V. They
       multiply the same whole numbers and add their floats in another order, and the next layers' rounding makes more
       of that. So a prompt that is in the cache already may be answered in other words than one that is read whole,
-      at temperature 0 too, if a small model wavers between two words. `cache_prompt: false` avoids it today.
+      at temperature 0 too, if a small model wavers between two words. `--repeatable` avoids it, and reads the
+      model's own answers again for that.
 - [x] Guessing with a draft model only as far as it pays. With the three DSpark models the answers to six questions take
       12 to 17 percent less time than with a fixed threshold, reckoned from the times of single steps.
 - [x] Multi-token prediction heads as drafters, for Qwen3.5 to 3.8 with and without experts: the block in a model's

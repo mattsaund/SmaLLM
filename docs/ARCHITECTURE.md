@@ -483,7 +483,9 @@ multiply. The row kernels add their floats in another order than the tiles, so
 the last digits of a result differ between the two. A prompt that is mostly in
 the context already has few tokens left to read, and may then be answered in
 other words than one that is read whole. A request that must not depend on what
-came before it sets `cache_prompt` to false. The row kernels read each row
+came before it sets `repeatable`: it goes on from whole batches in the cache
+alone, whose tokens took the tiles (`shared_start` in `src/generate.rs`). With
+`cache_prompt` set to false it reads all of its prompt. The row kernels read each row
 from start to end, one stream that the hardware prefetcher follows well.
 On NEON they take four blocks of 32 at a time and scale them together:
 four sums in the lanes of one register, four scales gathered and converted

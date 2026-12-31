@@ -423,6 +423,8 @@ fn scale(vector: &mut [f32], norm: f64) {
 mod tests {
     use super::super::testing::{ask, server, test_model};
     use super::*;
+    use smallm::{Model, Session, SessionConfig};
+    use std::sync::Arc;
 
     const JSON: &str = "application/json";
 
@@ -477,6 +479,53 @@ mod tests {
 
     // These run real models from the folder in `SMALLM_TEST_MODELS`, as the
     // golden tests do, and are skipped without it.
+
+    /// Its tokens and how likely they were, to the last digit, although it goes on from
+    /// what the cache has.
+    #[test]
+    fn a_repeatable_answer_does_not_depend_on_what_was_asked_before() {
+        const BATCH: usize = 32;
+        let Some(path) = test_model("SmolLM2-135M-Instruct-Q4_K_M.gguf") else {
+            return;
+        };
+        let model = Arc::new(Model::load(path).unwrap());
+        let config = SessionConfig {
+            n_ctx: 512,
+            batch: BATCH,
+            threads: 4,
+            ..Default::default()
+        };
+        let session = Session::new(model.clone(), config).unwrap();
+        let mut server = Server::new(model, Pool::new(session, 2, false), None);
+        let ask = |server: &Server, end: &str, fields: &str| {
+            let start = "The lighthouse stood on a small island in the north. Every evening the \
+                         keeper climbed its 199 steps, lit the lamp and wrote the weather into a \
+                         thick book. In winter the waves reached the windows of the kitchen, and \
+                         the boat with the mail came only once a month.";
+            let body =
+                format!(r#"{{"prompt": "{start} {end}", "n_predict": 12, "n_probs": 5{fields}}}"#);
+            let answer = answer(server, "/completion", &body);
+            let odds = answer.get("completion_probabilities").unwrap().to_text();
+            let timings = answer.get("timings").unwrap();
+            (odds, number(timings, "cache_n"))
+        };
+        let (end, repeatable) = ("One night", r#", "repeatable": true"#);
+        let (first, reused) = ask(&server, end, repeatable);
+        assert_eq!(reused, 0);
+        // It has a seed that stays, although it draws its tokens.
+        for other in ["The boat", "One night the lamp"] {
+            ask(&server, other, "");
+            let (again, reused) = ask(&server, end, repeatable);
+            assert_eq!(again, first);
+            assert!(reused >= BATCH && reused % BATCH == 0, "{reused}");
+        }
+        // The server may want it for all, and a request may not.
+        (server.repeatable, server.seed) = (true, Some(0));
+        let (again, whole) = ask(&server, end, "");
+        assert_eq!((again, whole % BATCH), (first, 0));
+        let (_, reused) = ask(&server, end, r#", "repeatable": false"#);
+        assert!(reused > whole, "{reused} after {whole}");
+    }
 
     #[test]
     fn prompts_are_completed_in_llama_cpps_shape() {
