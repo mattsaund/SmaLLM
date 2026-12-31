@@ -45,6 +45,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a photo for LFM2-VL 450M in 1.9 in place of 2.8. The weights of a file in Q8_0 stay
   in bytes there, and what they are multiplied with gets 16 bits in place of floats.
   That loses far less than the 8 bits of the weights do.
+- **Models in 16-bit floats generate faster on ARM boards**, by 13 to 17 percent on two
+  threads of a Raspberry Pi 5 and 22 to 28 percent on the two fast cores of an A733.
 - **`smallm convert` makes a GGUF file of a model as Hugging Face has them**, a folder
   with `.safetensors` files. It is the file that llama.cpp's `convert_hf_to_gguf.py`
   writes, to the byte, without Python: Qwen3 0.6B takes a Raspberry Pi 5 2 seconds in

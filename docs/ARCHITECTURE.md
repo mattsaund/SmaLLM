@@ -505,9 +505,10 @@ can start in each. So a batch's outputs are made in blocks whose sums fill the
 registers, three rows with four vectors on AVX2 and four with four on NEON.
 Rows of smaller floats are widened once for the whole batch. The inputs are
 taken 1,024 at a time, which keeps the vectors in the first cache and a set of
-24 rows in the second. A lone vector meets four rows at a time, or two on ARM,
-and each row is read from its start to its end, since few long streams come
-from memory faster than many short ones.
+24 rows in the second. A lone vector meets four rows at a time on x86, and each
+row is read from its start to its end, since few long streams come from memory
+faster than many short ones. ARM's cores do best with one stream, so there it
+is one row after the other.
 
 Qwen2.5 0.5B in 16-bit floats reads its prompt at 1,104 tokens per second this
 way on eight cores of an i7-14700K. One row and one vector at a time gave 532,

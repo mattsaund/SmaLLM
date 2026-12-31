@@ -101,7 +101,9 @@ const fn kernels(
         mul_f16: mul_floats::<F16>,
         mul_bf16: mul_floats::<BF16>,
         mul_f8: mul_floats::<F8>,
-        lone_rows: 2,
+        // With two or four a token takes up to a third longer on Cortex-A76 cores, and 60
+        // percent longer on six Cortex-A55.
+        lone_rows: 1,
         widen_f16: widen::<F16>,
         widen_bf16: widen::<BF16>,
         widen_f8: widen::<F8>,

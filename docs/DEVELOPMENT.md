@@ -35,13 +35,6 @@ engine matches llama.cpp on real models there.
 The desktop's numbers against llama.cpp are in the README.
 
 0.6.1 was measured on the A733 (see "0.6.1" below), and 0.8.4 on both boards.
-Still to measure on a board:
-
-- Models in 16-bit and 32-bit floats, whose kernels were rewritten for 0.8.3.
-  Prompts read twice as fast on the desktop. For a generated token the NEON
-  kernels take two rows at a time (`lone_rows` in `src/kernels/arm.rs`), a
-  guess between one, whose stream memory serves best, and four, which keep a
-  core busier. `smallm bench` on a file in F16 with 1, 2 and 4 there tells.
 
 ## Measure first
 
@@ -555,6 +548,38 @@ guesses and with them. The code was a class to write again with comments:
 |---|---|---|
 | Qwen3 0.6B | 27.8, 28.3 | 28.5, 29.1 |
 | Llama 3.2 1B | 14.8, 15.9 | 14.9, 14.9 |
+
+### Models in 16-bit floats
+
+For a generated token the kernels can take one, two or four rows of a matrix at a time
+(`lone_rows` in `src/kernels/arm.rs`). Two were a guess before a board had measured it.
+One is the best on every set of cores. Tokens per second for SmolLM2 135M in F16 and
+Qwen3 0.6B in BF16, the middle of three runs:
+
+| Board | Cores | Model | 1 row | 2 rows | 4 rows |
+|---|---|---|---|---|---|
+| Raspberry Pi 5 | 1 | SmolLM2 135M | **26.0** | 25.0 | 24.9 |
+| | 2 | | **46.2** | 40.9 | 40.5 |
+| | 4 | | 41.2 | **42.8** | 42.4 |
+| | 1 | Qwen3 0.6B | **6.9** | 6.1 | 5.8 |
+| | 2 | | **10.8** | 9.2 | 8.9 |
+| | 4 | | **10.5** | 10.3 | 10.2 |
+| A733 | 1 Cortex-A76 | SmolLM2 135M | **20.2** | 16.5 | 16.3 |
+| | 2 Cortex-A76 | | **31.7** | 25.9 | 25.7 |
+| | 6 Cortex-A55 | | **18.3** | 11.4 | 11.3 |
+| | all 8 | | **26.2** | 23.3 | 23.1 |
+| | 2 Cortex-A76 | Qwen3 0.6B | **7.7** | 6.0 | 5.7 |
+
+Four threads want more than the Raspberry Pi's memory gives, so the number of rows
+matters little there, and two threads are faster than four. Against llama.cpp b13642 on
+the Raspberry Pi 5, for a prompt of 256 and 48 tokens after it. SmaLLM finds its number
+of threads, and llama.cpp has four, which is its best here. With BF16, which it has no
+fast kernel for on this core, it was given 32 and 16 tokens:
+
+| Model | Prompt: SmaLLM | llama.cpp | Generation: SmaLLM | llama.cpp |
+|---|---|---|---|---|
+| SmolLM2 135M (F16) | **477** | 106 | **44.1** | 41.5 |
+| Qwen3 0.6B (BF16) | **113** | 4.4 | **10.4** | 3.4 |
 
 ### Cold starts from an SD card
 
