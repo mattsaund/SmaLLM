@@ -28,6 +28,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   request is, and `/metrics` has the same numbers.
 - **`smallm serve` and `smallm batch` end with status 75** when it may help to
   start them again, as with a port that is taken, and with 1 when it cannot.
+- **Generation finds the fastest number of threads by itself.** Two cores keep the
+  memory of a small board busy, and more of them get in each other's way. So tokens
+  are timed with fewer threads now and then, and with smaller pieces of the weights
+  for each, and the fastest way stays. A Raspberry Pi 5 generates 4 to 10 percent
+  faster than on four threads with each of nine models, most of them on two or
+  three. The answers stay the same to the bit. `--threads N` keeps the number at N.
 - **Threads follow the cores.** When a program gets fewer cores while it runs, by
   `taskset`, a container or a core that is switched off, fewer threads take part.
   Those that shared a core waited for each other in every loop. In the library

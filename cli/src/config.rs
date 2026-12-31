@@ -21,7 +21,7 @@ pub const SETTINGS: [(&str, &str, &str); 45] = [
     (
         "threads",
         "auto",
-        "Threads to generate with. auto: one per performance core.",
+        "Threads to generate with. auto: one per performance core, or fewer where that is faster.",
     ),
     (
         "threads-batch",

@@ -93,7 +93,7 @@ Print how the model loaded, and the speed after every answer
 Print only the answer, without the speed and context line
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
-Threads to generate with (default: one per performance core)
+Threads to generate with (default: one per performance core, or fewer where that is faster)
 .TP
 \fB\-\-threads\-batch\fR \fIvalue\fR
 Threads to read prompts with (default: every core, or \-\-threads when set)
@@ -336,7 +336,7 @@ The vocoder that makes waves of a speech model's codes, a WavTokenizer file (def
 How to speak: an OuteTTS speaker file, in JSON (default: OuteTTS's en_male_1)
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
-Threads to generate with (default: one per performance core)
+Threads to generate with (default: one per performance core, or fewer where that is faster)
 .TP
 \fB\-\-threads\-batch\fR \fIvalue\fR
 Threads to read prompts with (default: every core, or \-\-threads when set)
@@ -541,7 +541,7 @@ Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with
 The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU. So does the model where the graphics cards cannot read what they make, unless \-\-device names one
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
-Threads to generate with (default: one per performance core)
+Threads to generate with (default: one per performance core, or fewer where that is faster)
 .TP
 \fB\-\-threads\-batch\fR \fIvalue\fR
 Threads to read prompts with (default: every core, or \-\-threads when set)
@@ -733,7 +733,7 @@ Runs to take the best of (default: 3)
 Show where generation time goes, stage by stage
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
-Threads to generate with (default: one per performance core)
+Threads to generate with (default: one per performance core, or fewer where that is faster)
 .TP
 \fB\-\-threads\-batch\fR \fIvalue\fR
 Threads to read prompts with (default: every core, or \-\-threads when set)
@@ -805,7 +805,7 @@ Ask questions from llama.cpp's binary files, or from lines of JSON
 How many questions to ask (default: 400 of HellaSwag's, or all)
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
-Threads to generate with (default: one per performance core)
+Threads to generate with (default: one per performance core, or fewer where that is faster)
 .TP
 \fB\-\-threads\-batch\fR \fIvalue\fR
 Threads to read prompts with (default: every core, or \-\-threads when set)
@@ -1000,7 +1000,7 @@ With \-o \-, write the sound while the rest is still made, for a player that rea
 Print nothing but errors
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
-Threads to generate with (default: one per performance core)
+Threads to generate with (default: one per performance core, or fewer where that is faster)
 .TP
 \fB\-\-threads\-batch\fR \fIvalue\fR
 Threads to read prompts with (default: every core, or \-\-threads when set)

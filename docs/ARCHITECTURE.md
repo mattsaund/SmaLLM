@@ -691,6 +691,17 @@ included. On an Intel Core i7-14700K that reads a prompt 28 percent faster
 than the eight performance cores alone. Two hardware threads on one core
 help neither.
 
+Fewer threads can generate faster still. On a Raspberry Pi 5 two cores ask for
+all that its memory gives, and two more only have it switch between more places.
+Three threads or more switch less when each takes small pieces of 16 KB in
+turns, since they then read next to each other. Which way is the fastest depends
+on the memory, on the model and on what else runs. So steps of one token are
+timed in other ways now and then, two steps of each in turns, and the fastest
+way stays (`model/pace.rs`). It starts with all threads, tries small pieces, and
+then a fourth fewer threads each time, as long as that is no slower. The threads
+that are left out sleep. A number that `--threads` names stays, and only the
+pieces change. What is computed is the same.
+
 ## Sampling and the generation loop
 
 The sampler narrows the candidates in llama.cpp's default order: logit

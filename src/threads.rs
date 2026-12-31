@@ -14,8 +14,9 @@
 //! container gets fewer. Threads that share a core then wait for each other in
 //! every loop, which is many times slower than having fewer threads. So the pool
 //! looks now and then at the cores that its threads may use, and leaves out the
-//! threads that are too many. [`limit`] does the same by hand. How a loop is split
-//! does not follow from that, so the results stay the same to the bit.
+//! threads that are too many. [`limit`] does the same by hand, and
+//! [`ThreadPool::share`] for one pool. How a loop is split does not follow from
+//! that, so the results stay the same to the bit.
 
 use std::cell::UnsafeCell;
 use std::ops::Range;
@@ -93,6 +94,10 @@ unsafe impl Sync for Shared {}
 pub struct ThreadPool {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
+    /// Threads that its loops may run on, and whether those that read much of
+    /// memory are to be split into small pieces.
+    allowed: AtomicUsize,
+    pieces: AtomicBool,
     /// Serializes `run`, so the pool can be shared between sessions.
     busy: Mutex<Crew>,
 }
@@ -139,6 +144,8 @@ impl ThreadPool {
         ThreadPool {
             shared,
             workers,
+            allowed: AtomicUsize::new(usize::MAX),
+            pieces: AtomicBool::new(false),
             busy: Mutex::new(Crew {
                 until_look: 0,
                 cores: usize::MAX,
@@ -152,6 +159,21 @@ impl ThreadPool {
         self.workers.len() + 1
     }
 
+    /// Has the loops of this pool run on `threads` threads at most from now on.
+    /// The others sleep. With `pieces`, loops that read much of memory are to be
+    /// split into small pieces, which those that run them have to see to
+    /// ([`pieces`](Self::pieces)).
+    pub fn share(&self, threads: usize, pieces: bool) {
+        self.allowed.store(threads, Ordering::Relaxed);
+        self.pieces.store(pieces, Ordering::Relaxed);
+    }
+
+    /// Whether loops that read much of memory are to be split into small
+    /// pieces.
+    pub fn pieces(&self) -> bool {
+        self.pieces.load(Ordering::Relaxed)
+    }
+
     /// The threads for the next loop.
     fn wanted(&self, crew: &mut Crew) -> usize {
         match crew.until_look {
@@ -162,6 +184,7 @@ impl ThreadPool {
             _ => crew.until_look -= 1,
         }
         let limit = LIMIT.load(Ordering::Relaxed);
+        let limit = limit.min(self.allowed.load(Ordering::Relaxed));
         self.threads().min(limit).min(crew.cores).max(1)
     }
 
@@ -1068,6 +1091,25 @@ mod tests {
         super::limit(2);
         pool.run(8, &|_| {});
         drop(pool);
+        super::limit(0);
+    }
+
+    #[test]
+    fn a_pool_may_have_a_limit_of_its_own() {
+        let _alone = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let (pool, other) = (ThreadPool::new(3), ThreadPool::new(3));
+        let all = cores_for(&pool.workers).map_or(3, |cores| cores.min(3));
+        for allowed in [2, 1, 3, 0, 2, usize::MAX] {
+            pool.share(allowed, false);
+            let wanted = allowed.clamp(1, all);
+            assert_eq!(come(&pool, wanted, LONG), wanted, "{allowed} allowed");
+            assert!(come(&pool, wanted + 1, SHORT) <= wanted);
+            assert_eq!(come(&other, all, LONG), all);
+        }
+        // The smaller limit counts.
+        pool.share(2, false);
+        super::limit(1);
+        assert_eq!(come(&pool, 2, SHORT), 1);
         super::limit(0);
     }
 

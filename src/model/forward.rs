@@ -87,6 +87,7 @@ use super::encoder::Stack;
 use super::head_norm::HeadNorm;
 use super::matmul::{ActScratch, Engine, SharedOutput, TILE_BATCH, Target};
 use super::media::is_media;
+use super::pace::Pace;
 use super::profile::{Phase, Profile, lap};
 use super::rope::{RopeTables, rope_factors, rotate};
 use super::rwkv::{self, RwkvScratch};
@@ -754,6 +755,8 @@ pub(super) struct Worker {
     pool: Arc<ThreadPool>,
     /// Threads for reading prompts, when their number differs.
     batch_pool: Option<Arc<ThreadPool>>,
+    /// How steps of one token are the fastest, unless a GPU runs layers.
+    pace: Option<Pace>,
     /// Tokens evaluated together at most.
     batch: usize,
     /// One past the last block that keeps something for later tokens: a
@@ -811,9 +814,12 @@ impl Worker {
             .find(|&index| Context::keeps(c, index))
             .map_or(0, |index| index + 1);
         let devices = Devices::open(&model, &shares, batch, &scratch.rope, state_end)?;
+        // A GPU that runs layers takes its own time.
+        let timed = devices.is_none();
         Ok(Worker {
             model,
             kernels,
+            pace: timed.then(|| Pace::new(pool.threads(), config.threads == 0)),
             pool,
             batch_pool,
             batch,
@@ -876,9 +882,17 @@ impl Worker {
         self.batch
     }
 
-    /// Threads that generate.
+    /// Threads that generate, at most.
     pub fn threads(&self) -> usize {
         self.pool.threads()
+    }
+
+    /// How many of them do, as far as is known which number is the fastest.
+    pub fn active_threads(&self) -> usize {
+        match &self.pace {
+            Some(pace) => pace.chosen().threads,
+            None => self.threads(),
+        }
     }
 
     /// Threads that read prompts.
@@ -1044,6 +1058,27 @@ impl Worker {
     /// part may want the output of fewer than all of its rows. All of its
     /// rows have adapters of the same scales, those of the first one.
     pub fn forward(&mut self, parts: &mut [Part<'_>], want: Want<'_>) {
+        // Only one token waits for memory so long that fewer threads can be
+        // faster.
+        let rows: usize = parts.iter().map(|part| part.tokens.len()).sum();
+        let Some(pace) = self.pace.as_ref().filter(|_| rows == 1) else {
+            return self.compute(parts, want);
+        };
+        // A step without logits takes less, so it says nothing about others.
+        let timed = matches!(want, Want::Last(_) | Want::Rows(_) | Want::Top(_));
+        let way = if timed { pace.next() } else { pace.chosen() };
+        self.pool.share(way.threads, way.pieces);
+        let start = Instant::now();
+        self.compute(parts, want);
+        let took = start.elapsed();
+        self.pool.share(usize::MAX, false);
+        if let Some(pace) = self.pace.as_mut().filter(|_| timed) {
+            pace.took(took);
+        }
+    }
+
+    /// Runs a batch, on the threads that its pool has for it.
+    fn compute(&mut self, parts: &mut [Part<'_>], want: Want<'_>) {
         let Worker {
             model,
             kernels,

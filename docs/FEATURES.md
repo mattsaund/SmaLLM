@@ -515,6 +515,20 @@ When the window is full, `--overflow` (or the `overflow` setting) decides:
 Kept tokens are not evaluated again. Their cached keys are rotated to their
 new positions, which takes milliseconds.
 
+## Threads
+
+Prompts are read on every core. Tokens are generated on the fast ones, and on
+fewer of those where that is faster: a token waits for memory, which two cores of a
+small board keep busy. Steps are timed in other ways now and then, with fewer threads
+or with smaller pieces of the weights for each, and the fastest way stays. The
+answers are the same to the bit. Where the first guess was right already, the search
+costs about 2 percent of the first 64 tokens and nothing to speak of after them. A
+Raspberry Pi 5 settles on two or three of its four cores with most models, and
+generates 4 to 10 percent faster than on all of them.
+
+`--threads N` keeps the number for generating at N, and `--threads-batch N` the one
+for prompts. `smallm bench` shows what was found, as in `2 of 4 threads`.
+
 ## Serving
 
 Requests that come at the same time run together, four by default

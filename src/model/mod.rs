@@ -32,6 +32,7 @@
 //! | `draft.rs`         | Draft models, which guess for another model.             |
 //! | `given.rs`         | The hidden states that one gives to its draft model.     |
 //! | `rope.rs`          | The tables of rotary positions.                          |
+//! | `pace.rs`          | How many threads generate the fastest, in which pieces.  |
 //! | `profile.rs`       | Where the time goes.                                     |
 
 mod adapter;
@@ -58,6 +59,7 @@ mod kv;
 mod matmul;
 mod media;
 mod metis;
+mod pace;
 mod profile;
 mod recurrent;
 mod rope;

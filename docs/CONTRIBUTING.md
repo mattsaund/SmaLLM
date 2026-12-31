@@ -205,6 +205,7 @@ SmaLLM/
 │   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there
 │   │   ├── matmul.rs        the parallel matrix multiply
 │   │   ├── rope.rs          rotary positions
+│   │   ├── pace.rs          how many threads generate the fastest, and in which pieces
 │   │   ├── profile.rs       where the time of the passes goes
 │   │   ├── forward.rs       the forward pass
 │   │   ├── forward/altup.rs Gemma 3n's residual streams

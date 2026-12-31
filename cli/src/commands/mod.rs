@@ -50,7 +50,7 @@ pub const SESSION_SPECS: [Spec; 11] = [
     value(
         "threads",
         Some('t'),
-        "Threads to generate with (default: one per performance core)",
+        "Threads to generate with (default: one per performance core, or fewer where that is faster)",
     ),
     value(
         "threads-batch",
@@ -535,11 +535,13 @@ pub fn engine(session: &Session) -> String {
 }
 
 /// The thread counts of a session, for status lines: "8 threads" or
-/// "8 threads, 20 for prompts".
+/// "8 threads, 20 for prompts", and "2 of 4 threads" where two generate the
+/// fastest.
 pub fn thread_counts(session: &smallm::Session) -> String {
-    let threads = match session.threads() {
-        1 => "1 thread".to_string(),
-        n => format!("{n} threads"),
+    let threads = match (session.active_threads(), session.threads()) {
+        (_, 1) => "1 thread".to_string(),
+        (now, n) if now < n => format!("{now} of {n} threads"),
+        (_, n) => format!("{n} threads"),
     };
     if session.batch_threads() == session.threads() {
         threads

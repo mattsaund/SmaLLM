@@ -78,7 +78,8 @@ pub struct SessionConfig {
     /// Context window in tokens. Zero picks the model's training context,
     /// capped at 4096. Any size is accepted: the cache grows as it fills.
     pub n_ctx: usize,
-    /// Threads to generate with. Zero picks one per performance core.
+    /// Threads to generate with. Zero picks one per performance core, and
+    /// uses fewer of them where steps of one token are faster so.
     pub threads: usize,
     /// Threads to read prompts with. Zero picks one per physical core,
     /// efficiency cores included, unless `threads` is set, which it then
@@ -751,9 +752,15 @@ impl Session {
         context.prompt_of(0..context.tokens.len())
     }
 
-    /// Number of threads the session generates with.
+    /// Number of threads the session generates with, at most.
     pub fn threads(&self) -> usize {
         self.threads
+    }
+
+    /// How many of them generate now. Unless their number was asked for, steps
+    /// of one token use as many as were the fastest so far.
+    pub fn active_threads(&self) -> usize {
+        self.shared.worker().active_threads()
     }
 
     /// Number of threads the session reads prompts with.

@@ -2674,6 +2674,36 @@ fn threads_that_come_and_go_do_not_change_the_result() {
     }
 }
 
+/// A session that finds out by itself how steps are the fastest computes what one
+/// thread does, whatever it tries.
+#[test]
+fn a_number_of_threads_is_found_that_changes_no_result() {
+    let model = load(&TinyModel::new("llama", TensorType::Q4K));
+    let mut rng = Rng(43);
+    let tokens = random_tokens(&mut rng, 90);
+    let config = |threads| SessionConfig {
+        n_ctx: 128,
+        threads,
+        batch: 16,
+        ..Default::default()
+    };
+    let mut one = Session::new(Arc::clone(&model), config(1)).unwrap();
+    let mut free = Session::new(Arc::clone(&model), config(0)).unwrap();
+    assert_eq!(free.active_threads(), free.threads());
+    one.eval(&tokens[..20]).unwrap();
+    free.eval(&tokens[..20]).unwrap();
+    for (at, &token) in tokens[20..].iter().enumerate() {
+        one.eval(&[token]).unwrap();
+        free.eval(&[token]).unwrap();
+        assert!(one.logits() == free.logits(), "token {at}");
+        assert!((1..=free.threads()).contains(&free.active_threads()));
+    }
+    // A number that was asked for stays.
+    let mut asked = Session::new(Arc::clone(&model), config(3)).unwrap();
+    tokens.iter().for_each(|&t| asked.eval(&[t]).unwrap());
+    assert_eq!((asked.active_threads(), asked.threads()), (3, 3));
+}
+
 #[test]
 fn batching_and_threads_do_not_change_the_result() {
     for ty in [TensorType::F32, TensorType::Q8_0, TensorType::Q4K] {
