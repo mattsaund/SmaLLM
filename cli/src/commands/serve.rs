@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use smallm::decide::Decider;
-use smallm::gguf::{Integrity, Part, open_files};
+use smallm::gguf::{Integrity, open_files};
 use smallm::media::{Kind, Projector, Scribe};
 use smallm::model::{Embedder, Pooling};
 use smallm::speech::{Options, Speech, Voice};
@@ -65,8 +65,8 @@ const SPECS: [Spec; 23] = [
     switch(
         "manage",
         None,
-        "Let every client download and delete models, as Ollama does (default: programs on this \
-         machine, or those with the key)",
+        "Let every client download, make and delete models, as Ollama does (default: programs on \
+         this machine, or those with the key)",
     ),
     value(
         "alias",
@@ -213,9 +213,8 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         list.extend(here.map(|model| (model.path.to_string_lossy().into_owned(), model.name)));
     }
     for name in names {
-        let path = models::resolve(&name)?;
-        let id = id_of(&path);
-        list.push((path.to_string_lossy().into_owned(), id));
+        let path = models::locate(&name)?;
+        list.push((path.to_string_lossy().into_owned(), models::name_of(&path)));
     }
     let mut is_for_one = false;
     for option in [
@@ -340,19 +339,15 @@ fn keep_whole(integrity: Integrity) {
     });
 }
 
-/// The name that clients know the model at `path` by.
-pub fn id_of(path: &Path) -> String {
-    let file = path.file_name().unwrap_or_default().to_string_lossy();
-    match Part::parse(&file) {
-        Some(part) => part.name.to_string(),
-        None => file.trim_end_matches(".gguf").to_string(),
-    }
-}
-
 /// Loads a model to serve.
 fn open(name: &str, args: &Args) -> Result<Server, String> {
+    let found = models::find(name)?;
+    let args = &found.settle(args);
+    let name = &*found.path.to_string_lossy();
     let loaded = load_model(name, args)?;
-    open_model(&loaded.model, name, args, false)
+    let mut server = open_model(&loaded.model, name, args, false)?;
+    server.made = found.made;
+    Ok(server)
 }
 
 /// A server of `model`, which was loaded by `name`. A `steady` one gives the

@@ -12,6 +12,7 @@
 //! | `anthropic.rs` | Anthropic's Messages API.                        |
 //! | `ollama.rs`   | Ollama's API.                                     |
 //! | `library.rs`  | The part of it that downloads and deletes models. |
+//! | `create.rs`   | The part of it that makes models of others or of files. |
 //! | `speech.rs`   | Says texts: `/v1/audio/speech` and `/tts`.        |
 //! | `audio.rs`    | Writes down sounds, and hears those of chats.     |
 //! | `form.rs`     | Reads forms, which files come in.                 |
@@ -27,6 +28,7 @@ mod adapters;
 mod anthropic;
 pub mod api;
 pub mod audio;
+pub mod create;
 mod form;
 pub mod http;
 pub mod hub;

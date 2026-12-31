@@ -29,7 +29,8 @@ use super::{
     chat_template, describe, load_model, sampler_config, stats_line,
 };
 use crate::args::{self, Args, Spec, switch, value};
-use crate::term;
+use crate::modelfile::Modelfile;
+use crate::{models, term};
 
 const SPECS: [Spec; 10] = [
     value(
@@ -114,6 +115,9 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let name = args
         .positional(0)
         .ok_or("which model? Usage: smallm run <model> [prompt]")?;
+    let found = models::find(name)?;
+    let args = found.settle(&args);
+    let name = &*found.path.to_string_lossy();
     let verbose = args.has("verbose");
     // The line after each answer goes to stderr, so it is shown where a
     // person reads it and stays out of output that is piped on.
@@ -171,11 +175,19 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         Some(path) => talk.save(path, session),
         None => Ok(()),
     };
-    let mut talk = Conversation::default();
-    if let Some(path) = file.filter(|path| path.exists()) {
-        talk = Conversation::load(path, &mut session)?;
-    }
-    if let Some(system) = args.get("system") {
+    let example = found.made.as_ref().map(Modelfile::example);
+    let example = example.unwrap_or_default();
+    let mut talk = match file.filter(|path| path.exists()) {
+        Some(path) => Conversation::load(path, &mut session)?,
+        None => Conversation {
+            messages: example.clone(),
+            ..Conversation::default()
+        },
+    };
+    talk.example = example;
+    // A conversation that goes on keeps the one it had, unless another is asked for.
+    let has_own = talk.system.is_some() && !args.given("system");
+    if let Some(system) = args.get("system").filter(|_| !has_own) {
         talk.system = Some(system.to_string());
     }
     let media = media.into_iter().any(|name| args.given(name));
@@ -281,6 +293,8 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
 struct Conversation {
     system: Option<String>,
     messages: Vec<Message>,
+    /// The messages that a new conversation begins with, from a Modelfile.
+    example: Vec<Message>,
     /// The images and sounds of the messages, and what the model said aloud.
     /// The messages' text holds the markers of them.
     media: Vec<Attachment>,
@@ -328,7 +342,7 @@ impl Conversation {
     }
 
     fn clear(&mut self, session: &mut Session) {
-        self.messages.clear();
+        self.messages.clone_from(&self.example);
         self.media.clear();
         session.clear();
     }

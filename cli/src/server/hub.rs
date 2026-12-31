@@ -8,6 +8,7 @@
 //! | GET    | `/v1/realtime` | A conversation over a WebSocket, see `realtime/`. |
 //! | GET    | `/api/tags`    | Names them for Ollama's clients, as do `/api/ps`, `/api/version` and `/`. |
 //! | POST   | `/api/pull`    | Downloads one, see `library.rs`. `/api/copy` and `/api/delete` too. |
+//! | POST   | `/api/create`  | Makes one of another or of files, see `create.rs`. |
 //! | any    | anything else  | For a model, see `api.rs`.         |
 //!
 //! With one model, every request is for it, whatever name it gives. With
@@ -28,16 +29,18 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use smallm::json::Json;
 use smallm::pulse;
 
 use super::about::About;
 use super::api::{Server, send_error, send_json};
+use super::create;
 use super::form;
 use super::http::{self, Client, Request};
 use super::idle::Stay;
+use super::library;
 use super::ollama;
 use super::pool::Pool;
 use super::realtime;
@@ -64,6 +67,9 @@ const LIVE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const REALTIME: &str = "realtime";
 const KEY_PROTOCOL: &str = "openai-insecure-api-key.";
 
+/// What a client without the right key hears.
+const NO_KEY: &str = "missing or wrong API key";
+
 /// Loads the model with a name.
 pub type Open = Box<dyn Fn(&str) -> Result<Server, String> + Send + Sync>;
 
@@ -83,6 +89,8 @@ struct Entry {
     props: Option<Json>,
     /// What lists tell of its files, once somebody has asked.
     about: Option<Arc<About>>,
+    /// When its file was changed last, for one in the folder of the models.
+    changed: Option<SystemTime>,
 }
 
 impl Entry {
@@ -96,6 +104,7 @@ impl Entry {
             stay,
             props: None,
             about: None,
+            changed: None,
         }
     }
 
@@ -263,6 +272,8 @@ impl Hub {
         api_keys: Vec<String>,
         managed_by_all: bool,
     ) -> Hub {
+        // What was sent to it once, and never became a model.
+        create::clean(&folder.join(create::UPLOADS));
         let hub = Hub {
             single: false,
             folder: Some(folder),
@@ -303,14 +314,16 @@ impl Hub {
         self.managed_by_all
     }
 
-    /// Looks which models are in the folder now. One that is gone is unloaded once
-    /// nobody uses it any more.
+    /// Looks which models are in the folder now. One that is gone or has changed is unloaded
+    /// once nobody uses it any more.
     pub(super) fn look_again(&self) {
         let Some(folder) = &self.folder else {
             return;
         };
         let here = models::list(folder);
-        let is_of = |entry: &Entry, model: &models::Entry| Path::new(&entry.name) == model.path;
+        let is_of = |entry: &Entry, model: &models::Entry| {
+            Path::new(&entry.name) == model.path && entry.changed == model.changed
+        };
         let mut entries = self.entries();
         let known = std::mem::take(&mut *entries);
         let (mut kept, gone): (Vec<Entry>, Vec<Entry>) = known
@@ -319,7 +332,10 @@ impl Hub {
         for model in here {
             if !kept.iter().any(|entry| is_of(entry, &model)) {
                 let name = model.path.to_string_lossy().into_owned();
-                kept.push(Entry::new(name, model.name, self.stay));
+                kept.push(Entry {
+                    changed: model.changed,
+                    ..Entry::new(name, model.name, self.stay)
+                });
             }
         }
         kept.sort_by(|a, b| a.id.cmp(&b.id));
@@ -353,7 +369,9 @@ impl Hub {
         let ids: Vec<&str> = entries.iter().map(|entry| &entry.id[..]).collect();
         let of_place = || {
             let path = pull::find(self.folder()?, name)?;
-            entries.iter().position(|e| Path::new(&e.name) == path)
+            let own = entries.iter().position(|e| Path::new(&e.name) == path);
+            // Its settings may be in a Modelfile, which stands for it then.
+            own.or_else(|| is_called(&ids, &models::name_of(&path)))
         };
         let whole = is_called(&ids, name).or_else(of_place);
         whole.or_else(|| match in_part {
@@ -508,7 +526,7 @@ impl Hub {
     }
 
     /// Has a request for a model watched for as long as the result lives.
-    fn watched(&self, request: &Request) -> Working<'static> {
+    pub(super) fn watched(&self, request: &Request) -> Working<'static> {
         let number = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
         let name = format!("request {number} ({})", request.path);
         WATCH.begin(Kind::Request, name)
@@ -555,12 +573,24 @@ impl Hub {
             let Some(mut request) = request else {
                 return Ok(None);
             };
-            request.read_body(&mut reader, &mut writer)?;
+            // A file goes to the drive while it comes in.
+            if !Hub::receives(&request) {
+                request.read_body(&mut reader, &mut writer)?;
+            }
             Ok(Some(request))
         });
         let outcome = match read {
             Ok(Some(request)) if websocket::is_wanted(&request) => {
                 self.upgrade(&request, reader, writer.0)
+            }
+            Ok(Some(request)) if Hub::receives(&request) => {
+                let received = match self.admits(sent_key(&request)) {
+                    true => self.receive(&request, &mut reader, &mut writer),
+                    false => send_error(&mut writer, 401, NO_KEY),
+                };
+                let _ = writer.0.shutdown(Shutdown::Write);
+                hear_out(reader);
+                received
             }
             Ok(Some(request)) => self.route(&request, &mut writer),
             Ok(None) => Ok(()),
@@ -587,7 +617,7 @@ impl Hub {
         let mut protocols = request.list("sec-websocket-protocol");
         let key = protocols.find_map(|name| name.strip_prefix(KEY_PROTOCOL));
         if !self.admits(key.or_else(|| sent_key(request))) {
-            return send_error(out, 401, "missing or wrong API key");
+            return send_error(out, 401, NO_KEY);
         }
         // Browsers let any page connect. One that has the key may.
         let local = out
@@ -624,7 +654,7 @@ impl Hub {
     /// Answers a request, or hands it to the model it is for.
     pub(super) fn route(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
         if !self.admits(sent_key(request)) {
-            return send_error(out, 401, "missing or wrong API key");
+            return send_error(out, 401, NO_KEY);
         }
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/health" | "/v1/health") => {
@@ -732,7 +762,13 @@ impl Hub {
             let Some(body) = body.and_then(|body| Json::parse(body).ok()) else {
                 return Ok(asks);
             };
-            let named = body.get("model").and_then(Json::as_str);
+            // Ollama's program asks what a model is by `name`, and leaves `model` empty.
+            let members: &[&str] = if is_ollama {
+                &["model", "name"]
+            } else {
+                &["model"]
+            };
+            let named = library::named(&body, members);
             asks.name = asks.name.or(named.map(str::to_string));
             if is_ollama {
                 (asks.stay, asks.is_empty) = ollama::wishes(&request.path, &body)?;
@@ -798,7 +834,7 @@ impl Hub {
             .collect();
         drop(entries);
         for (name, about) in wanted {
-            let files = models::files(Path::new(&name));
+            let files = models::sources(Path::new(&name));
             if about.is_some_and(|about| about.is_of(&files)) {
                 continue;
             }
@@ -872,22 +908,15 @@ fn sent_key(request: &Request) -> Option<&str> {
 
 /// The one of the models named `ids` in whose name this is, if there is one only.
 fn has_part(ids: &[&str], part: &str) -> Option<usize> {
-    let part = plain(part);
+    let part = models::plain(part);
     let mut having = (0..ids.len()).filter(|&at| ids[at].to_lowercase().contains(&part));
     having.next().filter(|_| having.next().is_none())
 }
 
 /// The one of the models named `ids` that has this name.
 fn is_called(ids: &[&str], wanted: &str) -> Option<usize> {
-    let wanted = plain(wanted);
+    let wanted = models::plain(wanted);
     ids.iter().position(|id| id.to_lowercase() == wanted)
-}
-
-/// A name as it is compared with others. Programs made for Ollama add a tag to names
-/// without one, and a file has a hyphen where the name of a copy has a colon.
-fn plain(name: &str) -> String {
-    let name = name.trim_end_matches(":latest").trim_end_matches(".gguf");
-    name.replace(':', "-").to_lowercase()
 }
 
 #[cfg(test)]
@@ -1137,6 +1166,9 @@ mod tests {
         let details = known[0].get("details").unwrap();
         assert_eq!(text(details, "family"), "llama");
         assert_eq!(text(details, "quantization_level"), "F32");
+        // Its own program names a model so to ask about it.
+        let (status, body) = ask("/api/show", r#"{"model": "", "name": "one"}"#);
+        assert_eq!((status, body.get("details").is_some()), (200, true));
         // For good is a time that is far away.
         let years = |model: &Json| text(model, "expires_at")[..4].parse::<u32>().unwrap();
         let now = ollama::now()[..4].parse::<u32>().unwrap();
@@ -1196,6 +1228,36 @@ mod tests {
             client.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.1 413"), "{response}");
         });
+    }
+
+    #[test]
+    fn a_file_comes_in_on_a_connection() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let folder = testing::folder("connection", &[]);
+        let open = Box::new(|_: &str| Err(String::new()));
+        let hub = Hub::of_folder(folder.clone(), open, 1, vec!["key".to_string()], false);
+        let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let send = |headers: &str, body: &str| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| hub.connection(listener.accept().unwrap().0));
+                let mut client = TcpStream::connect(address).unwrap();
+                let line = format!("POST /api/blobs/sha256:{hash} HTTP/1.1");
+                write!(client, "{line}\r\n{headers}\r\n{body}").unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                response
+            })
+        };
+        let refused = send("content-length: 5\r\n", "hello");
+        assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+        let headers = "authorization: Bearer key\r\ntransfer-encoding: chunked\r\n";
+        let taken = send(headers, "5\r\nhello\r\n0\r\n\r\n");
+        assert!(taken.starts_with("HTTP/1.1 201"), "{taken}");
+        // It is not asked for again, and what comes of it is let go.
+        let taken = send(headers, "5\r\nhello\r\n0\r\n\r\n");
+        assert!(taken.starts_with("HTTP/1.1 200"), "{taken}");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

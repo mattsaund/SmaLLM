@@ -14,6 +14,7 @@ use smallm::json::Json;
 use smallm::sha256::Sha256;
 
 use crate::commands::{human_count, packing};
+use crate::models;
 
 /// How much of a file's start, and of its end, the digest is made of.
 const END: u64 = 64 << 10;
@@ -31,20 +32,20 @@ pub struct About {
 }
 
 impl About {
-    /// Looks into the files of a model, of which the first has what it is.
+    /// Looks into the files of a model, of which the first has what it is. A Modelfile
+    /// comes before that one.
     pub fn read(files: &[PathBuf]) -> About {
         let (bytes, changed) = measure(files);
+        let weights = files.iter().find(|file| !models::is_modelfile(file));
+        let parent = weights.filter(|weights| files.first() != Some(weights));
+        let parent = parent.map(|parent| models::name_of(parent));
+        // One that cannot be read has no details. Loading it says why.
+        let file = weights.and_then(|path| Gguf::open(path).ok());
         About {
             bytes,
             changed,
             digest: digest(files, bytes),
-            // One that cannot be read has no details. Loading it says why.
-            details: details(
-                files
-                    .first()
-                    .and_then(|path| Gguf::open(path).ok())
-                    .as_ref(),
-            ),
+            details: details(file.as_ref(), &parent.unwrap_or_default()),
         }
     }
 
@@ -88,8 +89,9 @@ fn digest(files: &[PathBuf], bytes: u64) -> String {
     hash.finish()
 }
 
-/// What kind of model `file` has, as Ollama's API writes it.
-pub fn details(file: Option<&Gguf>) -> Json {
+/// What kind of model `file` has, as Ollama's API writes it, and the name of the one that it
+/// is made of.
+pub fn details(file: Option<&Gguf>, parent: &str) -> Json {
     let format = ("format", Json::string("gguf"));
     let Some(file) = file else {
         return Json::object([format, ("family", Json::string(""))]);
@@ -98,7 +100,7 @@ pub fn details(file: Option<&Gguf>) -> Json {
     let weights = file.tensors().iter().map(|tensor| tensor.n_elements());
     let count = weights.map(|count| count as u64).sum();
     Json::object([
-        ("parent_model", Json::string("")),
+        ("parent_model", Json::string(parent)),
         format,
         ("family", Json::string(family)),
         ("families", Json::Array(vec![Json::string(family)])),

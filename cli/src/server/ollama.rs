@@ -27,12 +27,13 @@ use smallm::generate::{Finish, Stats};
 use smallm::json::Json;
 use smallm::media::Kind as MediaKind;
 use smallm::model::{Pooling, normalize};
-use smallm::request::{Job, Kind};
+use smallm::request::Kind;
 
 use super::about::{About, details};
 use super::api::{Server, context, parse_body, run, send_json};
 use super::http::{self, Client, Request};
 use super::idle::Stay;
+use crate::modelfile::{self, Modelfile};
 
 /// A list of members under construction.
 type Members = Vec<(String, Json)>;
@@ -51,7 +52,7 @@ impl Server {
             let raw = kind == Kind::Text && self.completes(&body);
             let body = translate(&body, kind, raw)?;
             let kind = if raw { Kind::Text } else { Kind::Chat };
-            let mut job = Job::from_json(&body, kind, &self.sampler, self.seed)?;
+            let mut job = self.job(&body, kind, self.seed)?;
             // Its streams are on unless they are turned off.
             job.stream = body.get("stream") != Some(&Json::Bool(false));
             Ok((self.prepare(&mut job)?, job))
@@ -214,6 +215,10 @@ impl Server {
     /// Handles `/api/show`.
     pub(super) fn ollama_show(&self, out: &mut impl Client) -> std::io::Result<()> {
         let model = &self.model;
+        let made = self.made.clone().unwrap_or_else(|| Modelfile {
+            from: vec![self.model_id.clone()],
+            ..Modelfile::default()
+        });
         let file = model.gguf();
         let arch = file.get_str("general.architecture").unwrap_or("");
         let mut capabilities = vec![Json::string("completion")];
@@ -249,17 +254,51 @@ impl Server {
                 number(model.config().n_embd),
             ),
         ]);
-        let answer = Json::object([
-            (
-                "template",
-                Json::string(model.chat_template().unwrap_or_default()),
-            ),
-            ("details", details(Some(file))),
+        let license = match made.licenses.is_empty() {
+            true => file.get_str("general.license").unwrap_or("").to_string(),
+            false => made.licenses.join("\n"),
+        };
+        let template = made.template.as_deref().or(model.chat_template());
+        let parent = self.made.as_ref().and_then(|made| made.from.first());
+        let modelfile = format!(
+            "# A model of SmaLLM. Make another one of it with:\n# FROM {}\n\n{}",
+            self.model_id,
+            made.to_lines()
+        );
+        let mut answer = vec![
+            ("license", Json::String(license)),
+            ("modelfile", Json::String(modelfile)),
+            ("parameters", Json::String(settings(&made))),
+            ("template", Json::string(template.unwrap_or_default())),
+            ("system", Json::string(self.system().unwrap_or_default())),
+        ];
+        // What there is nothing to say of is left out, as Ollama does it.
+        answer.retain(|(_, value)| value.as_str() != Some(""));
+        if !made.messages.is_empty() {
+            answer.push(("messages", modelfile::messages(&made.messages)));
+        }
+        let parent = parent.map(String::as_str).unwrap_or_default();
+        answer.extend([
+            ("details", details(Some(file), parent)),
             ("model_info", info),
             ("capabilities", Json::Array(capabilities)),
         ]);
-        send_json(out, 200, &answer)
+        let answer = answer.into_iter();
+        let answer = answer.map(|(name, value)| (name.to_string(), value));
+        send_json(out, 200, &Json::Object(answer.collect()))
     }
+}
+
+/// The settings of a Modelfile as Ollama lists them, each on a line of its own.
+fn settings(made: &Modelfile) -> String {
+    let lines = made.parameters.iter().map(|(name, value)| {
+        let value = match name == "stop" {
+            true => Json::string(value).to_text(),
+            false => value.clone(),
+        };
+        format!("{name:<30} {value}")
+    });
+    lines.collect::<Vec<String>>().join("\n")
 }
 
 /// A model of `/api/tags`, and with what is told of its `loaded` state one of
@@ -450,7 +489,9 @@ fn translate(body: &Json, kind: Kind, raw: bool) -> Result<Json, String> {
             }
         }
         (Kind::Text, Some(prompt @ Json::String(_))) => {
-            let system = body.get("system").map(|system| message("system", system));
+            // Ollama's program sends an empty one for none.
+            let system = body.get("system").filter(|text| text.as_str() != Some(""));
+            let system = system.map(|system| message("system", system));
             let content = with_images(prompt, images)?;
             let messages = system.into_iter().chain([message("user", &content)]);
             set("messages", Json::Array(messages.collect()));
@@ -546,6 +587,8 @@ fn with_images(text: &Json, images: &[Json]) -> Result<Json, String> {
 
 #[cfg(test)]
 mod tests {
+    use smallm::request::Job;
+
     use super::*;
 
     #[test]
@@ -648,7 +691,11 @@ mod tests {
             translated(r#"{"prompt": "Once"}"#, Kind::Text, true).unwrap(),
             r#"{"prompt":"Once"}"#
         );
-        // An empty suffix is none.
+        // An empty system message or suffix is none.
+        assert_eq!(
+            translated(r#"{"prompt": "Hi", "system": ""}"#, Kind::Text, false).unwrap(),
+            r#"{"messages":[{"role":"user","content":"Hi"}]}"#
+        );
         assert_eq!(
             translated(r#"{"prompt": "Once", "suffix": ""}"#, Kind::Text, true).unwrap(),
             r#"{"prompt":"Once"}"#

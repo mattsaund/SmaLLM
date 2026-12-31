@@ -12,7 +12,7 @@ use smallm::json::Json;
 use smallm::{Model, Session, SessionConfig};
 
 use super::api::Server;
-use super::http::{Request, parts};
+use super::http::{Client, Request, parts};
 use super::hub::Hub;
 use super::pool::Pool;
 
@@ -25,6 +25,75 @@ pub fn post(path: &str, kind: &str, body: &[u8]) -> Request {
     let mut bytes = head.into_bytes();
     bytes.extend_from_slice(body);
     Request::read(&mut &bytes[..]).unwrap().unwrap()
+}
+
+/// A client that is on this machine, or not.
+pub struct Asks {
+    pub answer: Vec<u8>,
+    pub is_here: bool,
+}
+
+impl Write for Asks {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.answer.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Client for Asks {
+    fn gone(&self) -> bool {
+        false
+    }
+
+    fn is_here(&self) -> bool {
+        self.is_here
+    }
+}
+
+/// Sends a request with `headers`, each a line with its end. Returns the status and
+/// the body of the answer.
+pub fn send(hub: &Hub, line: &str, headers: &str, body: &str, is_here: bool) -> (u16, String) {
+    let request = format!(
+        "{line} HTTP/1.1\r\n{headers}content-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let request = Request::read(&mut request.as_bytes()).unwrap().unwrap();
+    let answer = Vec::new();
+    let mut client = Asks { answer, is_here };
+    hub.route(&request, &mut client).unwrap();
+    let text = String::from_utf8(client.answer).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head[9..12].parse().unwrap(), body.to_string())
+}
+
+/// The same from this machine, and without headers.
+pub fn ask_hub(hub: &Hub, line: &str, body: &str) -> (u16, String) {
+    send(hub, line, "", body, true)
+}
+
+/// A new folder, with files that are named like models.
+pub fn folder(name: &str, files: &[&str]) -> PathBuf {
+    let name = format!("smallm-folder-{name}-{}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for file in files {
+        std::fs::write(folder.join(file), file).unwrap();
+    }
+    folder
+}
+
+/// The files in `folder`, sorted.
+pub fn files_in(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).unwrap();
+    let name = |entry: std::io::Result<std::fs::DirEntry>| entry.unwrap().file_name();
+    let names = entries.map(|entry| name(entry).into_string().unwrap());
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names
 }
 
 /// The file of a model with one block and a token for each byte, which knows nothing.

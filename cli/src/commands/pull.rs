@@ -864,7 +864,9 @@ const RM_SPECS: [Spec; 1] = [switch("yes", Some('y'), "Delete without asking fir
 pub fn list_help() -> String {
     "Usage: smallm list\n\n\
      Lists the downloaded models, with their sizes, and the folder they are\n\
-     kept in. The models setting, or SMALLM_MODELS, chooses the folder.\n"
+     kept in. The models setting, or SMALLM_MODELS, chooses the folder.\n\n\
+     A file NAME.modelfile in it, a Modelfile as Ollama has them, makes a model\n\
+     NAME of another one, with a system message, settings or adapters of its own.\n"
         .to_string()
 }
 
@@ -895,7 +897,13 @@ pub fn list(raw: impl Iterator<Item = String>) -> Result<(), String> {
         .max()
         .unwrap_or(0);
     for model in &models {
-        println!("{:<width$}  {:>9}", model.name, human_bytes(model.bytes));
+        let of = models::parent(&dir, &model.path);
+        let of = of.map_or(String::new(), |of| format!("  made of {of}"));
+        println!(
+            "{:<width$}  {:>9}{of}",
+            model.name,
+            human_bytes(model.bytes)
+        );
     }
     eprintln!("in {}", dir.display());
     Ok(())

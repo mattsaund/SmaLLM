@@ -69,6 +69,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Ollama's own command line program works with `smallm serve`.** Its lists of models
   needed a digest, which was empty, and a request without a prompt now loads or unloads a
   model, where it was answered with a text that nobody had asked for.
+- **A Modelfile makes a model of another one**, with a system message, settings, an
+  example of a conversation or LoRA adapters of its own. `mario.modelfile` in the folder
+  of the models is the model `mario` for `smallm run`, `serve` and `batch`, and takes no
+  space. `ollama create` works with `smallm serve` too, with models that are there and
+  with GGUF files that it sends. Requests to `/api/create` may also send safetensors,
+  which are converted, and quantized if they ask for it.
 - **Requests may come in chunks**, as programs send what they do not know the length
   of. They were refused with status 411.
 - **A model is named by its mix**, such as Q4_K_M, where `smallm` tells what it has

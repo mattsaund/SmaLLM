@@ -661,8 +661,14 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
 - [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version.
 - [x] Models that a client downloads, copies and deletes, in Ollama's API (`/api/pull`, `/api/copy`, `/api/delete`). That
       takes the API key, a program on the same machine, or `--manage`.
-- [ ] Models that a client makes (`/api/create`): from another one with instructions and settings of its own, or from a
-      file that it sends (`/api/blobs`). Names from Ollama's own registry are not downloaded.
+- [x] Models that a client makes (`/api/create`): from another one with instructions and settings of its own, or from
+      files that it sends (`/api/blobs`), GGUF or safetensors. The first kind is a Modelfile in the folder of the models,
+      which people can also write themselves.
+- [ ] Models from Ollama's own registry, by names such as `llama3.2`. Only Hugging Face is asked for models now.
+- [ ] llama.cpp's own requests for the models of a server: `POST /models` and `DELETE /models`, `/models/load` and
+      `/models/unload`, the events of `/models/sse`, and settings for each in the file of `--models-preset`.
+- [ ] A PEFT adapter alone for a model that is here as GGUF. The converter reads that model's `config.json`, so a
+      client has to send that too, or the adapter as GGUF. The metadata of the GGUF file says the same.
 - [x] Sampling options on `serve`, as defaults for requests.
 - [x] Metrics for Prometheus (`/metrics`).
 - [x] Fewer threads when a program gets fewer cores while it runs, or when `threads::limit` says so, with the same

@@ -644,6 +644,41 @@ copies and deletes models there, and chats with them:
 OLLAMA_HOST=localhost:8080 ollama run hf.co/ggml-org/gemma-3-1b-it-GGUF
 ```
 
+**Modelfiles.** One makes a model of another, with a system message, settings, the
+example of a conversation or LoRA adapters of its own. The file `mario.modelfile` in the
+folder of the models (`smallm list` names it) is a model `mario`:
+
+```sh
+cat > ~/.local/share/smallm/models/mario.modelfile <<'END'
+FROM gemma-3-1b-it-Q4_K_M
+PARAMETER temperature 1
+PARAMETER num_ctx 4096
+SYSTEM """You are Mario from Super Mario Bros. Answer as Mario."""
+END
+smallm run mario "Who are you?"
+```
+
+`FROM` names a model that is here, a file, or a place such as `hf.co/user/name`.
+`PARAMETER`, `SYSTEM`, `MESSAGE`, `ADAPTER`, `TEMPLATE` and `LICENSE` are as in Ollama.
+`smallm run`, `serve` and `batch` do what the file says, unless an option or a request
+says something else. It uses the weights of the other model and takes no space of its
+own, so that model cannot be deleted before it. A Modelfile with the name of a model that
+has weights holds the settings of that one. A `TEMPLATE` has to be in Jinja, the language
+of the templates in GGUF files. One in Ollama's own language is left out with a note, and
+the chat format of the model is used.
+
+`ollama create` makes such models on a server as well, of a model that is there or of a
+GGUF file that it sends:
+
+```sh
+OLLAMA_HOST=localhost:8080 ollama create mario -f mario.modelfile
+curl localhost:8080/api/create -d '{"model": "luigi", "from": "mario", "system": "You are Luigi."}'
+```
+
+A request to `/api/create` may also be about the `.safetensors` files of a model or an
+adapter, which the server converts. An adapter needs the `config.json` of its model with
+it. With a `quantize` such as `q4_K_M` in the request the weights get fewer bits.
+
 ## Serving
 
 Requests that come at the same time run together, four by default
@@ -666,7 +701,8 @@ curl -X DELETE localhost:8080/api/delete -d '{"model": "gemma-3-1b-it-Q4_K_M"}'
 
 Models come from Hugging Face, and their SHA-256 is checked. A download that breaks off
 goes on where it was. The model answers to the name that it was asked for by, and to that
-of its file. A copy shares its space on the drive with the original. Only programs on the
+of its file. A copy shares its space on the drive with the original. `/api/create` makes a
+model of another one, or of files that the client sends (`/api/blobs`). Only programs on the
 same machine may do all this, or those that have the key of `--api-key`. With `--manage`
 everyone may, which a server in a container needs, since its clients come from outside.
 `--models-dir` names another folder of models. One may have a folder to itself in there,

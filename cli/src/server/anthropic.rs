@@ -140,7 +140,7 @@ impl Server {
 
     fn read_messages(&self, request: &Request) -> Result<Job, String> {
         let body = translate(&parse_body(request)?)?;
-        let mut job = Job::from_json(&body, Kind::Chat, &self.sampler, self.seed)?;
+        let mut job = self.job(&body, Kind::Chat, self.seed)?;
         job.live_calls = job.stream;
         Ok(job)
     }

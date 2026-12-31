@@ -83,6 +83,8 @@ impl<'a, W: Write> Talk<'a, W> {
             let model = &server.model_id;
             return Err(format!("{model} does not support realtime transcription"));
         }
+        let mut settings = Settings::new(purpose, RATE);
+        settings.instructions = server.system().unwrap_or_default().to_string();
         Ok(Talk {
             server,
             pool,
@@ -91,7 +93,7 @@ impl<'a, W: Write> Talk<'a, W> {
             mail,
             out,
             id: out.id("sess"),
-            settings: Settings::new(purpose, RATE),
+            settings,
             sound: Sound::default(),
             messages: Vec::new(),
             media: Vec::new(),

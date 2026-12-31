@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use smallm::chat::Format;
+use smallm::chat::{Format, Message, Role};
 use smallm::decide::Decider;
 use smallm::generate::{self, Choice, Options, Overflow, Piece, Stats};
 use smallm::json::Json;
@@ -50,6 +50,7 @@ use super::pool::{Pool, Taken};
 use super::realtime::Listening;
 use super::response::{Answer, Envelope, Scored, error_json, finish_reason, timings, to_base64};
 use super::speech::{Format as SpeechFormat, Speaking};
+use crate::modelfile::Modelfile;
 use crate::watch::WATCH;
 
 /// What the answers of a model took together.
@@ -85,6 +86,8 @@ pub struct Server {
     pub template: Option<Format>,
     /// The name clients see for the loaded model.
     pub model_id: String,
+    /// What makes this model of another one, if something does.
+    pub made: Option<Modelfile>,
     /// What to do when a request fills the context, and the tokens at the
     /// start to keep. A chat keeps its opening, the system prompt and the first
     /// question, when `keep` is unset.
@@ -134,6 +137,7 @@ impl Server {
             encoders: None,
             template,
             model_id: String::new(),
+            made: None,
             overflow: Overflow::default(),
             keep: None,
             next_id: AtomicU64::new(1),
@@ -300,6 +304,7 @@ impl Server {
             encoders: None,
             template: None,
             model_id: String::new(),
+            made: None,
             overflow: Overflow::default(),
             keep: None,
             sampler: SamplerConfig::default(),
@@ -566,8 +571,7 @@ impl Server {
     /// Handles `/apply-template`, as llama.cpp's server does: `{"messages":
     /// [...]}` to `{"prompt": text}`.
     fn apply_template(&self, request: &Request, out: &mut impl Client) -> std::io::Result<()> {
-        let parsed = parse_body(request)
-            .and_then(|body| Job::from_json(&body, Kind::Chat, &self.sampler, self.seed));
+        let parsed = parse_body(request).and_then(|body| self.job(&body, Kind::Chat, self.seed));
         let mut job = match parsed {
             Ok(job) => job,
             Err(message) => return send_error(out, 400, &message),
@@ -579,6 +583,51 @@ impl Server {
             Ok(prompt) => send_json(out, 200, &Json::object([("prompt", Json::string(prompt))])),
             Err(error) => send_error(out, 400, &error.to_string()),
         }
+    }
+
+    /// Reads a request for an answer. What it does not say is as the server has it.
+    pub(super) fn job(&self, body: &Json, kind: Kind, seed: Option<u64>) -> Result<Job, String> {
+        let mut job = Job::from_json(body, kind, &self.sampler, seed)?;
+        self.begin(&mut job);
+        Ok(job)
+    }
+
+    /// The same for one that may have several prompts.
+    pub(super) fn jobs(
+        &self,
+        body: &Json,
+        kind: Kind,
+        seed: Option<u64>,
+    ) -> Result<Vec<Job>, String> {
+        let mut jobs = Job::each_from_json(body, kind, &self.sampler, seed)?;
+        jobs.iter_mut().for_each(|job| self.begin(job));
+        Ok(jobs)
+    }
+
+    /// Has a request begin and end as the model's Modelfile says: with the system message,
+    /// if it has none, the example of a conversation, and the texts to stop at.
+    pub(super) fn begin(&self, job: &mut Job) {
+        let Some(made) = &self.made else {
+            return;
+        };
+        if job.options.stop.is_empty() {
+            job.options.stop = made.stop();
+        }
+        let Input::Chat(messages) = &mut job.input else {
+            return;
+        };
+        let is_system = |message: &Message| message.role == Role::System;
+        if let (false, Some(system)) = (messages.first().is_some_and(is_system), self.system()) {
+            messages.insert(0, Message::new(Role::System, system));
+        }
+        let at = usize::from(messages.first().is_some_and(is_system));
+        messages.splice(at..at, made.example());
+    }
+
+    /// The system message of a conversation without one.
+    pub(super) fn system(&self) -> Option<&str> {
+        let system = self.made.as_ref()?.system.as_deref();
+        system.filter(|text| !text.is_empty())
     }
 
     /// Every prompt of a request as tokens, and the contexts to read them
@@ -830,10 +879,7 @@ impl Server {
         kind: Kind,
     ) -> std::io::Result<()> {
         let read = parse_body(request)
-            .and_then(|body| {
-                let seed = self.seed_for(request);
-                Job::each_from_json(&body, kind, &self.sampler, seed)
-            })
+            .and_then(|body| self.jobs(&body, kind, self.seed_for(request)))
             .and_then(|mut jobs| {
                 let one = jobs.len() == 1 && jobs[0].count == 1;
                 for job in &mut jobs {
@@ -1268,8 +1314,49 @@ mod tests {
 
     use smallm::{Session, SessionConfig};
 
-    use super::super::testing::{ask, server, test_model};
+    use super::super::testing::{ask, server, small_model, test_model};
     use super::*;
+
+    #[test]
+    fn a_conversation_begins_as_the_modelfile_says() {
+        let name = format!("smallm-begins-{}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, small_model()).unwrap();
+        let mut server = server(&path, 64);
+        let made = "FROM a\nSYSTEM Be brief.\nMESSAGE user Hi\nMESSAGE assistant Ho\n\
+                    PARAMETER stop X\nPARAMETER stop Y";
+        server.made = Some(Modelfile::parse(made).unwrap());
+        let begins = |body: &str| {
+            let body = Json::parse(body).unwrap();
+            let job = server.job(&body, Kind::Chat, None).unwrap();
+            let Input::Chat(messages) = job.input else {
+                panic!("a chat was read");
+            };
+            let said = |message: &Message| format!("{}: {}", message.role.name(), message.content);
+            let messages: Vec<String> = messages.iter().map(said).collect();
+            (messages.join(" | "), job.options.stop.join(" "))
+        };
+        let question = r#"{"role": "user", "content": "So?"}"#;
+        assert_eq!(
+            begins(&format!("{{\"messages\": [{question}]}}")),
+            (
+                "system: Be brief. | user: Hi | assistant: Ho | user: So?".to_string(),
+                "X Y".to_string()
+            )
+        );
+        // What the request says itself goes first.
+        let own = r#"{"role": "system", "content": "Talk."}"#;
+        assert_eq!(
+            begins(&format!(
+                "{{\"stop\": \"Z\", \"messages\": [{own}, {question}]}}"
+            )),
+            (
+                "system: Talk. | user: Hi | assistant: Ho | user: So?".to_string(),
+                "Z".to_string()
+            )
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// The calls in a chat's answer, each with its name and arguments, and
     /// whether the answer ended with them.

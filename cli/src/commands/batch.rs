@@ -167,8 +167,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         let message = "--save-every is 0.01 to 86400 seconds";
         return Err(Failure::never(message.to_string()));
     }
-    let model = models::resolve(name).map_err(Failure::never)?;
-    let id = serve::id_of(&model);
+    let model = models::locate(name).map_err(Failure::never)?;
+    let id = models::name_of(&model);
+    let found = models::find(name).map_err(Failure::never)?;
+    let args = found.settle(&args);
+    let model = found.path;
+    let name = &*model.to_string_lossy();
     let loading = WATCH.begin(Kind::Loading, format!("loading {id}"));
     // This comes before anything is read from the model.
     let weights = match args.get("check-weights") {
@@ -212,6 +216,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     smallm::jinja::stop_clock_at(time as i64);
     let loaded = load_model(name, &args)?;
     let mut server = serve::open_model(&loaded.model, name, &args, true)?;
+    server.made = found.made;
     server.model_id = id;
     if let Some(weights) = weights {
         let integrity = weights.watch(open_files())?;

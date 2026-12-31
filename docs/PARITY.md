@@ -323,7 +323,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Tool calls | Yes, syntax learned from the model's template, and held to the tools' schemas | Yes, held to the schemas in most syntaxes | Yes |
 | Reasoning kept separate | Yes, by marks learned from the model's template | Yes, the same | Yes |
 | Speculative decoding | Lookup and the multi-token prediction of Qwen3.5 and NemoChonk (on by default), grammar, draft model, EAGLE-3, DFlash and three kinds made from it, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction of 20 architectures, five kinds of lookup | Draft models |
-| LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA) | Yes, the same | LoRA |
+| LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA) | Yes, the same | No (0.40 refuses adapters) |
 | Key/value cache | 32- or 16-bit floats, 8- or 4-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
@@ -341,6 +341,8 @@ seconds (llama.cpp 1.3 and 2.3).
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
 | Several models, loaded on demand, and unloaded when nobody uses them | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded, and `--unload-after`) | Yes | Yes |
+| Downloading, copying, deleting and making models over the network | Yes (Ollama's `/api/pull`, `/api/copy`, `/api/delete` and `/api/create`), from Hugging Face or of files that the client sends | Downloading and deleting, from Hugging Face | Yes, also from its own registry |
+| Models with a system message, settings and adapters of their own | Yes, Modelfiles, for the command line and jobs as well | Settings and adapters of a server's models (`--models-preset`) | Yes, Modelfiles |
 | Web UI, metrics | Metrics (`/metrics`) | Both | Desktop app |
 | Jobs from a file that go on after a crash or a power cut, with the same results | Yes (`smallm batch`) | No | No |
 | Tells a program that hangs from one that takes long | Yes (`/health`, systemd's messages, `--stall-limit`) | `/health` says that it runs | No |

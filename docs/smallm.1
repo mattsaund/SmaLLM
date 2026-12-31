@@ -315,7 +315,7 @@ Require this key as a bearer token, or one of several with commas between them
 Require one of the keys in this file, which has one on each line
 .TP
 \fB\-\-manage\fR
-Let every client download and delete models, as Ollama does (default: programs on this machine, or those with the key)
+Let every client download, make and delete models, as Ollama does (default: programs on this machine, or those with the key)
 .TP
 \fB\-a\fR, \fB\-\-alias\fR \fIvalue\fR
 The name that clients know the model by (default: that of its file)
@@ -743,6 +743,8 @@ Examples: smallm pull bartowski/SmolLM2\-135M\-Instruct\-GGUF smallm pull Qwen/Q
 .B smallm list
 .PP
 Lists the downloaded models, with their sizes, and the folder they are kept in. The models setting, or SMALLM_MODELS, chooses the folder.
+.PP
+A file NAME.modelfile in it, a Modelfile as Ollama has them, makes a model NAME of another one, with a system message, settings or adapters of its own.
 .SS smallm rm
 .B smallm rm <model> [options]
 .PP

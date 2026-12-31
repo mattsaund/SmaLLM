@@ -6,6 +6,8 @@
 //! | POST   | `/api/copy`   | Gives a model a second name.                    |
 //! | DELETE | `/api/delete` | Deletes a model.                                |
 //!
+//! `create.rs` makes new ones of them.
+//!
 //! They are for a server of the folder that models are downloaded to. One that was
 //! started for certain models keeps those, and only tells that they are here.
 //!
@@ -22,6 +24,7 @@ use smallm::json::Json;
 use smallm::pulse;
 
 use super::api::send_json;
+use super::create::FILES;
 use super::http::{self, Client, Request};
 use super::hub::Hub;
 use super::ollama::refuse;
@@ -31,25 +34,31 @@ use crate::models;
 use crate::screen::Screen;
 
 /// How often a client hears how far a download is.
-const TELL_EVERY: Duration = Duration::from_millis(200);
+pub(super) const TELL_EVERY: Duration = Duration::from_millis(200);
 
 /// The headers with which a proxy says that a request came from somewhere else.
 const PASSED_ON: [&str; 3] = ["forwarded", "x-forwarded-for", "x-real-ip"];
 
 impl Hub {
-    /// Whether these requests are for this file.
+    /// Whether these requests are for this file, or for `create.rs`.
     pub(super) fn manages(path: &str) -> bool {
-        matches!(path, "/api/pull" | "/api/copy" | "/api/delete")
+        let own = ["/api/pull", "/api/copy", "/api/delete", "/api/create"];
+        own.contains(&path) || path.starts_with(FILES)
     }
 
     /// Answers a request that changes which models there are.
     pub(super) fn manage(&self, request: &Request, out: &mut impl Client) -> io::Result<()> {
+        let is_file = request.path.starts_with(FILES);
         match (&request.method[..], &request.path[..]) {
-            ("POST", "/api/pull" | "/api/copy") | ("DELETE", "/api/delete") => {}
+            ("POST", "/api/pull" | "/api/copy" | "/api/create") | ("DELETE", "/api/delete") => {}
+            ("HEAD" | "GET", _) if is_file => {}
             _ => return refuse(out, 405, "method not allowed"),
         }
         if let Err(message) = self.may_manage(request, out.is_here()) {
             return refuse(out, 403, message);
+        }
+        if is_file {
+            return self.show_file(request, out);
         }
         let body = std::str::from_utf8(&request.body).unwrap_or_default();
         let body = match Json::parse(body) {
@@ -59,12 +68,13 @@ impl Hub {
         match &request.path[..] {
             "/api/pull" => self.pull(&body, out),
             "/api/copy" => self.copy(&body, out),
+            "/api/create" => self.create(&body, out),
             _ => self.delete(&body, out),
         }
     }
 
     /// Whether whoever sent `request` may change which models there are, or why not.
-    fn may_manage(&self, request: &Request, is_here: bool) -> Result<(), &'static str> {
+    pub(super) fn may_manage(&self, request: &Request, is_here: bool) -> Result<(), &'static str> {
         if self.has_keys() {
             // It would not have come here without one.
             return Ok(());
@@ -112,38 +122,9 @@ impl Hub {
             http::send_line(out, &status("pulling manifest").to_text())?;
         }
         if let Some(folder) = folder {
-            // It gets on as fast as the network does.
-            let _outside = pulse::outside();
-            let mut last: Option<(Option<String>, Instant)> = None;
-            let mut tell = |step: Step<'_>| {
-                if !streams {
-                    return !out.gone();
-                }
-                let line = match step {
-                    Step::Checking => status("verifying sha256 digest"),
-                    Step::Received { sha256, size, here } => {
-                        let is_due = here == size
-                            || last.as_ref().is_none_or(|(file, at)| {
-                                file.as_deref() != sha256 || at.elapsed() >= TELL_EVERY
-                            });
-                        if !is_due {
-                            return true;
-                        }
-                        last = Some((sha256.map(str::to_string), Instant::now()));
-                        received(sha256, size, here)
-                    }
-                };
-                http::send_line(out, &line.to_text()).is_ok()
-            };
-            let fetched = pull::get(folder, &place, &mut Screen::of_lines(), &mut tell);
-            self.look_again();
-            if let Err(message) = fetched {
-                eprintln!("smallm: {place}: {message}");
+            if let Err(message) = self.fetch(folder, &place, streams, out) {
                 return match streams {
-                    true => {
-                        let error = Json::object([("error", Json::String(message))]);
-                        http::send_line(out, &error.to_text())
-                    }
+                    true => send_error_line(out, &message),
                     false => refuse(out, 500, &message),
                 };
             }
@@ -153,6 +134,43 @@ impl Hub {
         }
         http::send_line(out, &status("writing manifest").to_text())?;
         http::send_line(out, &status("success").to_text())
+    }
+
+    /// Downloads the model from `place` to `folder`, and tells a client that `streams` how
+    /// far it is.
+    pub(super) fn fetch(
+        &self,
+        folder: &Path,
+        place: &str,
+        streams: bool,
+        out: &mut impl Client,
+    ) -> Result<PathBuf, String> {
+        // It gets on as fast as the network does.
+        let _outside = pulse::outside();
+        let mut last: Option<(Option<String>, Instant)> = None;
+        let mut tell = |step: Step<'_>| {
+            if !streams {
+                return !out.gone();
+            }
+            let line = match step {
+                Step::Checking => status("verifying sha256 digest"),
+                Step::Received { sha256, size, here } => {
+                    let is_due = here == size
+                        || last.as_ref().is_none_or(|(file, at)| {
+                            file.as_deref() != sha256 || at.elapsed() >= TELL_EVERY
+                        });
+                    if !is_due {
+                        return true;
+                    }
+                    last = Some((sha256.map(str::to_string), Instant::now()));
+                    received(sha256, size, here)
+                }
+            };
+            http::send_line(out, &line.to_text()).is_ok()
+        };
+        let fetched = pull::get(folder, place, &mut Screen::of_lines(), &mut tell);
+        self.look_again();
+        fetched.inspect_err(|message| eprintln!("smallm: {place}: {message}"))
     }
 
     /// Gives a model a second name.
@@ -186,6 +204,9 @@ impl Hub {
             Ok(both) => both,
             Err((status, message)) => return refuse(out, status, &message),
         };
+        if let Err(message) = models::is_free(dir, &path) {
+            return refuse(out, 400, &message);
+        }
         // Not every system deletes a file that is in use.
         self.forget(&path);
         let deleted = models::delete(dir, &path);
@@ -212,7 +233,7 @@ impl Hub {
 }
 
 /// The first of these members that has a text.
-fn named<'b>(body: &'b Json, members: &[&str]) -> Option<&'b str> {
+pub(super) fn named<'b>(body: &'b Json, members: &[&str]) -> Option<&'b str> {
     let mut texts = members
         .iter()
         .filter_map(|member| body.get(member)?.as_str());
@@ -221,21 +242,27 @@ fn named<'b>(body: &'b Json, members: &[&str]) -> Option<&'b str> {
 
 /// The name of the file for a model that a client calls `name`. Ollama's names may have a
 /// tag after a colon, which not every file system takes.
-fn file_name(name: &str) -> Option<String> {
+pub(super) fn file_name(name: &str) -> Option<String> {
     let name = name.trim_end_matches(":latest").replace(':', "-");
     let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     let is_name = !name.is_empty()
         && name.len() <= 200
         && !name.starts_with('.')
         && name.chars().all(is_plain)
-        && !models::is_encoder_file(&format!("{name}.gguf"))
+        && !models::is_beside(&format!("{name}.gguf"))
         && smallm::gguf::Part::parse(&format!("{name}.gguf")).is_none();
     is_name.then_some(name)
 }
 
 /// A line that says what is done.
-fn status(text: &str) -> Json {
+pub(super) fn status(text: &str) -> Json {
     Json::object([("status", Json::string(text))])
+}
+
+/// Ends a stream with an error.
+pub(super) fn send_error_line(out: &mut impl Client, message: &str) -> io::Result<()> {
+    let error = Json::object([("error", Json::string(message))]);
+    http::send_line(out, &error.to_text())
 }
 
 /// The line on a download of which `here` bytes have come.
@@ -259,66 +286,8 @@ fn received(sha256: Option<&str>, size: u64, here: u64) -> Json {
 #[cfg(test)]
 mod tests {
     use super::super::hub::Open;
+    use super::super::testing::{ask_hub as ask, files_in, folder, send};
     use super::*;
-
-    /// A client that is on this machine, or not.
-    struct Asks {
-        answer: Vec<u8>,
-        is_here: bool,
-    }
-
-    impl io::Write for Asks {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.answer.write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Client for Asks {
-        fn gone(&self) -> bool {
-            false
-        }
-
-        fn is_here(&self) -> bool {
-            self.is_here
-        }
-    }
-
-    /// Sends a request with `headers`, each a line with its end. Returns the status and
-    /// the body of the answer.
-    fn send(hub: &Hub, line: &str, headers: &str, body: &str, is_here: bool) -> (u16, String) {
-        let request = format!(
-            "{line} HTTP/1.1\r\n{headers}content-length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let request = Request::read(&mut request.as_bytes()).unwrap().unwrap();
-        let answer = Vec::new();
-        let mut client = Asks { answer, is_here };
-        hub.route(&request, &mut client).unwrap();
-        let text = String::from_utf8(client.answer).unwrap();
-        let (head, body) = text.split_once("\r\n\r\n").unwrap();
-        (head[9..12].parse().unwrap(), body.to_string())
-    }
-
-    /// The same from this machine, and without headers.
-    fn ask(hub: &Hub, line: &str, body: &str) -> (u16, String) {
-        send(hub, line, "", body, true)
-    }
-
-    /// A new folder, with files that are named like models.
-    fn folder(name: &str, files: &[&str]) -> PathBuf {
-        let name = format!("smallm-library-{name}-{}", std::process::id());
-        let folder = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
-        for file in files {
-            std::fs::write(folder.join(file), file).unwrap();
-        }
-        folder
-    }
 
     /// Opens no model, and says which one it was asked for.
     fn nothing() -> Open {
@@ -328,16 +297,6 @@ mod tests {
     fn of(folder: &Path, managed_by_all: bool) -> Hub {
         let folder = folder.to_path_buf();
         Hub::of_folder(folder, nothing(), 1, Vec::new(), managed_by_all)
-    }
-
-    /// The files in `folder`, sorted.
-    fn files_in(folder: &Path) -> Vec<String> {
-        let entries = std::fs::read_dir(folder).unwrap();
-        let name = |entry: io::Result<std::fs::DirEntry>| entry.unwrap().file_name();
-        let names = entries.map(|entry| name(entry).into_string().unwrap());
-        let mut names: Vec<String> = names.collect();
-        names.sort();
-        names
     }
 
     #[test]

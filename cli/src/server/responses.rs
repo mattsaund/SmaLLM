@@ -91,7 +91,7 @@ impl Server {
     fn read_response(&self, request: &Request) -> Result<(Json, Job), String> {
         let body = parse_body(request)?;
         let chat = translate(&body)?;
-        let mut job = Job::from_json(&chat, Kind::Chat, &self.sampler, self.seed_for(request))?;
+        let mut job = self.job(&chat, Kind::Chat, self.seed_for(request))?;
         job.live_calls = true;
         if let Some(of_job) = &request.job {
             job.options.exact = true;

@@ -1,11 +1,20 @@
 //! Where downloaded models live, and how a model name becomes a file.
+//!
+//! A name may also stand for a Modelfile (`modelfile.rs`), which makes a model of another
+//! one. [`find`] follows it to the files that are used and has what it says about them.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
-use smallm::gguf::{Part, parts};
+use smallm::gguf::{Gguf, Part, parts};
 
+use crate::args::Args;
 use crate::commands::pull;
+use crate::modelfile::{self, Modelfile};
+
+/// How many Modelfiles may be made of each other.
+const DEEPEST: usize = 8;
 
 /// The folder that the command line chose.
 static CHOSEN: OnceLock<PathBuf> = OnceLock::new();
@@ -54,16 +63,55 @@ pub fn default_models_dir() -> PathBuf {
         .join("models")
 }
 
-/// One downloaded model.
+/// One downloaded model, or one that is made of another.
 pub struct Entry {
     /// The file name without its `.gguf` extension, and without the number
     /// of a part when the model is in several files. A model that has a folder
     /// to itself is called like that.
     pub name: String,
-    /// The file, or the first of several.
+    /// The file, or the first of several. It is a Modelfile if there is one with this name.
     pub path: PathBuf,
-    /// Its size, that of all the files.
+    /// Its size, that of all the files with its weights.
     pub bytes: u64,
+    /// When its file was changed last.
+    pub changed: Option<SystemTime>,
+}
+
+/// A model to use.
+#[derive(Debug)]
+pub struct Found {
+    /// The file with its weights, or the first of several.
+    pub path: PathBuf,
+    /// What a Modelfile says about it.
+    pub made: Option<Modelfile>,
+    /// The options that name the other files of a Modelfile.
+    files: Vec<(&'static str, String)>,
+    /// The files that led here: Modelfiles, each made of the next one, and at the end the
+    /// weights.
+    through: Vec<PathBuf>,
+}
+
+impl Found {
+    /// The options of a command with what the Modelfile says, where they do not say it.
+    pub fn settle(&self, args: &Args) -> Args {
+        if self
+            .made
+            .as_ref()
+            .is_some_and(Modelfile::has_foreign_template)
+        {
+            eprintln!(
+                "smallm: the model's TEMPLATE is in a language that only Ollama has. The chat \
+                 format of the model it is made of is used"
+            );
+        }
+        let made = self.made.iter().flat_map(Modelfile::options);
+        args.with(made.chain(self.files.iter().cloned()).collect())
+    }
+}
+
+/// The time at which the file at `path` was changed last.
+fn changed(path: &Path) -> Option<SystemTime> {
+    path.metadata().ok()?.modified().ok()
 }
 
 /// The end of the name of the encoders that `smallm pull` saves next to a
@@ -75,6 +123,27 @@ pub const ENCODER_SUFFIX: &str = ".mmproj.gguf";
 pub fn is_encoder_file(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".gguf") && lower.contains("mmproj")
+}
+
+/// The end of the name of a LoRA adapter that belongs to the Modelfile next to it. Before it
+/// come the name of that and a number.
+const ADAPTER_SUFFIX: &str = ".adapter.gguf";
+
+/// Where adapter `number` of the model `name` in `dir` goes, from 1.
+pub fn adapter_of(dir: &Path, name: &str, number: usize) -> PathBuf {
+    dir.join(format!("{name}.{number}{ADAPTER_SUFFIX}"))
+}
+
+/// Whether a file name is that of something that belongs to a model, and is none itself.
+pub fn is_beside(name: &str) -> bool {
+    is_encoder_file(name) || name.to_lowercase().ends_with(ADAPTER_SUFFIX)
+}
+
+/// The encoders of the model in `dir` whose weights are at `path`.
+pub fn encoders_of(dir: &Path, path: &Path) -> Vec<PathBuf> {
+    let weights = files(path);
+    let all = all_files(dir, path).into_iter();
+    all.filter(|file| !weights.contains(file)).collect()
 }
 
 /// Where `smallm pull` keeps the encoders of the model at `path`: its name,
@@ -95,8 +164,20 @@ pub fn files(path: &Path) -> Vec<PathBuf> {
 }
 
 /// The files of the model at `path`, and those of its encoders. A model that has a
-/// folder in `dir` to itself has all encoders that are in there.
+/// folder in `dir` to itself has all encoders that are in there. A Modelfile goes with what
+/// has its name, and not with the files of another model that it is made of.
 pub fn all_files(dir: &Path, path: &Path) -> Vec<PathBuf> {
+    if is_modelfile(path) {
+        let own = own_weights(dir, path);
+        let own = own.iter().flat_map(|own| all_files(dir, own));
+        let mut all: Vec<PathBuf> = [path.to_path_buf()].into_iter().chain(own).collect();
+        for file in beside_made(dir, path) {
+            if !all.contains(&file) {
+                all.push(file);
+            }
+        }
+        return all;
+    }
     let mut all = files(path);
     match own_folder(dir, path) {
         Some(folder) => all.extend(encoder_files(&folder)),
@@ -105,10 +186,133 @@ pub fn all_files(dir: &Path, path: &Path) -> Vec<PathBuf> {
     all
 }
 
+/// The encoders and adapters in `dir` that have the name of the Modelfile at `path`, and so
+/// belong to it. Encoders may be those of a model that has the same name and nothing to do
+/// with it.
+fn beside_made(dir: &Path, path: &Path) -> Vec<PathBuf> {
+    let name = name_of_made(path);
+    let is_taken = with_weights(dir).iter().any(|model| model.name == name)
+        && own_weights(dir, path).is_none();
+    let encoders = Some(dir.join(format!("{name}{ENCODER_SUFFIX}")));
+    let encoders = encoders.filter(|file| !is_taken && file.is_file());
+    let adapters = (1..).map(|number| adapter_of(dir, &name, number));
+    let adapters = adapters.take_while(|file| file.is_file());
+    encoders.into_iter().chain(adapters).collect()
+}
+
+/// Has `made` name what belongs to the Modelfile at `path` by names for the model `name`.
+/// Returns the files that need those, as pairs of the new name and the old one.
+pub fn rename_beside(
+    dir: &Path,
+    path: &Path,
+    made: &mut Modelfile,
+    name: &str,
+) -> Vec<(PathBuf, PathBuf)> {
+    let old = name_of_made(path);
+    let mut pairs = Vec::new();
+    let mut adapters = 0;
+    let own = beside_made(dir, path);
+    for text in made.from.iter_mut().chain(&mut made.adapters) {
+        let file = dir.join(&*text);
+        if !own.contains(&file) {
+            continue;
+        }
+        let new = match is_encoder_file(text) {
+            true => dir.join(format!("{name}{ENCODER_SUFFIX}")),
+            false => {
+                adapters += 1;
+                adapter_of(dir, name, adapters)
+            }
+        };
+        *text = new
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        // A model that is made anew of itself has them already.
+        if old != name {
+            pairs.push((new, file));
+        }
+    }
+    pairs
+}
+
 /// The folder in `dir` that the model at `path` has to itself, if it has one.
 fn own_folder(dir: &Path, path: &Path) -> Option<PathBuf> {
     let folder = path.parent().filter(|folder| *folder != dir)?;
     (in_folder(folder).len() == 1).then(|| folder.to_path_buf())
+}
+
+/// Everything that the model at `path` is made of: the files with its weights, and before
+/// them the Modelfile if it is one.
+pub fn sources(path: &Path) -> Vec<PathBuf> {
+    if !is_modelfile(path) {
+        return files(path);
+    }
+    let of = follow(path, 0, false).map(|of| files(&of.path));
+    let of = of.unwrap_or_default().into_iter();
+    [path.to_path_buf()].into_iter().chain(of).collect()
+}
+
+/// Whether `path` is that of a Modelfile, by its name.
+pub fn is_modelfile(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    modelfile::is_named(&name)
+}
+
+/// The name that the Modelfile at `path` gives its model: its own, or that of its folder
+/// if it is only called Modelfile.
+fn name_of_made(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let of_folder = || {
+        let folder = path.canonicalize().ok()?;
+        let folder = folder.parent()?.file_name()?.to_string_lossy();
+        Some(folder.into_owned())
+    };
+    match name.len().checked_sub(modelfile::SUFFIX.len()) {
+        Some(end) if end > 0 => name[..end].to_string(),
+        _ => of_folder().unwrap_or_else(|| name.into_owned()),
+    }
+}
+
+/// The name of the model at `path`, as people call it.
+pub fn name_of(path: &Path) -> String {
+    if is_modelfile(path) {
+        return name_of_made(path);
+    }
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    match Part::parse(&file) {
+        Some(part) => part.name.to_string(),
+        None => file.trim_end_matches(".gguf").to_string(),
+    }
+}
+
+/// The model in `dir` that has the name of the Modelfile at `path`, if that is about it.
+fn own_weights(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let name = name_of_made(path);
+    let mut models = with_weights(dir).into_iter();
+    let own = models.find(|model| model.name == name)?.path;
+    let of = follow(path, 0, false).ok()?;
+    same(&of.path, &own).then_some(own)
+}
+
+/// The names of the models in `dir` that a Modelfile makes of the one at `path`, which is a
+/// model or a Modelfile. That with its own settings is not among them, as it has its name.
+fn made_of(dir: &Path, path: &Path) -> Vec<String> {
+    let made = modelfiles(dir).into_iter().filter(|model| {
+        let own = own_weights(dir, &model.path);
+        let is_itself = same(&model.path, path) || own.is_some_and(|own| same(&own, path));
+        let of = follow(&model.path, 0, false);
+        !is_itself && of.is_ok_and(|of| of.through.iter().any(|one| same(one, path)))
+    });
+    made.map(|model| model.name).collect()
+}
+
+/// What the model at `path` is made of, if a Modelfile makes it of another one.
+pub fn parent(dir: &Path, path: &Path) -> Option<String> {
+    let made = is_modelfile(path).then(|| read(path).ok())??;
+    let is_other = own_weights(dir, path).is_none();
+    is_other.then(|| made.from.join(" and "))
 }
 
 /// The mmproj files in `folder`, by name.
@@ -123,12 +327,47 @@ pub fn encoder_files(folder: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The file with the weights that go when the model at `path` is deleted. A Modelfile only
+/// has some if there is a model of its name.
+pub fn weights_of(dir: &Path, path: &Path) -> Option<PathBuf> {
+    match is_modelfile(path) {
+        true => own_weights(dir, path),
+        false => Some(path.to_path_buf()),
+    }
+}
+
+/// Whether the model at `path` may be deleted, or which others in `dir` need it.
+pub fn is_free(dir: &Path, path: &Path) -> Result<(), String> {
+    let weights = weights_of(dir, path).filter(|weights| weights != path);
+    let mut others = made_of(dir, path);
+    others.extend(weights.iter().flat_map(|weights| made_of(dir, weights)));
+    others.sort();
+    others.dedup();
+    others.retain(|name| *name != name_of(path));
+    match &others[..] {
+        [] => Ok(()),
+        [one] => Err(format!("{one} is made of it. Delete that first")),
+        several => {
+            let several = several.join(" and ");
+            Err(format!("{several} are made of it. Delete those first"))
+        }
+    }
+}
+
 /// Deletes the model at `path` with its encoders, and the folder in `dir` that it had to
-/// itself unless something else is in there.
+/// itself unless something else is in there. One that others are made of stays.
 pub fn delete(dir: &Path, path: &Path) -> Result<(), String> {
-    let folder = own_folder(dir, path);
-    for file in all_files(dir, path) {
-        match std::fs::remove_file(&file) {
+    is_free(dir, path)?;
+    let folder = weights_of(dir, path).and_then(|weights| own_folder(dir, &weights));
+    remove(&all_files(dir, path))?;
+    // This only deletes one that is empty.
+    let _ = folder.map(std::fs::remove_dir);
+    Ok(())
+}
+
+fn remove(files: &[PathBuf]) -> Result<(), String> {
+    for file in files {
+        match std::fs::remove_file(file) {
             // A download that was cut off has fewer.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             result => {
@@ -136,8 +375,30 @@ pub fn delete(dir: &Path, path: &Path) -> Result<(), String> {
             }
         }
     }
-    // This only deletes one that is empty.
-    let _ = folder.map(std::fs::remove_dir);
+    Ok(())
+}
+
+/// Deletes those of the `old` files of a model that it has no use for now that it was made
+/// anew. It is the one at `path`, and has these `new` files.
+pub fn delete_rest(
+    dir: &Path,
+    mut old: Vec<PathBuf>,
+    new: &[PathBuf],
+    path: &Path,
+) -> Result<(), String> {
+    let mut kept = [new, &[path.to_path_buf()]].concat();
+    // Weights that stayed keep their encoders. Those of others are of no use to new ones.
+    let weights = weights_of(dir, path).filter(|weights| !new.contains(weights));
+    kept.extend(weights.iter().flat_map(|own| all_files(dir, own)));
+    let others = follow(path, 0, false)?.files.into_iter();
+    kept.extend(others.map(|(_, file)| PathBuf::from(file)));
+    old.retain(|file| !kept.contains(file));
+    remove(&old)?;
+    // A folder that it had to itself goes if it is empty now.
+    let folders = old.iter().filter_map(|file| file.parent());
+    for folder in folders.filter(|folder| *folder != dir) {
+        let _ = std::fs::remove_dir(folder);
+    }
     Ok(())
 }
 
@@ -148,6 +409,24 @@ pub fn delete(dir: &Path, path: &Path) -> Result<(), String> {
 pub fn copy(dir: &Path, path: &Path, name: &str) -> Result<PathBuf, String> {
     if list(dir).iter().any(|model| model.name == name) {
         return Err(format!("there is a model named {name} already"));
+    }
+    if is_modelfile(path) {
+        let mut made = read(path)?;
+        if let Some(own) = own_weights(dir, path) {
+            let old = files(&own);
+            let is_of_weights = |from: &String| {
+                let named = named_by(from, dir, path, false).unwrap_or_default();
+                named.iter().any(|file| old.contains(file))
+            };
+            copy(dir, &own, name)?;
+            made.from.retain(|from| !is_of_weights(from));
+            made.from.insert(0, name.to_string());
+            // The encoders went with the weights.
+            let encoders = format!("{}{ENCODER_SUFFIX}", name_of_made(path));
+            made.from.retain(|from| *from != encoders);
+        }
+        share(&rename_beside(dir, path, &mut made, name))?;
+        return write(dir, name, &made);
     }
     if own_folder(dir, path).is_some() {
         let folder = dir.join(name);
@@ -182,7 +461,7 @@ pub fn copy(dir: &Path, path: &Path, name: &str) -> Result<PathBuf, String> {
 
 /// Gives files a second name each, of pairs of the new and the old one: all of them, or
 /// none if there is an error.
-fn share(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+pub fn share(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     for (at, (to, from)) in pairs.iter().enumerate() {
         let linked = std::fs::hard_link(from, to);
         if let Err(error) = linked.or_else(|_| std::fs::copy(from, to).map(drop)) {
@@ -196,12 +475,70 @@ fn share(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     Ok(())
 }
 
-/// The models in `dir` and in the folders in it, sorted by name.
+/// Writes what makes the model `name` in `dir`, over what made it before. Returns the file.
+pub fn write(dir: &Path, name: &str, made: &Modelfile) -> Result<PathBuf, String> {
+    let path = dir.join(format!("{name}{}", modelfile::SUFFIX));
+    let text = made.to_text();
+    let written = smallm::files::replace(&path, &mut |out| Ok(out.write_all(text.as_bytes())?));
+    written.map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    Ok(path)
+}
+
+/// What the Modelfile at `path` says.
+pub fn read(path: &Path) -> Result<Modelfile, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string());
+    let made = text.and_then(|text| Modelfile::parse(&text));
+    made.map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The models in `dir`, sorted by name: those with weights, and those that a Modelfile makes
+/// of others. A Modelfile with the name of a model stands for that one.
+pub fn list(dir: &Path) -> Vec<Entry> {
+    let mut models = with_weights(dir);
+    for mut made in modelfiles(dir) {
+        let size = |path: &PathBuf| path.metadata().map_or(0, |meta| meta.len());
+        // One whose model is gone is shown too, so that it can be deleted.
+        let of = follow(&made.path, 0, false);
+        let of = of
+            .map(|of| (files(&of.path), of.through))
+            .unwrap_or_default();
+        made.bytes = of.0.iter().map(size).sum();
+        // It is another one when what it is made of has changed.
+        made.changed = of.1.iter().filter_map(|path| changed(path)).max();
+        models.retain(|model| model.name != made.name);
+        models.push(made);
+    }
+    models.sort_by(|a, b| a.name.cmp(&b.name));
+    models
+}
+
+/// The models in `dir` that a Modelfile makes, without the size of what they are made of.
+fn modelfiles(dir: &Path) -> Vec<Entry> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let is_one = |path: &PathBuf| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let has_name = name.len() > modelfile::SUFFIX.len() && !name.starts_with('.');
+        has_name && is_modelfile(path) && path.is_file()
+    };
+    let made = entries.map(|entry| entry.path()).filter(is_one);
+    let mut made: Vec<Entry> = made
+        .map(|path| Entry {
+            name: name_of_made(&path),
+            bytes: 0,
+            changed: changed(&path),
+            path,
+        })
+        .collect();
+    made.sort_by(|a, b| a.name.cmp(&b.name));
+    made
+}
+
+/// The models in `dir` and in the folders in it that have weights, sorted by name.
 ///
 /// llama.cpp's server wants a model with encoders or in several files in a folder of its
 /// own there, and calls it like that. Where a folder has several models, each is called
 /// like its file.
-pub fn list(dir: &Path) -> Vec<Entry> {
+pub fn with_weights(dir: &Path) -> Vec<Entry> {
     let mut models = in_folder(dir);
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     for folder in entries.map(|entry| entry.path()) {
@@ -228,8 +565,8 @@ pub fn in_folder(dir: &Path) -> Vec<Entry> {
         .filter_map(|entry| {
             let path = entry.ok()?.path();
             let file = path.file_name()?.to_str()?;
-            // The encoders of a model go with it.
-            if is_encoder_file(file) {
+            // What belongs to a model goes with it.
+            if is_beside(file) {
                 return None;
             }
             let name = match Part::parse(file) {
@@ -240,28 +577,203 @@ pub fn in_folder(dir: &Path) -> Vec<Entry> {
             };
             let size = |path: &PathBuf| path.metadata().map_or(0, |meta| meta.len());
             let bytes = files(&path).iter().map(size).sum();
-            Some(Entry { name, path, bytes })
+            let changed = changed(&path);
+            Some(Entry {
+                name,
+                path,
+                bytes,
+                changed,
+            })
         })
         .collect();
     models.sort_by(|a, b| a.name.cmp(&b.name));
     models
 }
 
-/// Turns what the user typed into a model file.
+/// Turns what the user typed into the file with a model's weights. See [`find`].
+pub fn resolve(name: &str) -> Result<PathBuf, String> {
+    find(name).map(|found| found.path)
+}
+
+/// The model that the user means, with what a Modelfile says about it.
+pub fn find(name: &str) -> Result<Found, String> {
+    follow(&locate(name)?, 0, true)
+}
+
+/// The files that the one at `path` stands for, which is a model or a Modelfile. The latter
+/// is one of which `depth` others are made. With `fetch` a model that is named by where it
+/// comes from is downloaded.
+fn follow(path: &Path, depth: usize, fetch: bool) -> Result<Found, String> {
+    if !is_modelfile(path) {
+        return Ok(Found {
+            path: path.to_path_buf(),
+            made: None,
+            files: Vec::new(),
+            through: vec![path.to_path_buf()],
+        });
+    }
+    let wrong = |error: String| format!("{}: {error}", path.display());
+    if depth == DEEPEST {
+        return Err(wrong("the models are made of each other".to_string()));
+    }
+    let made = read(path)?;
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty());
+    let folder = folder.unwrap_or(Path::new("."));
+    let mut named = Vec::new();
+    for from in &made.from {
+        named.extend(named_by(from, folder, path, fetch).map_err(wrong)?);
+    }
+    // What is beside the weights is an encoder, if it is not another part of them.
+    let is_encoder = |path: &Path| {
+        let file = Gguf::open(path);
+        file.is_ok_and(|file| file.get_str("general.architecture") == Some("clip"))
+    };
+    let (mut encoders, mut weights) = (Vec::new(), Vec::new());
+    let is_alone = named.len() == 1;
+    for one in named {
+        match !is_alone && !is_modelfile(&one) && is_encoder(&one) {
+            true => encoders.push(one),
+            false => weights.push(one),
+        }
+    }
+    let first = weights
+        .first()
+        .ok_or_else(|| wrong("it names no model".to_string()))?;
+    let first = files(first).swap_remove(0);
+    let own = files(&first);
+    if let Some(other) = weights
+        .iter()
+        .find(|one| **one != first && !own.contains(one))
+    {
+        let other = other.display();
+        return Err(wrong(format!(
+            "it is made of two models, one of them {other}"
+        )));
+    }
+    let base = follow(&first, depth + 1, fetch)?;
+    let mut others = base.files;
+    let text = |path: PathBuf| path.to_string_lossy().into_owned();
+    others.extend(encoders.into_iter().map(|path| ("mmproj", text(path))));
+    for adapter in &made.adapters {
+        let adapter = folder.join(adapter);
+        if !adapter.is_file() {
+            let what = match adapter.is_dir() {
+                true => "a folder. 'smallm convert' makes a file of it",
+                false => "not there",
+            };
+            return Err(wrong(format!(
+                "its adapter {} is {what}",
+                adapter.display()
+            )));
+        }
+        others.push(("lora", text(adapter)));
+    }
+    Ok(Found {
+        path: base.path,
+        made: Some(match base.made {
+            Some(base) => made.over(base),
+            None => made,
+        }),
+        files: others,
+        through: [path.to_path_buf()]
+            .into_iter()
+            .chain(base.through)
+            .collect(),
+    })
+}
+
+/// The files that `from` stands for in the Modelfile at `path`, which is in `folder`: files
+/// next to it, what is downloaded from somewhere, or a model by its name.
+fn named_by(from: &str, folder: &Path, path: &Path, fetch: bool) -> Result<Vec<PathBuf>, String> {
+    if from.contains('*') {
+        let pattern = folder.join(from);
+        let name = pattern.file_name().unwrap_or_default().to_string_lossy();
+        let entries = std::fs::read_dir(pattern.parent().unwrap_or(folder));
+        let entries = entries.into_iter().flatten().flatten();
+        let fits = |file: &PathBuf| {
+            let file = file.file_name().unwrap_or_default().to_string_lossy();
+            matches_pattern(&name, &file)
+        };
+        let mut all: Vec<PathBuf> = entries.map(|entry| entry.path()).filter(fits).collect();
+        all.sort();
+        return match all.is_empty() {
+            true => Err(format!("there is no file {from}")),
+            false => Ok(all),
+        };
+    }
+    let file = folder.join(from);
+    if file.is_file() {
+        return Ok(vec![file]);
+    }
+    if pull::is_place(from) {
+        let here = || pull::find(&models_dir(), from).ok_or(format!("{from} is not here"));
+        let file = if fetch {
+            pull::find_or_fetch(from)
+        } else {
+            here()
+        };
+        return file.map(|path| vec![path]);
+    }
+    // A model with weights goes first, since the Modelfile may have its name.
+    let choose_in = |dir: &Path| {
+        let mut models = with_weights(dir);
+        let made = modelfiles(dir).into_iter();
+        models.extend(made.filter(|model| !same(&model.path, path)));
+        choose(&models, from).map(|path| vec![path])
+    };
+    choose_in(folder).or_else(|_| choose_in(&models_dir()))
+}
+
+/// Whether two paths lead to the same file.
+fn same(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Whether `name` is like `pattern`, in which a star stands for anything.
+fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// Turns what the user typed into the file of a model, or a Modelfile.
 ///
 /// A path to an existing file is used as it is. Anything else is looked up
 /// among the downloaded models: first by exact name, then as a part of a
 /// name, ignoring case, when that singles out one model. One that is named by
 /// where it comes from is downloaded the first time.
-pub fn resolve(name: &str) -> Result<PathBuf, String> {
+pub fn locate(name: &str) -> Result<PathBuf, String> {
     let path = Path::new(name);
     if path.is_file() {
         return Ok(path.to_path_buf());
     }
+    let dir = models_dir();
     if pull::is_place(name) {
-        return pull::find_or_fetch(name);
+        let path = pull::find_or_fetch(name)?;
+        // There may be a Modelfile with its settings.
+        let own = modelfiles(&dir).into_iter().map(|made| made.path);
+        let mut own = own.filter(|made| own_weights(&dir, made).is_some_and(|of| same(&of, &path)));
+        return Ok(own.next().unwrap_or(path));
     }
-    resolve_in(&models_dir(), name)
+    resolve_in(&dir, name)
 }
 
 /// The model in `dir` that comes from the repository `repo` on Hugging Face, as
@@ -270,7 +782,7 @@ pub fn resolve(name: &str) -> Result<PathBuf, String> {
 pub fn of_repository(dir: &Path, repo: &str, tags: &[&str]) -> Option<PathBuf> {
     let base = repo.rsplit('/').next().unwrap_or(repo).to_lowercase();
     let base = base.trim_end_matches("-gguf");
-    let models = list(dir);
+    let models = with_weights(dir);
     let is_called = |model: &&Entry, tag: &str| {
         let name = model.name.to_lowercase();
         let rest = name.strip_prefix(base);
@@ -280,17 +792,30 @@ pub fn of_repository(dir: &Path, repo: &str, tags: &[&str]) -> Option<PathBuf> {
     tags.iter().find_map(find).map(|model| model.path.clone())
 }
 
-/// The lookup half of [`resolve`], in a given folder.
+/// The lookup half of [`locate`], in a given folder.
 pub fn resolve_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    let models = list(dir);
+    choose(&list(dir), name)
+}
+
+/// A name as it is compared with others. Programs made for Ollama add a tag to names
+/// without one, and a file has a hyphen where the name of a copy has a colon.
+pub fn plain(name: &str) -> String {
+    let name = name.trim_end_matches(":latest").trim_end_matches(".gguf");
+    name.replace(':', "-").to_lowercase()
+}
+
+/// The file of the one of the `models` that `name` means.
+fn choose(models: &[Entry], name: &str) -> Result<PathBuf, String> {
     let wanted = match Part::parse(name) {
         Some(part) => part.name,
         None => name.strip_suffix(".gguf").unwrap_or(name),
     };
-    if let Some(exact) = models.iter().find(|model| model.name == wanted) {
+    let lower = plain(wanted);
+    let exact = models.iter().find(|model| model.name == wanted);
+    let exact = exact.or_else(|| models.iter().find(|model| plain(&model.name) == lower));
+    if let Some(exact) = exact {
         return Ok(exact.path.clone());
     }
-    let lower = wanted.to_lowercase();
     let matches: Vec<&Entry> = models
         .iter()
         .filter(|model| model.name.to_lowercase().contains(&lower))
@@ -437,6 +962,176 @@ mod tests {
         assert!(dir.0.join("parts/notes.txt").exists());
         // The other one in there has it to itself now.
         assert_eq!(names(), ["c", "looks", "many", "top"]);
+    }
+
+    /// What a Modelfile in `dir` leads to, by the name of its model.
+    fn found(dir: &TempDir, name: &str) -> Result<Found, String> {
+        follow(&resolve_in(&dir.0, name)?, 0, false)
+    }
+
+    #[test]
+    fn a_modelfile_makes_a_model_of_another() {
+        let dir = TempDir::new("made");
+        dir.add("smol-Q4_0.gguf", 10);
+        dir.add("smol-Q4_0.mmproj.gguf", 3);
+        let write = |name: &str, text: &str| std::fs::write(dir.0.join(name), text).unwrap();
+        write(
+            "mario.modelfile",
+            "FROM smol-Q4_0\nSYSTEM Mario.\nPARAMETER num_ctx 64",
+        );
+        write(
+            "luigi.Modelfile",
+            "FROM mario\nSYSTEM Luigi.\nADAPTER tuned.lora",
+        );
+        write("lost.modelfile", "FROM ./gone.gguf");
+        write(".modelfile", "FROM smol-Q4_0");
+        let listed = list(&dir.0);
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|one| (&one.name[..], one.bytes))
+            .collect();
+        assert_eq!(
+            listed,
+            [("lost", 0), ("luigi", 0), ("mario", 10), ("smol-Q4_0", 10)]
+        );
+        assert!(found(&dir, "luigi").unwrap_err().contains("is not there"));
+        write("tuned.lora", "");
+        let luigi = found(&dir, "LUIGI:latest").unwrap();
+        let weights = dir.0.join("smol-Q4_0.gguf");
+        assert_eq!(luigi.path, weights);
+        let args = luigi.settle(&Args::default());
+        assert_eq!(
+            (args.get("system"), args.get("ctx")),
+            (Some("Luigi."), Some("64"))
+        );
+        assert!(args.get("lora").unwrap().ends_with("tuned.lora"));
+        assert_eq!(
+            parent(&dir.0, &dir.0.join("luigi.Modelfile")).as_deref(),
+            Some("mario")
+        );
+        assert_eq!(parent(&dir.0, &weights), None);
+
+        // What others are made of stays, and they take nothing along.
+        let delete = |file: &str| delete(&dir.0, &dir.0.join(file));
+        let error = delete("smol-Q4_0.gguf").unwrap_err();
+        assert!(
+            error.starts_with("luigi and mario are made of it"),
+            "{error}"
+        );
+        let error = delete("mario.modelfile").unwrap_err();
+        assert!(error.starts_with("luigi is made of it"), "{error}");
+        delete("luigi.Modelfile").unwrap();
+        delete("mario.modelfile").unwrap();
+        assert!(weights.is_file() && dir.0.join("tuned.lora").is_file());
+        delete("smol-Q4_0.gguf").unwrap();
+        assert!(!dir.0.join("smol-Q4_0.mmproj.gguf").exists());
+
+        write("a.modelfile", "FROM b");
+        write("b.modelfile", "FROM a");
+        assert!(found(&dir, "a").unwrap_err().contains("of each other"));
+        write("zzqq.modelfile", "FROM zzqq");
+        assert!(found(&dir, "zzqq").unwrap_err().contains("no model named"));
+    }
+
+    #[test]
+    fn a_modelfile_may_be_about_the_model_with_its_name() {
+        let dir = TempDir::new("settings");
+        dir.add("smol.gguf", 10);
+        dir.add("smol.mmproj.gguf", 3);
+        std::fs::write(dir.0.join("smol.modelfile"), "FROM smol\nSYSTEM Hi").unwrap();
+        let names =
+            || -> Vec<String> { list(&dir.0).into_iter().map(|model| model.name).collect() };
+        assert_eq!(names(), ["smol"]);
+        let smol = resolve_in(&dir.0, "smol").unwrap();
+        assert_eq!(smol, dir.0.join("smol.modelfile"));
+        assert_eq!(found(&dir, "smol").unwrap().path, dir.0.join("smol.gguf"));
+        assert_eq!(all_files(&dir.0, &smol).len(), 3);
+        assert_eq!(parent(&dir.0, &smol), None);
+
+        // A copy has the weights as well, and settings that are about it.
+        let copied = copy(&dir.0, &smol, "other").unwrap();
+        assert_eq!(read(&copied).unwrap().to_text(), "FROM other\nSYSTEM Hi\n");
+        assert_eq!(all_files(&dir.0, &copied).len(), 3);
+        delete(&dir.0, &smol).unwrap();
+        assert_eq!(names(), ["other"]);
+        assert_eq!(found(&dir, "other").unwrap().path, dir.0.join("other.gguf"));
+
+        // One that is about another model hides that of its name, and goes without it.
+        dir.add("base.gguf", 1);
+        dir.add("shy.gguf", 1);
+        std::fs::write(dir.0.join("shy.modelfile"), "FROM base").unwrap();
+        let shy = resolve_in(&dir.0, "shy").unwrap();
+        assert_eq!(all_files(&dir.0, &shy), std::slice::from_ref(&shy));
+        delete(&dir.0, &shy).unwrap();
+        assert_eq!(names(), ["base", "other", "shy"]);
+    }
+
+    #[test]
+    fn a_modelfile_may_have_files_of_its_own() {
+        let dir = TempDir::new("own");
+        for file in ["x-00001-of-00002.gguf", "x-00002-of-00002.gguf"] {
+            dir.add(file, 5);
+        }
+        for file in [
+            "tuned.1.adapter.gguf",
+            "tuned.2.adapter.gguf",
+            "elsewhere.lora",
+        ] {
+            dir.add(file, 1);
+        }
+        let text = "FROM ./x-*.gguf\nADAPTER tuned.1.adapter.gguf\nADAPTER elsewhere.lora\n\
+                    ADAPTER tuned.2.adapter.gguf\n";
+        std::fs::write(dir.0.join("tuned.modelfile"), text).unwrap();
+        let listed = list(&dir.0);
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|one| (&one.name[..], one.bytes))
+            .collect();
+        assert_eq!(listed, [("tuned", 10), ("x", 10)]);
+        let tuned = resolve_in(&dir.0, "tuned").unwrap();
+        assert_eq!(all_files(&dir.0, &tuned).len(), 3);
+        let copied = copy(&dir.0, &tuned, "copy").unwrap();
+        let made = read(&copied).unwrap();
+        let expected = [
+            "copy.1.adapter.gguf",
+            "elsewhere.lora",
+            "copy.2.adapter.gguf",
+        ];
+        assert_eq!(made.adapters, expected);
+        delete(&dir.0, &tuned).unwrap();
+        assert!(!dir.0.join("tuned.1.adapter.gguf").exists());
+        assert!(dir.0.join("elsewhere.lora").exists());
+        let copied = found(&dir, "copy").unwrap();
+        assert_eq!(copied.settle(&Args::default()).all("lora").len(), 3);
+
+        // What was made anew loses the files that it had before.
+        let path = dir.0.join("copy.modelfile");
+        let old = all_files(&dir.0, &path);
+        let adapters = vec!["copy.2.adapter.gguf".to_string()];
+        write(&dir.0, "copy", &Modelfile { adapters, ..made }).unwrap();
+        delete_rest(&dir.0, old, &[], &path).unwrap();
+        assert!(!dir.0.join("copy.1.adapter.gguf").exists());
+        assert!(dir.0.join("copy.2.adapter.gguf").exists() && path.exists());
+
+        dir.add("y.gguf", 1);
+        std::fs::write(dir.0.join("two.modelfile"), "FROM x\nFROM y").unwrap();
+        assert!(found(&dir, "two").unwrap_err().contains("two models"));
+    }
+
+    #[test]
+    fn a_star_stands_for_anything() {
+        for (pattern, name, fits) in [
+            ("a-*.gguf", "a-00001-of-00002.gguf", true),
+            ("a-*.gguf", "b-a-1.gguf", false),
+            ("*", "x", true),
+            ("a*b*c", "a-b-b-c", true),
+            ("a*b*c", "a-c-b", false),
+            ("a*a", "a", false),
+            ("a.gguf", "a.gguf", true),
+            ("a.gguf", "a.gguf.part", false),
+        ] {
+            assert_eq!(matches_pattern(pattern, name), fits, "{pattern} {name}");
+        }
     }
 
     #[test]

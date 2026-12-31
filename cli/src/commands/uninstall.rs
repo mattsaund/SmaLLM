@@ -10,7 +10,9 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use crate::args::{self, Args, Spec, switch};
+use crate::modelfile::SUFFIX;
 use crate::models::{self, human_bytes};
+use crate::server::create::UPLOADS;
 
 const SPECS: [Spec; 2] = [
     switch("yes", Some('y'), "Remove without asking first"),
@@ -161,7 +163,8 @@ impl Data {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".gguf") || name.ends_with(".gguf.part") {
+                let ours = [".gguf", ".gguf.part", SUFFIX];
+                if ours.iter().any(|end| name.ends_with(end)) {
                     bytes += entry.metadata().map_or(0, |meta| meta.len());
                     files.push(path);
                 }
@@ -228,6 +231,8 @@ impl Data {
                 for file in &self.files {
                     std::fs::remove_file(file).map_err(|error| failed(file, error))?;
                 }
+                // What clients sent to a server, and no model was made of.
+                let _ = std::fs::remove_dir_all(self.models.join(UPLOADS));
                 if !self.files.is_empty() {
                     println!(
                         "Removed {} from {}",
@@ -352,13 +357,17 @@ mod tests {
     fn a_chosen_folder_keeps_other_files() {
         let models = scratch("custom");
         std::fs::write(models.join("a.gguf"), [0u8; 10]).unwrap();
+        std::fs::write(models.join("b.modelfile"), "FROM a").unwrap();
         std::fs::write(models.join("notes.txt"), "mine").unwrap();
+        std::fs::create_dir(models.join(UPLOADS)).unwrap();
+        std::fs::write(models.join(UPLOADS).join("sha256-0"), [0u8; 4]).unwrap();
 
         let data = Data::find(models.clone(), &models.join("default"), false);
         assert!(data.owned.is_none());
         data.remove().unwrap();
-        assert!(!models.join("a.gguf").exists());
-        assert!(models.join("notes.txt").exists());
+        let left = std::fs::read_dir(&models).unwrap();
+        let left: Vec<_> = left.map(|file| file.unwrap().file_name()).collect();
+        assert_eq!(left, ["notes.txt"]);
 
         // Keeping the models removes nothing.
         std::fs::write(models.join("b.gguf"), [0u8; 3]).unwrap();

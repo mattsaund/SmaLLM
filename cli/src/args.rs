@@ -65,11 +65,11 @@ pub const fn switch(long: &'static str, short: Option<char>, help: &'static str)
 }
 
 /// The parsed arguments of one command.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Args {
     positional: Vec<String>,
     options: Vec<(&'static str, Option<String>)>,
-    /// The options the settings file filled in.
+    /// The options that the settings file or a Modelfile filled in.
     from_settings: Vec<&'static str>,
 }
 
@@ -196,8 +196,23 @@ impl Args {
         Ok(args)
     }
 
+    /// The same with more `options`, each where the command line does not have it. They go
+    /// before what the settings file says.
+    pub fn with(&self, options: Vec<(&'static str, String)>) -> Args {
+        let mut args = self.clone();
+        let new = options.into_iter().filter(|(long, _)| !self.given(long));
+        let new: Vec<(&'static str, String)> = new.collect();
+        args.options
+            .retain(|(long, _)| new.iter().all(|(other, _)| other != long));
+        for (long, value) in new {
+            args.options.push((long, Some(value)));
+            args.from_settings.push(long);
+        }
+        args
+    }
+
     /// True when `long` was given on the command line, rather than filled
-    /// in from the settings file.
+    /// in from the settings file or by a Modelfile.
     pub fn given(&self, long: &str) -> bool {
         self.has(long) && !self.from_settings.contains(&long)
     }
@@ -304,6 +319,28 @@ mod tests {
 
     fn parse(words: &[&str]) -> Result<Args, String> {
         Args::parse(words.iter().map(|word| word.to_string()), &SPECS)
+    }
+
+    #[test]
+    fn a_modelfile_fills_in_what_is_not_given() {
+        let args = parse(&["model", "--stop", "END"]).unwrap();
+        let more = [("stop", "a"), ("threads", "2"), ("system", "Be brief.")];
+        let more = more.map(|(long, value)| (long, value.to_string())).to_vec();
+        let both = args.with(more.clone());
+        assert_eq!(both.all("stop"), ["END"]);
+        assert_eq!(
+            (both.get("threads"), both.given("threads")),
+            (Some("2"), false)
+        );
+        assert_eq!(both.get("system"), Some("Be brief."));
+        // Another one goes before that.
+        let both = both.with(vec![("threads", "3".to_string())]);
+        assert_eq!(both.all("threads"), ["3"]);
+        let both = parse(&["model"]).unwrap().with(more);
+        assert_eq!(
+            (both.all("stop").len(), both.positional(0)),
+            (1, Some("model"))
+        );
     }
 
     #[test]

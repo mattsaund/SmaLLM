@@ -56,7 +56,7 @@ impl Server {
         let read = parse_body(request).and_then(|body| {
             let jobs = match gap {
                 true => vec![Job::infill(&body, &self.sampler, self.seed)?],
-                false => Job::each_from_json(&body, Kind::Text, &self.sampler, self.seed)?,
+                false => self.jobs(&body, Kind::Text, self.seed)?,
             };
             Ok((self.prepare_each(jobs)?, wanted_fields(&body)))
         });
@@ -272,7 +272,7 @@ impl Server {
         out: &mut impl Client,
     ) -> std::io::Result<()> {
         let counted = parse_body(request)
-            .and_then(|body| Job::from_json(&body, Kind::Chat, &self.sampler, self.seed))
+            .and_then(|body| self.job(&body, Kind::Chat, self.seed))
             .and_then(|mut job| Ok(self.prepare(&mut job)?.1.len()));
         match counted {
             Ok(tokens) => {
