@@ -418,6 +418,55 @@ impl Client for TcpStream {
     }
 }
 
+/// A client that asks with `HEAD`, as programs do that only want to know whether the
+/// server answers. It gets what `GET` would give, without the body.
+pub struct HeadOnly<'o, C> {
+    out: &'o mut C,
+    /// How much of the end of the headers has gone out.
+    ended: usize,
+}
+
+/// What the headers of a response end with.
+const HEAD_END: [u8; 4] = *b"\r\n\r\n";
+
+impl<'o, C: Client> HeadOnly<'o, C> {
+    pub fn new(out: &'o mut C) -> HeadOnly<'o, C> {
+        HeadOnly { out, ended: 0 }
+    }
+}
+
+impl<C: Client> Write for HeadOnly<'_, C> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut head = 0;
+        for &byte in bytes {
+            let Some(&next) = HEAD_END.get(self.ended) else {
+                break;
+            };
+            self.ended = match byte == next {
+                true => self.ended + 1,
+                false => usize::from(byte == HEAD_END[0]),
+            };
+            head += 1;
+        }
+        self.out.write_all(&bytes[..head])?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+impl<C: Client> Client for HeadOnly<'_, C> {
+    fn gone(&self) -> bool {
+        self.out.gone()
+    }
+
+    fn is_here(&self) -> bool {
+        self.out.is_here()
+    }
+}
+
 /// What a job reads its answers from.
 impl Client for Vec<u8> {
     fn gone(&self) -> bool {

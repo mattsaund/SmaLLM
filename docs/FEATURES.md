@@ -690,6 +690,11 @@ same instructions, is read once and is in memory once.
 `smallm serve a.gguf b.gguf` serves both models, loaded when a request wants
 them. Clients made for Anthropic's and Ollama's APIs work too.
 
+**Keys.** With `--api-key`, or a file of keys (`--api-key-file`), a request needs one of
+them, as a bearer token or in the header `x-api-key`. One without is refused before its
+body is read. `/health` needs no key, as in llama.cpp, so whoever watches the server does
+not have to know one.
+
 **Downloading over the network.** `smallm serve` without a model serves all that are
 downloaded, and also those that come while it runs. A client may ask for one, as with
 Ollama, and is told how far the download is:

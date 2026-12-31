@@ -39,7 +39,7 @@ use super::about::About;
 use super::api::{Server, send_error, send_json};
 use super::create;
 use super::form;
-use super::http::{self, Client, Request};
+use super::http::{self, Client, HeadOnly, Rejection, Request};
 use super::idle::Stay;
 use super::library;
 use super::ollama;
@@ -832,6 +832,17 @@ impl Hub {
             let Some(mut request) = request else {
                 return Ok(None);
             };
+            // This has no body, and may have its key somewhere else.
+            if websocket::is_wanted(&request) {
+                return Ok(Some(request));
+            }
+            // Nobody gets to fill the memory without a key.
+            if !self.is_welcome(&request) {
+                return Err(Rejection {
+                    status: 401,
+                    message: NO_KEY,
+                });
+            }
             // A file goes to the drive while it comes in.
             if !Hub::receives(&request) {
                 request.read_body(&mut reader, &mut writer)?;
@@ -843,13 +854,14 @@ impl Hub {
                 self.upgrade(&request, reader, writer.0)
             }
             Ok(Some(request)) if Hub::receives(&request) => {
-                let received = match self.admits(sent_key(&request)) {
-                    true => self.receive(&request, &mut reader, &mut writer),
-                    false => send_error(&mut writer, 401, NO_KEY),
-                };
+                let received = self.receive(&request, &mut reader, &mut writer);
                 let _ = writer.0.shutdown(Shutdown::Write);
                 hear_out(reader);
                 received
+            }
+            Ok(Some(mut request)) if request.method == "HEAD" => {
+                request.method = "GET".to_string();
+                self.route(&request, &mut HeadOnly::new(&mut writer))
             }
             Ok(Some(request)) => self.route(&request, &mut writer),
             Ok(None) => Ok(()),
@@ -910,8 +922,15 @@ impl Hub {
 
     /// Whether a client with `key` may use the server.
     fn admits(&self, key: Option<&str>) -> bool {
-        self.api_keys.is_empty()
-            || key.is_some_and(|key| self.api_keys.iter().any(|own| own == key))
+        let is_own = |key| self.api_keys.iter().any(|own| is_same_key(own, key));
+        self.api_keys.is_empty() || key.is_some_and(is_own)
+    }
+
+    /// Whether `request` is answered. Whoever watches the server asks how it is, and has no
+    /// need of a key for that.
+    fn is_welcome(&self, request: &Request) -> bool {
+        let is_look = matches!(&request.path[..], "/health" | "/v1/health");
+        is_look || self.admits(sent_key(request))
     }
 
     /// Answers a request, or hands it to the model it is for.
@@ -920,7 +939,7 @@ impl Hub {
         request: &Request,
         out: &mut impl Client,
     ) -> std::io::Result<()> {
-        if !self.admits(sent_key(request)) {
+        if !self.is_welcome(request) {
             return send_error(out, 401, NO_KEY);
         }
         match (request.method.as_str(), request.path.as_str()) {
@@ -1247,6 +1266,14 @@ fn sent_key(request: &Request) -> Option<&str> {
     let bearer = request.header("authorization");
     let bearer = bearer.and_then(|value| value.strip_prefix("Bearer "));
     bearer.or_else(|| request.header("x-api-key"))
+}
+
+/// Whether two keys are the same. A wrong one takes as long as one that is almost right,
+/// so the time does not give a key away letter by letter.
+fn is_same_key(own: &str, sent: &str) -> bool {
+    let pairs = own.bytes().zip(sent.bytes());
+    let differs = pairs.fold(0, |all, (own, sent)| all | (own ^ sent));
+    own.len() == sent.len() && std::hint::black_box(differs) == 0
 }
 
 /// The one of the models named `ids` in whose name this is, if there is one only.
@@ -1667,6 +1694,59 @@ mod tests {
             client.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.1 413"), "{response}");
         });
+    }
+
+    #[test]
+    fn nothing_is_read_from_those_who_have_no_key() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let open = Box::new(|_: &str| Err(String::new()));
+        let names = vec![("a".to_string(), "a".to_string())];
+        let hub = Arc::new(Hub::new(names, open, 1, vec!["key".to_string()]));
+        let send = |head: &str| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| hub.connection(listener.accept().unwrap().0));
+                let mut client = TcpStream::connect(address).unwrap();
+                // The server would wait for longer than this for what never comes.
+                client.set_read_timeout(Some(READ_TIMEOUT / 3)).unwrap();
+                write!(client, "{head}\r\n").unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                response
+            })
+        };
+        let long = "content-length: 1000000\r\n";
+        for (line, more) in [
+            ("POST /v1/completions", ""),
+            ("POST /v1/completions", "authorization: Bearer kez\r\n"),
+            ("POST /api/blobs/sha256:00", ""),
+            ("GET /v1/realtime", "upgrade: websocket\r\n"),
+        ] {
+            let refused = send(&format!("{line} HTTP/1.1\r\n{long}{more}"));
+            assert!(
+                refused.starts_with("HTTP/1.1 401"),
+                "{line} {more} {refused}"
+            );
+        }
+        // Whoever watches the server needs none, and may only want to know that it answers.
+        let health = send("GET /health HTTP/1.1\r\n");
+        let (head, body) = health.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 200") && body.starts_with('{'),
+            "{health}"
+        );
+        let head_only = send("HEAD /health HTTP/1.1\r\n");
+        assert!(head_only.starts_with("HTTP/1.1 200"), "{head_only}");
+        assert_eq!(head_only.split_once("\r\n\r\n").unwrap().1, "");
+        assert!(send("HEAD /metrics HTTP/1.1\r\n").starts_with("HTTP/1.1 401"));
+    }
+
+    #[test]
+    fn keys_are_the_same_or_not() {
+        assert!(is_same_key("secret", "secret"));
+        for other in ["", "s", "secre", "secrets", "Secret", "secreT"] {
+            assert!(!is_same_key("secret", other), "{other:?}");
+        }
     }
 
     #[test]

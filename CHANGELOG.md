@@ -29,6 +29,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **The same request gets the same answer every time** with `smallm serve --repeatable`,
   or `"repeatable": true` in a request, although its prompt is partly in the cache.
   Before, only `cache_prompt: false` did that, which reads the whole prompt again.
+- **`/health` needs no API key**, as in llama.cpp, so a watcher does not have to know one.
+  `HEAD` requests are answered, as `wget --spider` sends them. A request without the key is
+  refused before its body is read. Before, it could take 32 MB of memory first.
 - **`smallm serve` and `smallm batch` end with status 75** when it may help to
   start them again, as with a port that is taken, and with 1 when it cannot.
 - **Generation finds the fastest number of threads by itself.** Two cores keep the
