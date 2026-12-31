@@ -1,17 +1,27 @@
 //! A small JSON reader and writer.
 //!
 //! The API server and the model downloader exchange a few flat objects, so
-//! this covers the JSON data model and nothing more: no streaming, no
-//! borrowed strings, no number types beyond f64.
+//! this covers the JSON data model and nothing more: no streaming and no
+//! borrowed strings.
 
 use std::fmt::Write;
 
 /// A JSON value.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// What was read is written again as it was, so numbers have three kinds. A
+/// tool may name things by 64-bit numbers, and a 64-bit float has room for
+/// only the first 15 or 16 of their digits.
+#[derive(Clone, Debug)]
 pub enum Json {
     Null,
     Bool(bool),
+    /// A number the program made. A whole one is written without a point.
     Number(f64),
+    /// A whole number that was read, with all its digits.
+    Whole(i128),
+    /// A number that was read with a point or an exponent. It keeps its point
+    /// when it is whole, as in `20.0`.
+    Real(f64),
     String(String),
     Array(Vec<Json>),
     /// Members in the order they were written.
@@ -68,7 +78,8 @@ impl Json {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Json::Number(number) => Some(*number),
+            Json::Number(number) | Json::Real(number) => Some(*number),
+            Json::Whole(number) => Some(*number as f64),
             _ => None,
         }
     }
@@ -103,6 +114,17 @@ impl Json {
         )
     }
 
+    /// The number that `text` is. One with more than 38 digits becomes a
+    /// float. A word like `inf` is none.
+    pub fn number(text: &str) -> Option<Json> {
+        if let Ok(whole) = text.parse() {
+            return Some(Json::Whole(whole));
+        }
+        let is_word = text.ends_with(|c: char| c.is_ascii_alphabetic());
+        let real = text.parse().ok().filter(|_| !is_word);
+        real.map(Json::Real)
+    }
+
     /// Builds a string value.
     pub fn string(text: impl Into<String>) -> Json {
         Json::String(text.into())
@@ -122,8 +144,15 @@ impl Json {
             Json::Number(number) if number.is_finite() => {
                 let _ = write!(out, "{number}");
             }
+            Json::Whole(number) => {
+                let _ = write!(out, "{number}");
+            }
+            // This way of writing has a point or an exponent in every case.
+            Json::Real(number) if number.is_finite() => {
+                let _ = write!(out, "{number:?}");
+            }
             // JSON has no spelling for infinity or NaN.
-            Json::Number(_) => out.push_str("null"),
+            Json::Number(_) | Json::Real(_) => out.push_str("null"),
             Json::String(text) => write_string(text, out),
             Json::Array(items) => {
                 out.push('[');
@@ -147,6 +176,23 @@ impl Json {
                 }
                 out.push('}');
             }
+        }
+    }
+}
+
+/// Numbers are equal by their value, however they came to be.
+impl PartialEq for Json {
+    fn eq(&self, other: &Json) -> bool {
+        match (self, other) {
+            (Json::Null, Json::Null) => true,
+            (Json::Bool(a), Json::Bool(b)) => a == b,
+            (Json::Whole(a), Json::Whole(b)) => a == b,
+            (Json::String(a), Json::String(b)) => a == b,
+            (Json::Array(a), Json::Array(b)) => a == b,
+            (Json::Object(a), Json::Object(b)) => a == b,
+            _ => self
+                .as_f64()
+                .is_some_and(|number| other.as_f64() == Some(number)),
         }
     }
 }
@@ -262,9 +308,7 @@ impl Parser<'_> {
         }
         // The slice holds ASCII only, so it is valid UTF-8.
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or_default();
-        text.parse::<f64>()
-            .map(Json::Number)
-            .map_err(|_| self.error("malformed number"))
+        Json::number(text).ok_or_else(|| self.error("malformed number"))
     }
 
     fn string(&mut self) -> Result<String, String> {
@@ -405,6 +449,42 @@ mod tests {
         let back = Json::parse(&text).unwrap();
         assert_eq!(back.get("text"), value.get("text"));
         assert_eq!(back.get("list"), value.get("list"));
+    }
+
+    /// Numbers that were read are written with all their digits, and with
+    /// their point.
+    #[test]
+    fn numbers_are_written_as_they_were_read() {
+        let text = "[1234567890123456789,18446744073709551615,-9223372036854775808,0,20.0,-0.0,0.1,1e-7,1e300,2.5]";
+        let value = Json::parse(text).unwrap();
+        assert_eq!(value.to_text(), text);
+        // These are the same numbers in another form.
+        let read = Json::parse("[1.50, 1E5, 100e-2, 340282366920938463463374607431768211456]");
+        let expected = "[1.5,100000.0,1.0,3.402823669209385e38]";
+        assert_eq!(read.unwrap().to_text(), expected);
+        assert_eq!(Json::Number(20.0).to_text(), "20");
+        assert_eq!(Json::parse("1e999").unwrap().to_text(), "null");
+        for word in ["inf", "nan", "-infinity", "", "1e", "0x10", "ten"] {
+            assert_eq!(Json::number(word), None, "{word}");
+        }
+    }
+
+    #[test]
+    fn numbers_are_equal_by_value() {
+        let [whole, real, made] = [Json::Whole(3), Json::Real(3.0), Json::Number(3.0)];
+        assert_eq!(whole, real);
+        assert_eq!(real, made);
+        assert_eq!(made, whole);
+        assert_ne!(whole, Json::Real(3.5));
+        assert_ne!(Json::Whole(1), Json::Bool(true));
+        assert_ne!(Json::Null, Json::Whole(0));
+        // Two ids that are one float.
+        assert_ne!(
+            Json::Whole(1234567890123456789),
+            Json::Whole(1234567890123456788)
+        );
+        assert_eq!(Json::Whole(42).as_usize(), Some(42));
+        assert_eq!(Json::Real(42.0).as_usize(), Some(42));
     }
 
     #[test]

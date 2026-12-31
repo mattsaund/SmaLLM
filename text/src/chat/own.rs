@@ -717,16 +717,17 @@ mod tests {
         parts.unwrap().into_iter().map(|part| part.text).collect()
     }
 
-    /// Two calls, with arguments that are not easy to write.
+    /// Two calls, with arguments that are not easy to write. The second one's
+    /// number has more digits than a float.
     fn calls() -> Vec<ToolCall> {
-        [("Oslo \"é\" <x>", 3), ("a, b", -12)]
+        [("Oslo \"é\" <x>", 3), ("a, b", -1234567890123456789)]
             .into_iter()
             .map(|(text, number)| ToolCall {
                 id: "abcdefghi".to_string(),
                 name: tools::PROBE_NAME.to_string(),
                 arguments: Json::object([
                     (tools::PROBE_KEYS[0], Json::string(text)),
-                    (tools::PROBE_KEYS[1], Json::Number(f64::from(number))),
+                    (tools::PROBE_KEYS[1], Json::Whole(number)),
                 ])
                 .to_text(),
             })
@@ -918,6 +919,28 @@ mod tests {
         assert_eq!(silent.tool_syntax(), Syntax::generic());
     }
 
+    /// A call that comes back in a conversation is the text that the model
+    /// wrote, to the last digit. Otherwise its context would be read again,
+    /// and the model would see another id than the one it asked for.
+    #[test]
+    fn numbers_in_calls_come_back_as_they_were() {
+        let json = "{\"name\": \"{{ f.name }}\", \"arguments\": {{ f.arguments | tojson }}}";
+        let own = own(&template(json, "\n", ["<tool_call>", "</tool_call>"]));
+        let arguments = "{\"id\": 1234567890123456789, \"big\": 18446744073709551615, \
+                         \"after\": 20.0, \"small\": 1e-07, \"list\": [-0.5, 7]}";
+        let text =
+            format!("<tool_call>{{\"name\": \"find\", \"arguments\": {arguments}}}</tool_call>");
+        let calls = own.tool_syntax().read(&text, &[]).unwrap();
+        // Clients get them without spaces, and with every digit.
+        let plain = "{\"id\":1234567890123456789,\"big\":18446744073709551615,\
+                     \"after\":20.0,\"small\":1e-7,\"list\":[-0.5,7]}";
+        assert_eq!(calls[0].arguments, plain);
+        let mut answer = Message::new(Role::Assistant, "");
+        answer.tool_calls = calls;
+        let written = written(&own, &[Message::new(Role::User, "u"), answer], &[]);
+        assert!(written.contains(&text), "{written}");
+    }
+
     #[test]
     fn templates_get_what_they_can_write() {
         let question = Message::new(Role::User, "question");
@@ -1012,8 +1035,8 @@ mod tests {
         assert_eq!(
             text,
             "<|user|>question<|assistant|>Well.\n<tool_call>\n{\"name\": \"probe_function\", \
-             \"arguments\": {\"probe_first\":\"a, b\",\"probe_second\":-12}}\n</tool_call>\
-             <|tool|>21 degrees"
+             \"arguments\": {\"probe_first\":\"a, b\",\
+             \"probe_second\":-1234567890123456789}}\n</tool_call><|tool|>21 degrees"
         );
 
         // Content in parts, and arguments as text.

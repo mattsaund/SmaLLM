@@ -1194,10 +1194,7 @@ impl<'t> Literals<'t> {
             "False" | "false" => Some(Json::Bool(false)),
             "None" | "null" | "none" => Some(Json::Null),
             "" => None,
-            word => match word.parse::<f64>() {
-                Ok(number) => Some(Json::Number(number)),
-                Err(_) => Some(Json::string(word)),
-            },
+            word => Json::number(word).or_else(|| Some(Json::string(word))),
         }
     }
 }

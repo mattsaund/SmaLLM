@@ -335,8 +335,8 @@ impl JsonReader<'_> {
         }
     }
 
-    /// A number: whole when it has no fraction and no exponent and fits,
-    /// as nlohmann's JSON reads it, a float otherwise.
+    /// A number: whole when it has no fraction and no exponent and fits, a
+    /// float otherwise.
     fn number(&mut self) -> Outcome<Value> {
         let rest = &self.text[self.at..];
         let length = rest
@@ -345,13 +345,8 @@ impl JsonReader<'_> {
         let digits = &rest[..length];
         self.at += length;
         if !digits.contains(['.', 'e', 'E']) {
-            if let Ok(whole) = digits.parse::<i64>() {
+            if let Ok(whole) = digits.parse() {
                 return Ok(Value::Int(whole));
-            }
-            // Above the signed range, nlohmann keeps it unsigned, and
-            // llama.cpp takes its bits as signed.
-            if let Ok(whole) = digits.parse::<u64>() {
-                return Ok(Value::Int(whole as i64));
             }
         }
         match digits.parse::<f64>() {
@@ -380,8 +375,10 @@ mod tests {
         assert_eq!(printed("{\"a\":1.5,\"b\":-2}"), "{'a': 1.5, 'b': -2}");
         assert_eq!(printed("[1,2,null]"), "[1, 2, None]");
         assert_eq!(printed("\"h\\u00e9\""), "hé");
+        let long = "-123456789012345678901234567890";
+        assert_eq!(printed(long), long);
         assert!(matches!(
-            value_of_json("123456789012345678901234567890").unwrap(),
+            value_of_json(&"9".repeat(40)).unwrap(),
             Value::Float(_)
         ));
         let deep = "[".repeat(200) + &"]".repeat(200);

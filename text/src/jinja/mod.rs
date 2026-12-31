@@ -36,7 +36,7 @@ mod value;
 pub use clock::stop_at as stop_clock_at;
 pub use speech::{Lexicon, NoLexicon};
 pub use text::Text;
-pub use value::Value;
+pub use value::{Dump, Value};
 
 use crate::error::{Error, Result};
 use parser::{Macro, Node};

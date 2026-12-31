@@ -1237,15 +1237,12 @@ pub(crate) fn describes(schema: &Json, value: &Json) -> bool {
             Json::String(text) => within(text.chars().count(), "minLength", "maxLength"),
             _ => false,
         },
-        Some("integer") => match value {
-            Json::Number(number) => {
-                number.fract() == 0.0
-                    && limit("minimum").is_none_or(|min| *number >= min)
-                    && limit("maximum").is_none_or(|max| *number <= max)
-            }
-            _ => false,
-        },
-        Some("number") => matches!(value, Json::Number(_)),
+        Some("integer") => value.as_f64().is_some_and(|number| {
+            number.fract() == 0.0
+                && limit("minimum").is_none_or(|min| number >= min)
+                && limit("maximum").is_none_or(|max| number <= max)
+        }),
+        Some("number") => value.as_f64().is_some(),
         Some("boolean") => matches!(value, Json::Bool(_)),
         Some("null") => *value == Json::Null,
         Some(other) => panic!("{other}"),

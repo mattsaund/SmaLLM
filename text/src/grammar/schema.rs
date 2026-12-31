@@ -428,8 +428,9 @@ pub(crate) fn kind_of(value: &Json) -> &'static str {
     match value {
         Json::Null => "null",
         Json::Bool(_) => "boolean",
-        Json::Number(number) if number.fract() == 0.0 => "integer",
-        Json::Number(_) => "number",
+        Json::Whole(_) => "integer",
+        Json::Number(number) | Json::Real(number) if number.fract() == 0.0 => "integer",
+        Json::Number(_) | Json::Real(_) => "number",
         Json::String(_) => "string",
         Json::Array(_) => "array",
         Json::Object(_) => "object",

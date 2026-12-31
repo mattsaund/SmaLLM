@@ -19,7 +19,7 @@ pub enum Token {
     BlockClose,
     Name(String),
     Str(String),
-    Int(i64),
+    Int(i128),
     Float(f64),
     /// An operator or a bracket.
     Op(&'static str),

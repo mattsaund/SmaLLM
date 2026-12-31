@@ -638,10 +638,11 @@ fn with_files(value: &Json, key: &str) -> Json {
 /// Checks that two answers have the same members, and numbers that are about
 /// the same.
 fn assert_same_answers(got: &Json, expected: &Json, what: &str) {
+    if let (Some(a), Some(b)) = (got.as_f64(), expected.as_f64()) {
+        assert!((a - b).abs() < 0.002, "{what}: {a}, not {b}");
+        return;
+    }
     match (got, expected) {
-        (Json::Number(a), Json::Number(b)) => {
-            assert!((a - b).abs() < 0.002, "{what}: {a}, not {b}");
-        }
         (Json::Object(a), Json::Object(b)) => {
             assert_eq!(a.len(), b.len(), "{what}: {got:?}");
             for (name, part) in b {

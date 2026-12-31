@@ -36,6 +36,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   once all of it is on the drive, in the server, the chat and the C API. A
   checksum tells a file that was damaged there. Files from before are read as
   well, but SmaLLM 0.8.4 does not read the new ones.
+- **Long numbers in tool calls keep their digits.** An id like 1234567890123456789
+  reached a tool as 1234567890123456800, and `20.0` came back into the prompt as
+  `20`, so the context of the call was read again.
 - **Models read images and sounds on Vulkan GPUs.** The encoder still runs on the
   CPU, and the model where it would without an image. An RTX 4070 reads a photo and
   a question for Qwen3-VL 2B, 323 tokens, at 1,200 tokens/s, and four efficiency

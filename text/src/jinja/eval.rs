@@ -359,7 +359,7 @@ impl<'t> Interpreter<'t> {
             Expr::Negate(value) => match self.eval(value)? {
                 Value::Float(value) => Value::Float(-value),
                 other => {
-                    let whole = other.integer().and_then(i64::checked_neg);
+                    let whole = other.integer().and_then(i128::checked_neg);
                     Value::Int(whole.ok_or_else(|| format!("minus a '{}'", other.kind()))?)
                 }
             },
@@ -438,7 +438,7 @@ impl<'t> Interpreter<'t> {
             (Value::Loop(state), Value::Str(name)) => loop_field(state, name.as_str()),
             (Value::List(_) | Value::Tuple(_) | Value::Str(_), _) => match index.integer() {
                 Some(index) => {
-                    let length = value.length().unwrap_or_default() as i64;
+                    let length = value.length().unwrap_or_default() as i128;
                     let at = if index < 0 { index + length } else { index };
                     match usize::try_from(at) {
                         Ok(at) => nth(value, at),
@@ -563,7 +563,7 @@ fn nth(value: &Value, at: usize) -> Value {
 /// What a loop knows about itself.
 fn loop_field(state: &Loop, name: &str) -> Value {
     let (index, length) = (state.index, state.items.len());
-    let count = |n: usize| Value::Int(n as i64);
+    let count = |n: usize| Value::Int(n as i128);
     match name {
         "index" => count(index + 1),
         "index0" => count(index),
@@ -581,7 +581,7 @@ fn loop_field(state: &Loop, name: &str) -> Value {
 }
 
 /// `value[start:stop:step]`
-fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Outcome<Value> {
+fn slice(value: &Value, [start, stop, step]: [Option<i128>; 3]) -> Outcome<Value> {
     let step = step.unwrap_or(1);
     if step == 0 {
         return Err("a slice with a step of zero".to_string());
@@ -589,9 +589,9 @@ fn slice(value: &Value, [start, stop, step]: [Option<i64>; 3]) -> Outcome<Value>
     let Some(length) = value.length().filter(|_| !matches!(value, Value::Dict(_))) else {
         return Err(format!("a slice of a '{}'", value.kind()));
     };
-    let length = length as i64;
+    let length = length as i128;
     // Where a bound is, counted from the start and kept in range.
-    let bound = |given: Option<i64>, default: i64, least: i64, most: i64| match given {
+    let bound = |given: Option<i128>, default: i128, least: i128, most: i128| match given {
         None => default,
         Some(at) => (if at < 0 {
             at.saturating_add(length)
@@ -727,7 +727,7 @@ fn binary(op: &str, left: &Value, right: &Value) -> Outcome<Value> {
             // Python rounds down, where Rust rounds toward zero.
             "//" => a.checked_div(b).map(|quotient| {
                 let down = a % b != 0 && (a < 0) != (b < 0);
-                quotient - i64::from(down)
+                quotient - i128::from(down)
             }),
             "%" => a.checked_rem(b).map(|rest| {
                 let up = rest != 0 && (rest < 0) != (b < 0);

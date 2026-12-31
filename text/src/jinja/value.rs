@@ -15,7 +15,9 @@ pub enum Value {
     Undefined,
     None,
     Bool(bool),
-    Int(i64),
+    /// A whole number. Python's have no end. This is wide enough for ids of
+    /// 64 bits with either sign, and for sums of them.
+    Int(i128),
     Float(f64),
     Str(Text),
     List(Rc<RefCell<Vec<Value>>>),
@@ -72,10 +74,11 @@ impl Value {
         match json {
             Json::Null => Value::None,
             Json::Bool(value) => Value::Bool(*value),
+            Json::Whole(number) => Value::Int(*number),
             Json::Number(number) if number.fract() == 0.0 && number.abs() < 1e15 => {
-                Value::Int(*number as i64)
+                Value::Int(*number as i128)
             }
-            Json::Number(number) => Value::Float(*number),
+            Json::Number(number) | Json::Real(number) => Value::Float(*number),
             Json::String(text) => Value::outside(text.as_str()),
             Json::Array(items) => Value::list(items.iter().map(Value::from_json).collect()),
             Json::Object(members) => Value::from_dict(
@@ -142,9 +145,9 @@ impl Value {
     }
 
     /// The whole number it is, if it is one.
-    pub fn integer(&self) -> Option<i64> {
+    pub fn integer(&self) -> Option<i128> {
         match self {
-            Value::Bool(value) => Some(i64::from(*value)),
+            Value::Bool(value) => Some(i128::from(*value)),
             Value::Int(value) => Some(*value),
             _ => None,
         }
@@ -424,7 +427,7 @@ impl Dump {
                 '\t' => out.push_str("\\t"),
                 '\u{8}' => out.push_str("\\b"),
                 '\u{c}' => out.push_str("\\f"),
-                c if (c as u32) < 0x20 || (self.ascii && !c.is_ascii()) => {
+                c if (c as u32) < 0x20 || (self.ascii && c > '~') => {
                     let mut units = [0; 2];
                     for unit in c.encode_utf16(&mut units) {
                         out.push_str(&format!("\\u{unit:04x}"));

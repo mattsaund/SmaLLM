@@ -70,7 +70,7 @@ pub struct Arguments {
 pub enum Expr {
     None,
     Bool(bool),
-    Int(i64),
+    Int(i128),
     Float(f64),
     Str(String),
     Name(String),

@@ -9,7 +9,8 @@ const VARIABLES: &str = r#"{"name": "Ada", "empty": "", "none": null, "yes": tru
     "n": 7, "f": 2.5, "items": ["b", "A", "c"], "nums": [3, 1, 2, 2],
     "nested": [{"k": "x", "v": 2}, {"k": "y", "v": 1}, {"k": "x", "v": 3}],
     "d": {"one": 1, "two": [1, 2], "three": {"a": null}},
-    "text": "  Hello, World \n", "msg": {"role": "user", "content": "hi"}}"#;
+    "text": "  Hello, World \n", "msg": {"role": "user", "content": "hi"},
+    "ids": [1234567890123456789, 18446744073709551615, 20.0, 1e-7]}"#;
 
 fn render(source: &str) -> Result<Text> {
     let variables = Json::parse(VARIABLES).unwrap();
@@ -115,6 +116,15 @@ fn templates_give_what_jinja_gives() {
         (
             "{{ d | tojson(indent=2) }}|{{ {'b': 1, 'a': 2} | tojson(sort_keys=true, separators=(',', ':')) }}|{{ 'é' | tojson(ensure_ascii=true) }}",
             "{\n  \"one\": 1,\n  \"two\": [\n    1,\n    2\n  ],\n  \"three\": {\n    \"a\": null\n  }\n}|{\"a\":2,\"b\":1}|\"\\u00e9\"",
+        ),
+        // Numbers of 64 bits keep their digits, and floats their point.
+        (
+            "{{ ids }}|{{ ids | tojson }}|{{ ids[0] + 1 }} {{ ids[1] // 2 }} {{ -ids[1] }}|{{ '%d %x' | format(ids[0], ids[1]) }}|{{ '1234567890123456789' | int }} {{ ids[2] | int }} {{ ids[2] | string }}",
+            "[1234567890123456789, 18446744073709551615, 20.0, 1e-07]|[1234567890123456789, 18446744073709551615, 20.0, 1e-07]|1234567890123456790 9223372036854775807 -18446744073709551615|1234567890123456789 ffffffffffffffff|1234567890123456789 20 20.0",
+        ),
+        (
+            "{{ 'a\u{7f}~\u{80}' | tojson(ensure_ascii=true) }}{{ 'a\u{7f}' | tojson == '\"a\u{7f}\"' }}",
+            "\"a\\u007f~\\u0080\"True",
         ),
         (
             "{{ d | items | list }}|{{ d | dictsort }}|{{ {'b': 1, 'a': 2} | dictsort(by='value') }}|{{ d.keys() | list }}{{ d.values() | list }}{{ d.get('one') }}{{ d.get('q') }}{{ d.get('q', 5) }}",

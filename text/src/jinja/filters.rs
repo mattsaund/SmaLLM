@@ -28,7 +28,7 @@ impl Args {
         self.get(index, name).is_some_and(Value::truthy)
     }
 
-    fn integer(&self, index: usize, name: &str) -> Option<i64> {
+    fn integer(&self, index: usize, name: &str) -> Option<i128> {
         self.get(index, name).and_then(Value::integer)
     }
 
@@ -93,7 +93,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
         "safe" | "string" => Value::Str(text()),
         "list" => Value::list(items(&value)?),
         "length" | "count" => match value.length() {
-            Some(length) => Value::Int(length as i64),
+            Some(length) => Value::Int(length as i128),
             None => return Err(format!("a '{}' has no length", value.kind())),
         },
         "default" | "d" => {
@@ -148,7 +148,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
         },
         "dictsort" => {
             let by_value = args.get(1, "by").and_then(Value::as_str) == Some("value");
-            let column = Value::Int(i64::from(by_value));
+            let column = Value::Int(i128::from(by_value));
             let sorted = sort(
                 items(&pairs(&value))?,
                 Some(&column),
@@ -316,16 +316,16 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
         "int" => {
             let default = args.get(0, "default").cloned().unwrap_or(Value::Int(0));
             match &value {
-                Value::Float(number) => Value::Int(*number as i64),
+                Value::Float(number) => Value::Int(*number as i128),
                 Value::Str(text) => {
                     let text = text.as_str().trim();
                     // Python's whole numbers have no end. A text whose
-                    // number does not fit in 64 bits gives the default, as
-                    // llama.cpp gives it, where its float would be cut off.
-                    let fits = |value: &f64| value.abs() < 9.2e18;
-                    match (text.parse::<i64>(), text.parse::<f64>()) {
+                    // number does not fit in 128 bits gives the default,
+                    // where its float would be cut off.
+                    let fits = |value: &f64| value.abs() < 1.7e38;
+                    match (text.parse::<i128>(), text.parse::<f64>()) {
                         (Ok(value), _) => Value::Int(value),
-                        (_, Ok(value)) if fits(&value) => Value::Int(value as i64),
+                        (_, Ok(value)) if fits(&value) => Value::Int(value as i128),
                         _ => default,
                     }
                 }
@@ -342,7 +342,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
         "abs" => match &value {
             Value::Float(number) => Value::Float(number.abs()),
             other => {
-                let whole = other.integer().and_then(i64::checked_abs);
+                let whole = other.integer().and_then(i128::checked_abs);
                 Value::Int(whole.ok_or_else(|| format!("abs of a '{}'", other.kind()))?)
             }
         },
@@ -386,7 +386,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
                 .replace('\'', "&#39;")
                 .replace('"', "&#34;")
         })),
-        "wordcount" => Value::Int(text().as_str().split_whitespace().count() as i64),
+        "wordcount" => Value::Int(text().as_str().split_whitespace().count() as i128),
         "format" => Value::Str(percent_format(&text(), &args.positional)?),
         "attr" => attribute(&value, args.get(0, "name").unwrap_or(&Value::Undefined)),
         _ => return Err(format!("unknown filter '{name}'")),
@@ -471,7 +471,7 @@ pub fn function(name: &str, args: Args) -> Outcome<Value> {
             return Err(message.as_str().to_string());
         }
         "range" => {
-            let numbers: Option<Vec<i64>> = args.positional.iter().map(Value::integer).collect();
+            let numbers: Option<Vec<i128>> = args.positional.iter().map(Value::integer).collect();
             let (start, stop, step) = match numbers.as_deref() {
                 Some(&[stop]) => (0, stop, 1),
                 Some(&[start, stop]) => (start, stop, 1),
@@ -563,7 +563,7 @@ pub fn method(value: &Value, name: &str, args: &Args) -> Outcome<Value> {
                 "insert" => {
                     room(&list.borrow())?;
                     let mut list = list.borrow_mut();
-                    let length = list.len() as i64;
+                    let length = list.len() as i128;
                     let at = args.integer(0, "index").unwrap_or(0);
                     let at = (if at < 0 { at + length } else { at }).clamp(0, length);
                     list.insert(
@@ -574,7 +574,7 @@ pub fn method(value: &Value, name: &str, args: &Args) -> Outcome<Value> {
                 }
                 "pop" => {
                     let mut list = list.borrow_mut();
-                    let length = list.len() as i64;
+                    let length = list.len() as i128;
                     let at = args.integer(0, "index").unwrap_or(-1);
                     let at = if at < 0 { at + length } else { at };
                     if !(0..length).contains(&at) {
@@ -590,12 +590,12 @@ pub fn method(value: &Value, name: &str, args: &Args) -> Outcome<Value> {
                 "count" => {
                     let item = first();
                     let list = list.borrow();
-                    Value::Int(list.iter().filter(|known| known.equals(&item)).count() as i64)
+                    Value::Int(list.iter().filter(|known| known.equals(&item)).count() as i128)
                 }
                 "index" => {
                     let item = first();
                     let at = list.borrow().iter().position(|known| known.equals(&item));
-                    Value::Int(at.ok_or("the item is not in the list")? as i64)
+                    Value::Int(at.ok_or("the item is not in the list")? as i128)
                 }
                 _ => return unknown(),
             })
@@ -729,7 +729,7 @@ fn text_method(text: &Text, name: &str, args: &Args) -> Outcome<Value> {
                 _ => whole.find(sub.as_str()),
             };
             match found {
-                Some(at) => Value::Int(whole[..at].chars().count() as i64),
+                Some(at) => Value::Int(whole[..at].chars().count() as i128),
                 None if name == "index" => return Err("the text is not in it".to_string()),
                 None => Value::Int(-1),
             }
@@ -737,8 +737,8 @@ fn text_method(text: &Text, name: &str, args: &Args) -> Outcome<Value> {
         "count" => {
             let sub = args.text(0, "sub")?;
             Value::Int(match sub.as_str().is_empty() {
-                true => whole.chars().count() as i64 + 1,
-                false => whole.matches(sub.as_str()).count() as i64,
+                true => whole.chars().count() as i128 + 1,
+                false => whole.matches(sub.as_str()).count() as i128,
             })
         }
         "join" => {
@@ -838,7 +838,7 @@ fn capitalize(text: &str) -> String {
 
 /// A text with `old` replaced, at most `most` times. What came from outside
 /// is told apart for as long as the pieces are.
-fn replace(text: &Text, old: &Text, new: &Text, most: Option<i64>) -> Text {
+fn replace(text: &Text, old: &Text, new: &Text, most: Option<i128>) -> Text {
     let whole = text.as_str();
     let most = most.map_or(usize::MAX, |most| most as usize);
     let mut out = Builder::default();
@@ -998,11 +998,16 @@ fn formatted(value: &Value, rules: &str, kind: char) -> Outcome<Text> {
         let number = value.number();
         number.ok_or_else(|| format!("a '{}' in a format for numbers", value.kind()))
     };
+    // A float loses the digits behind its point.
+    let whole = || match value.integer() {
+        Some(whole) => Ok(whole),
+        None => number().map(|number| number as i128),
+    };
     let text = match kind {
-        'd' | 'i' => Text::own(format!("{}", number()? as i64)),
+        'd' | 'i' => Text::own(format!("{}", whole()?)),
         'f' | 'F' => Text::own(format!("{:.*}", precision.unwrap_or(6).min(300), number()?)),
-        'x' => Text::own(format!("{:x}", number()? as i64)),
-        'X' => Text::own(format!("{:X}", number()? as i64)),
+        'x' => Text::own(format!("{:x}", whole()?)),
+        'X' => Text::own(format!("{:X}", whole()?)),
         'e' | 'g' => Text::own(python_float(number()?)),
         's' => match precision {
             Some(most) => value
