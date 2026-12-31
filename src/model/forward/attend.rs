@@ -752,18 +752,16 @@ mod tests {
             floats(&mut rng, HEADS.1 * KEY),
             floats(&mut rng, HEADS.1 * VALUE),
         );
-        let sights = [
-            Sight::All,
-            Sight::First(1),
-            Sight::First(5),
-            Sight::First(300),
-            Sight::First(len),
-            // Groups of one row, of few, and longer than a block.
-            Sight::Groups(9, &[10, 13, 40, 300, len]),
-            Sight::Groups(280, &[290, 291, len]),
-            Sight::Groups(1, &[len]),
-            Sight::Groups(0, &[20, len]),
+        let first = [1, 5, 300, len].map(Sight::First);
+        // Groups of one row, of few, and longer than a block.
+        let groups: [(usize, &[usize]); 4] = [
+            (9, &[10, 13, 40, 300, len]),
+            (280, &[290, 291, len]),
+            (1, &[len]),
+            (0, &[20, len]),
         ];
+        let groups = groups.map(|(first, ends)| Sight::Groups(first, ends));
+        let sights = [Sight::All].into_iter().chain(first).chain(groups);
         // The rule once more, a row at a time.
         let sees = |sight: Sight<'_>, row: usize, other: usize| match sight {
             Sight::All => true,
@@ -788,7 +786,7 @@ mod tests {
                 scales: &[],
                 tiles: true,
             };
-            for sight in sights {
+            for sight in sights.clone() {
                 let mut context = Context::new(&model, CacheType::F32, 512, scalar(), None);
                 let mut kv = KvCache::new(&[(HEADS.1, KEY, VALUE)], CacheType::F32, scalar());
                 kv.reserve(len);
