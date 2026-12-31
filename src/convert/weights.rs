@@ -150,14 +150,37 @@ impl Weights {
     }
 
     /// Reads the values from `first` on of the tensor with the number `index`, as
-    /// many as `out` has room for.
-    pub fn read(&self, index: usize, first: usize, out: &mut [f32]) {
+    /// many as `out` has room for. Each is `step` further than the one before it.
+    pub fn read(&self, index: usize, first: usize, step: usize, out: &mut [f32]) {
         let weight = &self.list[index];
         let size = weight.number.size();
         let bytes = &self.map.as_slice()[weight.place.clone()];
-        weight
-            .number
-            .read(&bytes[first * size..][..out.len() * size], out);
+        if step == 1 {
+            let bytes = &bytes[first * size..][..out.len() * size];
+            return weight.number.read(bytes, out);
+        }
+        for (at, value) in out.iter_mut().enumerate() {
+            let bytes = &bytes[(first + at * step) * size..][..size];
+            weight.number.read(bytes, std::slice::from_mut(value));
+        }
+    }
+
+    /// Whether all values of a tensor are zero.
+    pub fn is_zero(&self, index: usize) -> bool {
+        let weight = &self.list[index];
+        let bytes = &self.map.as_slice()[weight.place.clone()];
+        let mut value = [0.0];
+        bytes.chunks_exact(weight.number.size()).all(|bytes| {
+            weight.number.read(bytes, &mut value);
+            value == [0.0]
+        })
+    }
+
+    /// Whether two tensors have the same shape and the same numbers.
+    pub fn are_equal(&self, one: usize, other: usize) -> bool {
+        let [one, other] = [one, other].map(|index| &self.list[index]);
+        let bytes = |weight: &Weight| &self.map.as_slice()[weight.place.clone()];
+        one.shape == other.shape && one.number == other.number && bytes(one) == bytes(other)
     }
 
     /// The first tensor with this name.

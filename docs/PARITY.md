@@ -346,7 +346,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Tells a program that hangs from one that takes long | Yes (`/health`, systemd's messages, `--stall-limit`) | `/health` says that it runs | No |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
 | Quantize | Yes, to all 36 types, and it measures the importance of weights. The files are the same as llama.cpp's | Yes | Quantize on create |
-| Convert from other formats | Hugging Face's, for 24 families of language models (`smallm convert`). The files are the same as llama.cpp's | Hugging Face's, for nearly every family that it runs, their encoders and LoRA adapters | Yes |
+| Convert from other formats | Hugging Face's, for 47 families of language models (`smallm convert`). The files are the same as llama.cpp's | Hugging Face's, for nearly every family that it runs, their encoders and LoRA adapters | Yes |
 | Perplexity and evaluation | Perplexity, KL divergence, HellaSwag, WinoGrande, multiple choice | The same | No |
 | Benchmark | `bench`, with a per-stage profile | `llama-bench` | Timings only |
 | C API | Yes, with images and sounds from files or memory | Yes, with libmtmd for media | No, HTTP only |

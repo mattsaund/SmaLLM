@@ -2,15 +2,16 @@
 //!
 //! Most models have the same settings, under one of a few names each
 //! ([`Settings::tell_usual`]). What a family has beyond that is in
-//! [`Settings::tell`]. The keys come in the order in which llama.cpp's converter writes
-//! them.
+//! [`Settings::tell`], and for models with recurrent layers in `hybrids.rs`. The keys
+//! come in the order in which llama.cpp's converter writes them.
 
-use std::f32::consts::PI;
 use std::path::Path;
 
 use super::config::Config;
 use super::facts::{Fact, Facts};
 use super::family::{Family, Kind};
+use super::rope::rope_of;
+use super::weights::Weights;
 use super::{read_json, vocab};
 use crate::error::{Error, Result};
 use crate::json::Json;
@@ -18,18 +19,28 @@ use crate::json::Json;
 /// The settings of a model that is converted.
 pub struct Settings {
     pub family: &'static Family,
+    /// What GGUF files call the model. That is the name of its family, but for a Granite 4
+    /// without recurrent layers.
+    pub name: &'static str,
     pub config: Config,
     /// How it turns queries and keys by their positions. Models say that in several
     /// places.
-    rope: Config,
+    pub rope: Config,
     /// How many layers it has.
     pub layers: usize,
+    /// How many layers come after those, which guess the tokens after the next one.
+    pub guessing: usize,
     /// The tokens `yes` and `no` of a model that says whether a text answers a question.
     pub answers: Option<[usize; 2]>,
 }
 
 /// The pooling of a model that ranks texts by a score.
 const RANK: usize = 4;
+
+/// How the scores of experts become their shares, as GGUF files number it.
+const SOFTMAX: usize = 1;
+const SIGMOID: usize = 2;
+const SQRT_SOFTPLUS: usize = 4;
 
 /// What Qwen3's rerankers are asked, in the words of their makers.
 const RERANK: &str = "<|im_start|>system\n\
@@ -40,9 +51,6 @@ const RERANK: &str = "<|im_start|>system\n\
     <Query>: {query}\n\
     <Document>: {document}<|im_end|>\n\
     <|im_start|>assistant\n<think>\n\n</think>\n\n";
-
-/// A tensor that the model's files do not have: its name and its values.
-pub type Made = (&'static str, Vec<f32>);
 
 impl Settings {
     /// Reads the settings of the model in `folder`.
@@ -55,41 +63,86 @@ impl Settings {
                 "converting a model whose weights are quantized already",
             ));
         }
-        let layers = config.needed(&["num_hidden_layers", "n_layers", "n_layer", "num_layers"])?;
+        let layers = config.needed(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?;
         let answers = match family.name == "qwen3" && is_reranker(&config, folder) {
             true => Some(vocab::ids_of(folder, ["yes", "no"])?),
             false => None,
         };
         let mut settings = Settings {
             family,
+            name: family.name,
             rope: rope_of(&config),
             config,
             layers,
+            guessing: 0,
             answers,
         };
         settings.complete()?;
         Ok(settings)
     }
 
+    /// Takes from the weights of the model what `config.json` does not say for sure: how
+    /// many of its layers guess ahead. A model that was trained further may have lost them.
+    pub fn look_at(&mut self, weights: &Weights) {
+        if self.family.kind != Kind::QwenLinear || self.is_inner_qwen() {
+            return;
+        }
+        let guessing = weights.list.iter().filter_map(|weight| {
+            let name = weight.name.strip_prefix("model.").unwrap_or(&weight.name);
+            let layer = name.strip_prefix("mtp.layers.")?.split('.').next()?;
+            layer.parse::<usize>().ok()
+        });
+        self.guessing = guessing.max().map_or(0, |last| last + 1);
+    }
+
+    /// Whether it is a Qwen3.5 without its last part. The layers that guess ahead need
+    /// that.
+    pub fn is_inner_qwen(&self) -> bool {
+        self.config.class() == Some("Qwen3_5TextModel")
+    }
+
     /// Fills in what follows from other settings.
     fn complete(&mut self) -> Result<()> {
+        if let Some(multiple) = self.multiple_of_tokens()? {
+            let tokens = self.config.needed(&["vocab_size"])?;
+            let filled = tokens.next_multiple_of(multiple.max(1));
+            self.config.set("vocab_size", Json::Whole(filled as i128));
+            // A Granite still says how many it has without the ones that fill up.
+            let tokens = Json::Whole(tokens as i128);
+            self.config.set("unfilled_vocab_size", tokens);
+        }
+        if matches!(self.family.kind, Kind::Mamba | Kind::Mamba2) {
+            return Ok(());
+        }
         let heads = self.heads()?;
         let config = &mut self.config;
-        if config.get("num_key_value_heads").is_none() {
+        if config
+            .first(&["num_key_value_heads", "n_kv_heads"])
+            .is_none()
+        {
             config.set("num_key_value_heads", Json::Whole(heads as i128));
         }
-        let computes_head = matches!(self.family.name, "llama" | "arcee" | "seed_oss")
-            && !matches!(
-                config.class(),
-                Some("MistralForCausalLM" | "MixtralForCausalLM")
-            );
+        let computes_head = matches!(
+            self.family.name,
+            "llama" | "arcee" | "seed_oss" | "ernie4_5" | "cohere2"
+        ) && !matches!(
+            config.class(),
+            Some("MistralForCausalLM" | "MixtralForCausalLM")
+        );
         if computes_head && config.get("head_dim").is_none() {
             let width = config.needed(&["hidden_size"])? / heads;
             config.set("head_dim", Json::Whole(width as i128));
         }
         match self.family.kind {
             // The larger ones have no use for theirs.
-            Kind::Granite => config.remove("head_dim"),
+            Kind::Granite | Kind::GraniteHybrid => config.remove("head_dim"),
+            // It was trained on longer texts than the usual setting says.
+            Kind::Cohere => {
+                let longest = config.first(&["model_max_length", "max_position_embeddings"]);
+                if let Some(longest) = longest.cloned() {
+                    config.set("max_position_embeddings", longest);
+                }
+            }
             Kind::Lfm2 => {
                 let size = feed_forward_of_lfm2(config)?;
                 config.set("computed_feed_forward", Json::Whole(size as i128));
@@ -104,12 +157,40 @@ impl Settings {
             }
             _ => {}
         }
+        if self.family.kind == Kind::GraniteHybrid && !self.recurrent_layers()?.contains(&true) {
+            let used = ["num_experts_per_tok", "num_experts_per_token"];
+            let used = self.config.first(&used).and_then(Json::as_usize);
+            self.name = match used.unwrap_or(0) {
+                0 => "granite",
+                _ => "granitemoe",
+            };
+        }
         Ok(())
+    }
+
+    /// The number of tokens of some models is a multiple of this one. The last ones may
+    /// have no meaning.
+    fn multiple_of_tokens(&self) -> Result<Option<usize>> {
+        let own = || self.config.whole("pad_vocab_size_multiple");
+        Ok(match self.family.kind {
+            Kind::Mamba => Some(own().unwrap_or(8)),
+            Kind::Mamba2 => Some(own().unwrap_or(16)),
+            Kind::GraniteHybrid if self.recurrent_layers()?.contains(&true) => Some(8),
+            _ => None,
+        })
+    }
+
+    /// Whether it scores tokens with the table that reads them.
+    pub fn is_tied(&self) -> bool {
+        let is_tied = self.config.get("tie_word_embeddings");
+        is_tied.and_then(Json::as_bool) == Some(true)
     }
 
     /// How many heads the attention has.
     pub fn heads(&self) -> Result<usize> {
-        let heads = self.config.needed(&["num_attention_heads", "n_head"])?;
+        let heads = self
+            .config
+            .needed(&["num_attention_heads", "n_head", "n_heads"])?;
         match heads {
             0 => Err(Error::format("config.json says that there are no heads")),
             heads => Ok(heads),
@@ -118,50 +199,130 @@ impl Settings {
 
     /// How many heads its keys have.
     pub fn key_heads(&self) -> Result<usize> {
-        self.config.needed(&["num_key_value_heads"])
+        self.config.needed(&["num_key_value_heads", "n_kv_heads"])
     }
 
     /// How many experts each layer has, if it has any.
     pub fn experts(&self) -> usize {
-        let count = self.config.first(&["num_local_experts", "num_experts"]);
+        let names = ["num_local_experts", "num_experts", "moe_num_experts"];
+        let count = self.config.first(&names);
         count.and_then(Json::as_usize).unwrap_or(0)
     }
 
     /// The width of a head, for a model that does not say it.
-    fn head(&self) -> Result<usize> {
+    pub fn head(&self) -> Result<usize> {
         match self.config.whole("head_dim") {
             Some(head) => Ok(head),
             None => Ok(self.config.needed(&["hidden_size"])? / self.heads()?),
         }
     }
 
-    /// The settings of the rotation for layers that see everything.
-    fn rope_of_full(&self) -> Config {
-        let full = self.rope.get("full_attention");
-        full.and_then(Config::from_json)
-            .unwrap_or_else(|| self.rope.clone())
-    }
-
     /// Writes down the settings of a model whose files get the type `file_type`.
     /// `folder` is where the model is.
     pub fn tell(&self, file_type: u32, folder: &Path, facts: &mut Facts) -> Result<()> {
-        let config = &self.config;
         let mut told = Told {
-            family: self.family.name,
+            family: self.name,
             facts,
         };
         match self.family.kind {
             Kind::Gemma | Kind::Gemma2 => self.tell_gemma(file_type, &mut told)?,
             Kind::Phi2 => self.tell_phi2(file_type, &mut told)?,
             Kind::Phi3 | Kind::PhiExperts => self.tell_phi3(file_type, &mut told)?,
+            Kind::Mamba => self.tell_mamba(file_type, &mut told)?,
+            Kind::Mamba2 | Kind::FalconH1 => self.tell_mamba2(file_type, &mut told)?,
             _ => self.tell_usual(file_type, &mut told)?,
         }
         match self.family.kind {
-            Kind::Llama | Kind::Ministral3 | Kind::Granite => {
-                told.whole("vocab_size", config.needed(&["vocab_size"])?);
-                told.whole("rope.dimension_count", self.head()?);
+            Kind::Llama | Kind::Ministral3 | Kind::Apertus => self.tell_llama(&mut told)?,
+            Kind::Granite | Kind::GraniteHybrid => self.tell_granite(&mut told)?,
+            Kind::Qwen => self.tell_qwen(folder, &mut told)?,
+            _ => self.tell_own(&mut told)?,
+        }
+        match self.name {
+            "arcee" | "qwen35" => told.maybe_whole("pooling_type", pooling_of(folder)?),
+            "qwen3vl" | "qwen3vlmoe" => {
+                told.whole("n_deepstack_layers", self.layers_with_images());
             }
-            Kind::QwenExperts => {
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// What Llama says beyond the usual settings, and those that are like it.
+    fn tell_llama(&self, told: &mut Told<'_>) -> Result<()> {
+        let config = &self.config;
+        let tokens = config.needed(&["unfilled_vocab_size", "vocab_size"])?;
+        told.whole("vocab_size", tokens);
+        told.whole("rope.dimension_count", self.head()?);
+        if self.family.kind == Kind::Ministral3 && config.text("model_type") == Some("ministral3") {
+            let needed = |key: &str| {
+                let value = self.rope.number(key);
+                value.ok_or_else(|| Error::format(format!("config.json does not say {key}")))
+            };
+            told.real(
+                "rope.scaling.yarn_log_multiplier",
+                needed("mscale_all_dim")?,
+            );
+            told.real(
+                "attention.temperature_scale",
+                needed("llama_4_scaling_beta")?,
+            );
+        }
+        Ok(())
+    }
+
+    /// What Granite says beyond the usual settings.
+    fn tell_granite(&self, told: &mut Told<'_>) -> Result<()> {
+        let config = &self.config;
+        self.tell_llama(told)?;
+        for (key, setting) in [
+            ("attention.scale", "attention_multiplier"),
+            ("embedding_scale", "embedding_multiplier"),
+            ("residual_scale", "residual_multiplier"),
+            ("logit_scale", "logits_scaling"),
+        ] {
+            told.maybe_real(key, config.number(setting).filter(|scale| *scale != 0.0));
+        }
+        if self.family.name != "granite" {
+            let shared = config.whole("shared_intermediate_size");
+            told.maybe_whole(
+                "expert_shared_feed_forward_length",
+                shared.filter(|size| *size != 0),
+            );
+        }
+        match self.family.kind {
+            Kind::GraniteHybrid => self.tell_granite_hybrid(told),
+            _ => Ok(()),
+        }
+    }
+
+    /// What Qwen says beyond the usual settings. Some make embeddings or rank texts.
+    fn tell_qwen(&self, folder: &Path, told: &mut Told<'_>) -> Result<()> {
+        if self.name == "qwen2vl" {
+            return Ok(());
+        }
+        told.maybe_whole("pooling_type", pooling_of(folder)?);
+        if self.answers.is_some() {
+            told.whole("pooling_type", RANK);
+            let labels = ["yes", "no"].map(str::to_string);
+            told.set("classifier.output_labels", &labels[..]);
+            told.set("tokenizer.chat_template.rerank", RERANK);
+            let names = ["rerank".to_string()];
+            told.set("tokenizer.chat_templates", &names[..]);
+        }
+        Ok(())
+    }
+
+    /// What the other families say beyond the usual settings.
+    fn tell_own(&self, told: &mut Told<'_>) -> Result<()> {
+        let config = &self.config;
+        let whole = |key: &str| config.needed(&[key]);
+        let number = |key: &str| {
+            let value = config.number(key);
+            value.ok_or_else(|| Error::format(format!("config.json does not say {key}")))
+        };
+        match self.family.kind {
+            Kind::QwenExperts | Kind::QwenLinear => {
                 told.maybe_whole(
                     "expert_feed_forward_length",
                     config.whole("moe_intermediate_size"),
@@ -170,27 +331,20 @@ impl Settings {
                     "expert_shared_feed_forward_length",
                     config.whole("shared_expert_intermediate_size"),
                 );
+                if self.family.kind == Kind::QwenLinear {
+                    self.tell_linear(told)?;
+                }
             }
             Kind::Gemma3 => {
                 // These are said a second time there, and keep their places.
-                told.maybe_real(
-                    "final_logit_softcapping",
-                    config
-                        .number("final_logit_softcapping")
-                        .filter(|cap| *cap != 0.0),
-                );
+                let cap = config.number("final_logit_softcapping");
+                told.maybe_real("final_logit_softcapping", cap.filter(|cap| *cap != 0.0));
                 if config.whole("sliding_window_pattern") != Some(1) {
-                    told.whole(
-                        "attention.sliding_window",
-                        config.needed(&["sliding_window"])?,
-                    );
+                    told.whole("attention.sliding_window", whole("sliding_window")?);
                 }
             }
             Kind::PhiExperts => {
-                told.whole(
-                    "expert_used_count",
-                    config.needed(&["num_experts_per_tok"])?,
-                );
+                told.whole("expert_used_count", whole("num_experts_per_tok")?);
                 told.whole("expert_count", self.experts());
             }
             Kind::Olmo => {
@@ -198,69 +352,88 @@ impl Settings {
                 told.maybe_real("attention.clamp_kqv", config.number("clip_qkv"));
             }
             Kind::Olmo2 if config.has("sliding_window") => {
-                told.whole(
-                    "attention.sliding_window",
-                    config.needed(&["sliding_window"])?,
-                );
+                told.whole("attention.sliding_window", whole("sliding_window")?);
                 let slides = self.sliding_layers();
                 told.set("attention.sliding_window_pattern", &slides[..]);
             }
             Kind::OlmoExperts => told.real("attention.layer_norm_rms_epsilon", 1e-5),
             Kind::Lfm2 => {
-                told.whole("vocab_size", config.needed(&["vocab_size"])?);
-                told.whole("shortconv.l_cache", config.needed(&["conv_L_cache"])?);
+                told.whole("vocab_size", whole("vocab_size")?);
+                told.whole("shortconv.l_cache", whole("conv_L_cache")?);
             }
-            _ => {}
-        }
-        match self.family.kind {
-            Kind::Ministral3 if config.text("model_type") == Some("ministral3") => {
-                let needed = |key: &str| {
-                    let value = self.rope.number(key);
-                    value.ok_or_else(|| Error::format(format!("config.json does not say {key}")))
-                };
-                told.real(
-                    "rope.scaling.yarn_log_multiplier",
-                    needed("mscale_all_dim")?,
+            Kind::Lfm2Experts => {
+                told.whole(
+                    "expert_feed_forward_length",
+                    whole("moe_intermediate_size")?,
                 );
-                told.real(
-                    "attention.temperature_scale",
-                    needed("llama_4_scaling_beta")?,
+                told.whole("leading_dense_block_count", whole("num_dense_layers")?);
+                told.whole("expert_gating_func", SIGMOID);
+                told.whole("vocab_size", whole("vocab_size")?);
+                told.whole("shortconv.l_cache", whole("conv_L_cache")?);
+            }
+            Kind::Exaone => told.whole("rope.dimension_count", self.turned()?),
+            Kind::Exaone4 => {
+                told.whole("vocab_size", whole("vocab_size")?);
+                if let Some(window) = config.whole("sliding_window") {
+                    told.whole("attention.sliding_window", window);
+                    let slides = self.sliding_layers();
+                    told.set("attention.sliding_window_pattern", &slides[..]);
+                }
+            }
+            Kind::ErnieExperts => {
+                told.whole("expert_count", self.experts());
+                told.whole("expert_used_count", whole("moe_k")?);
+                told.whole("interleave_moe_layer_step", whole("moe_layer_interval")?);
+                told.whole("leading_dense_block_count", whole("moe_layer_start_index")?);
+                told.maybe_whole(
+                    "expert_feed_forward_length",
+                    config.whole("moe_intermediate_size"),
                 );
-            }
-            Kind::Granite => {
-                for (key, setting) in [
-                    ("attention.scale", "attention_multiplier"),
-                    ("embedding_scale", "embedding_multiplier"),
-                    ("residual_scale", "residual_multiplier"),
-                    ("logit_scale", "logits_scaling"),
-                ] {
-                    told.maybe_real(key, config.number(setting).filter(|scale| *scale != 0.0));
-                }
-                if self.family.name == "granitemoe" {
-                    let shared = config.whole("shared_intermediate_size");
-                    told.maybe_whole(
-                        "expert_shared_feed_forward_length",
-                        shared.filter(|size| *size != 0),
-                    );
+                if let Some(shared) = config.whole("moe_num_shared_experts") {
+                    told.whole("expert_shared_count", shared);
+                    if shared > 0 {
+                        // Nothing reads this, and it is what llama.cpp's converter says.
+                        let size = whole("intermediate_size")? / self.key_heads()?.max(1);
+                        told.whole("expert_shared_feed_forward_length", size);
+                    }
                 }
             }
-            Kind::Qwen => {
-                told.maybe_whole("pooling_type", pooling_of(folder)?);
-                if self.answers.is_some() {
-                    told.whole("pooling_type", RANK);
-                    let labels = ["yes", "no"].map(str::to_string);
-                    told.set("classifier.output_labels", &labels[..]);
-                    told.set("tokenizer.chat_template.rerank", RERANK);
-                    let names = ["rerank".to_string()];
-                    told.set("tokenizer.chat_templates", &names[..]);
-                }
+            Kind::Hunyuan => self.tell_stretched(told)?,
+            Kind::Cohere => {
+                told.real("logit_scale", number("logit_scale")?);
+                told.set("rope.scaling.type", "none");
             }
-            _ if self.family.name == "arcee" => {
-                told.maybe_whole("pooling_type", pooling_of(folder)?)
+            Kind::Cohere2 => {
+                told.real("logit_scale", number("logit_scale")?);
+                told.whole("attention.sliding_window", whole("sliding_window")?);
+                told.whole("vocab_size", whole("vocab_size")?);
+                let width = whole("hidden_size")? / self.heads()?;
+                let turned = config.number("rotary_pct").unwrap_or(1.0) * width as f64;
+                told.whole("rope.dimension_count", turned as usize);
+                told.set("rope.scaling.type", "none");
+            }
+            Kind::Glm4 => {
+                let part = self.rope.number("partial_rotary_factor").unwrap_or(0.5);
+                let turned = self.head()? as f64 * part;
+                told.whole("rope.dimension_count", turned as usize);
+            }
+            Kind::MiniCpm => {
+                told.real("embedding_scale", number("scale_emb")?);
+                let depth = (self.layers as f64).sqrt();
+                told.real("residual_scale", number("scale_depth")? / depth);
+                let width = whole("hidden_size")? as f64;
+                told.real("logit_scale", width / number("dim_model_base")?);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// After how many of its layers a Qwen3-VL adds what it sees in an image once more.
+    fn layers_with_images(&self) -> usize {
+        let vision = self.config.get("vision_config");
+        let layers = vision.and_then(|vision| vision.get("deepstack_visual_indexes")?.as_array());
+        layers.map_or(3, <[Json]>::len)
     }
 
     /// The settings that most models have.
@@ -268,23 +441,40 @@ impl Settings {
         let config = &self.config;
         let whole = |keys: &[&str]| config.first(keys).and_then(Json::as_usize);
         let real = |keys: &[&str]| config.first(keys).and_then(Json::as_f64);
-        told.whole("block_count", self.layers);
+        told.whole("block_count", self.layers + self.guessing);
         told.maybe_whole(
             "context_length",
-            whole(&["max_position_embeddings", "n_ctx", "n_positions"]),
+            whole(&[
+                "max_position_embeddings",
+                "n_ctx",
+                "n_positions",
+                "max_length",
+                "max_sequence_length",
+                "model_max_length",
+            ]),
         );
         told.maybe_whole("embedding_length", whole(&["hidden_size", "n_embd", "dim"]));
         let feed_forward = match self.family.kind {
             Kind::Lfm2 => whole(&["computed_feed_forward"]),
-            _ => whole(&["intermediate_size", "n_inner", "hidden_dim"]),
+            _ => whole(&[
+                "prefix_dense_intermediate_size",
+                "dense_intermediate_size",
+                "intermediate_size",
+                "n_inner",
+                "hidden_dim",
+            ]),
         };
         told.maybe_whole("feed_forward_length", feed_forward);
         told.whole("attention.head_count", self.heads()?);
         match self.family.kind {
             // Layers without attention have no heads.
-            Kind::Lfm2 => {
+            Kind::Lfm2 | Kind::Lfm2Experts => {
                 let heads = self.key_heads()? as i32;
-                let of_layer = |kind: &String| if kind == "conv" { 0 } else { heads };
+                let attends = |kind: &str| match self.family.kind {
+                    Kind::Lfm2 => kind != "conv",
+                    _ => kind == "full_attention",
+                };
+                let of_layer = |kind: &String| if attends(kind) { heads } else { 0 };
                 let heads: Vec<i32> = self.layer_types().iter().map(of_layer).collect();
                 told.set("attention.head_count_kv", &heads[..]);
             }
@@ -305,14 +495,23 @@ impl Settings {
             "attention.layer_norm_epsilon",
             real(&["layer_norm_eps", "layer_norm_epsilon", "norm_epsilon"]),
         );
-        told.maybe_whole(
-            "expert_count",
-            whole(&["num_local_experts", "num_experts", "n_routed_experts"]),
-        );
+        if self.family.kind != Kind::Hunyuan {
+            told.maybe_whole(
+                "expert_count",
+                whole(&["num_local_experts", "num_experts", "n_routed_experts"]),
+            );
+        }
         told.maybe_whole(
             "expert_used_count",
-            whole(&["num_experts_per_tok", "num_experts_per_token"]),
+            whole(&[
+                "num_experts_per_tok",
+                "num_experts_per_token",
+                "top_k_experts",
+            ]),
         );
+        told.maybe_whole("expert_group_count", whole(&["n_group"]));
+        told.maybe_whole("expert_group_used_count", whole(&["topk_group"]));
+        self.tell_score(told)?;
         if let Some(head) = config.whole("head_dim") {
             told.whole("attention.key_length", head);
             told.whole("attention.value_length", head);
@@ -321,68 +520,34 @@ impl Settings {
         Ok(())
     }
 
-    /// How a model turns its queries and keys, and which of its layers do.
-    fn tell_rope(&self, told: &mut Told<'_>) -> Result<()> {
-        let rope = self.rope_of_full();
-        let factor = rope.number("factor");
-        match (rope.text("rope_type"), factor) {
-            (Some("linear"), Some(factor)) => {
-                told.set("rope.scaling.type", "linear");
-                told.real("rope.scaling.factor", factor);
-            }
-            (Some("yarn"), Some(factor)) => {
-                told.set("rope.scaling.type", "yarn");
-                told.real("rope.scaling.factor", factor);
-                told.whole(
-                    "rope.scaling.original_context_length",
-                    rope.needed(&["original_max_position_embeddings"])?,
-                );
-                if let Some(truncate) = rope.get("truncate").and_then(Json::as_bool) {
-                    told.set("rope.scaling.yarn_truncate", truncate);
+    /// How the scores of experts become their shares, if the model says that.
+    fn tell_score(&self, told: &mut Told<'_>) -> Result<()> {
+        let score = self.config.first(&[
+            "score_function",
+            "scoring_func",
+            "score_func",
+            "moe_router_activation",
+            "moe_router_activation_func",
+            "expert_selection_fn",
+            "router_score_func",
+            "router_score_function",
+        ]);
+        let Some(score) = score.and_then(Json::as_str) else {
+            return Ok(());
+        };
+        told.whole(
+            "expert_gating_func",
+            match score {
+                "softmax" => SOFTMAX,
+                "sigmoid" => SIGMOID,
+                "sqrtsoftplus" => SQRT_SOFTPLUS,
+                _ => {
+                    return Err(Error::unsupported(format!(
+                        "experts whose scores go through {score:?}"
+                    )));
                 }
-                let attention = rope.first(&["attention_factor", "attn_factor"]);
-                for (key, value) in [
-                    ("yarn_ext_factor", rope.number("extrapolation_factor")),
-                    ("yarn_attn_factor", attention.and_then(Json::as_f64)),
-                    ("yarn_beta_fast", rope.number("beta_fast")),
-                    ("yarn_beta_slow", rope.number("beta_slow")),
-                ] {
-                    told.maybe_real(&format!("rope.scaling.{key}"), value);
-                }
-            }
-            (Some("su" | "longrope"), _) => told.set("rope.scaling.type", "longrope"),
-            // The one of Llama 3 becomes a tensor. A dynamic one is computed anew for
-            // each length, and does nothing within the length of the training.
-            (None | Some("default" | "llama3" | "linear" | "yarn" | "dynamic"), _) => {}
-            (Some(other), _) => {
-                return Err(Error::unsupported(format!(
-                    "positions that are scaled in the way {other:?}"
-                )));
-            }
-        }
-        told.maybe_real("rope.freq_base", rope.number("rope_theta"));
-        let sliding = self.rope.get("sliding_attention");
-        let sliding = sliding.and_then(|sliding| sliding.get("rope_theta")?.as_f64());
-        told.maybe_real("rope.freq_base_swa", sliding);
-        if let Some(layers) = self.config.get("no_rope_layers").and_then(Json::as_array) {
-            let turns: Vec<bool> = match layers.len() == self.layers {
-                // A number for each layer, which is zero for those that do not.
-                true => layers
-                    .iter()
-                    .map(|turns| turns.as_f64() != Some(0.0))
-                    .collect(),
-                // The numbers of those that do not.
-                false => {
-                    let without: Vec<_> = layers.iter().filter_map(Json::as_usize).collect();
-                    (0..self.layers)
-                        .map(|layer| !without.contains(&layer))
-                        .collect()
-                }
-            };
-            if !layers.is_empty() {
-                told.set("attention.rope_pattern", &turns[..]);
-            }
-        }
+            },
+        );
         Ok(())
     }
 
@@ -479,18 +644,6 @@ impl Settings {
         Ok(())
     }
 
-    /// How many of the values of a head are turned.
-    fn turned(&self) -> Result<usize> {
-        let part = self.rope.number("partial_rotary_factor").unwrap_or(1.0);
-        let width = self.config.needed(&["hidden_size", "n_embd"])?;
-        Ok((part * width as f64) as usize / self.heads()?)
-    }
-
-    /// For how many positions the model was trained, before it was stretched.
-    fn trained_on(&self) -> Result<usize> {
-        self.rope.needed(&["original_max_position_embeddings"])
-    }
-
     /// What kind each layer is.
     fn layer_types(&self) -> Vec<String> {
         if let Some(types) = self.config.get("layer_types").and_then(Json::as_array) {
@@ -507,7 +660,8 @@ impl Settings {
         (0..self.layers).map(kind).collect()
     }
 
-    /// Which layers of OLMo 3 only see what is near.
+    /// Which layers only see what is near. A model may say it for each, by a letter for
+    /// each in turns, or by which one of so many sees everything.
     fn sliding_layers(&self) -> Vec<bool> {
         match self.config.get("layer_types").is_some() {
             true => {
@@ -517,176 +671,54 @@ impl Settings {
                     .map(|kind| kind == "sliding_attention")
                     .collect()
             }
-            false => (0..self.layers).map(|layer| (layer + 1) % 4 != 0).collect(),
-        }
-    }
-
-    /// The tensors that follow from the settings. How a long Phi 3 scales what it reads
-    /// is said along with them.
-    pub fn made(&self, facts: &mut Facts) -> Result<Vec<Made>> {
-        let rope = self.rope_of_full();
-        let is_llama3 = rope.text("rope_type").is_some_and(|kind| kind == "llama3");
-        match self.family.kind {
-            Kind::Llama | Kind::Ministral3 | Kind::Granite if is_llama3 => {
-                let factors = llama3_factors(&rope, self.head()?);
-                Ok(vec![("rope_freqs.weight", factors)])
+            false => {
+                let pattern = self.config.get("sliding_window_pattern");
+                let letters = pattern.and_then(Json::as_str).unwrap_or("").as_bytes();
+                let every = pattern.and_then(Json::as_usize).unwrap_or(4);
+                let slides = |layer: usize| match letters {
+                    [] => every == 0 || (layer + 1) % every != 0,
+                    letters => letters[layer % letters.len()] == b'L',
+                };
+                (0..self.layers).map(slides).collect()
             }
-            Kind::Phi3 | Kind::PhiExperts => self.long_factors(facts),
-            _ => Ok(Vec::new()),
         }
-    }
-
-    /// The factors for each frequency of a Phi 3 with a long context: for texts that
-    /// are longer than those of the first training, and for others.
-    fn long_factors(&self, facts: &mut Facts) -> Result<Vec<Made>> {
-        let list = |key: &str| -> Option<Vec<f32>> {
-            let values = self.rope.get(key)?.as_array()?;
-            values
-                .iter()
-                .map(|value| Some(value.as_f64()? as f32))
-                .collect()
-        };
-        let Some(long) = list("long_factor").filter(|long| !long.is_empty()) else {
-            return Ok(Vec::new());
-        };
-        let trained_on = self.trained_on()? as f64;
-        let longest = self
-            .config
-            .needed(&["n_positions", "max_position_embeddings"])?;
-        let scale = longest as f64 / trained_on;
-        let attention = match self.rope.text("rope_type") {
-            _ if scale <= 1.0 => 1.0,
-            Some("longrope") => (1.0 + scale.ln() / trained_on.ln()).sqrt(),
-            kind => {
-                return Err(Error::unsupported(format!(
-                    "positions that are scaled in the way {kind:?}"
-                )));
-            }
-        };
-        facts.set(
-            format!("{}.rope.scaling.attn_factor", self.family.name),
-            attention as f32,
-        );
-        let short = list("short_factor").unwrap_or_default();
-        let expected = self.turned()? / 2;
-        if long.len() != expected || short.len() != expected {
-            return Err(Error::format(format!(
-                "config.json has {} and {} factors for {expected} frequencies",
-                long.len(),
-                short.len()
-            )));
-        }
-        Ok(vec![
-            ("rope_factors_long.weight", long),
-            ("rope_factors_short.weight", short),
-        ])
     }
 }
 
 /// Writes facts about a model of one family.
-struct Told<'a> {
-    family: &'static str,
-    facts: &'a mut Facts,
+pub struct Told<'a> {
+    pub family: &'static str,
+    pub facts: &'a mut Facts,
 }
 
 impl Told<'_> {
     /// Says `fact` under `key`, which belongs to the family unless it says otherwise.
-    fn set(&mut self, key: &str, fact: impl Into<Fact>) {
+    pub fn set(&mut self, key: &str, fact: impl Into<Fact>) {
         match key.starts_with("general.") || key.starts_with("tokenizer.") {
             true => self.facts.set(key, fact),
             false => self.facts.set(format!("{}.{key}", self.family), fact),
         }
     }
 
-    fn whole(&mut self, key: &str, value: usize) {
+    pub fn whole(&mut self, key: &str, value: usize) {
         self.set(key, value as u32);
     }
 
-    fn real(&mut self, key: &str, value: f64) {
+    pub fn real(&mut self, key: &str, value: f64) {
         self.set(key, value as f32);
     }
 
-    fn maybe_whole(&mut self, key: &str, value: Option<usize>) {
+    pub fn maybe_whole(&mut self, key: &str, value: Option<usize>) {
         if let Some(value) = value {
             self.whole(key, value);
         }
     }
 
-    fn maybe_real(&mut self, key: &str, value: Option<f64>) {
+    pub fn maybe_real(&mut self, key: &str, value: Option<f64>) {
         if let Some(value) = value {
             self.real(key, value);
         }
     }
-}
-
-/// Gathers how a model turns its queries and keys. Older files have that beside the
-/// other settings, newer ones in a list of its own.
-fn rope_of(config: &Config) -> Config {
-    let own = match config.has("rope_parameters") {
-        true => config.get("rope_parameters"),
-        false => config.get("rope_scaling"),
-    };
-    let mut rope = own.and_then(Config::from_json).unwrap_or_default();
-    if rope.has("full_attention") || rope.has("sliding_attention") {
-        return rope;
-    }
-    if let Some(theta) = config.first(&["local_rope_theta", "rope_local_base_freq"]) {
-        let sliding = Json::object([("rope_theta", theta.clone())]);
-        rope.set("sliding_attention", sliding);
-    }
-    let global = config.first(&["global_rope_theta", "rope_theta", "rotary_emb_base"]);
-    let part = config.first(&["partial_rotary_factor", "rope_pct", "rope_percent"]);
-    for (key, value) in [
-        ("rope_theta", global.cloned()),
-        ("rope_type", rope.get("type").cloned()),
-        ("partial_rotary_factor", part.cloned()),
-        (
-            "original_max_position_embeddings",
-            config.get("original_max_position_embeddings").cloned(),
-        ),
-    ] {
-        if let (false, Some(value)) = (rope.has(key), value) {
-            rope.set(key, value);
-        }
-    }
-    // Other names of the same way.
-    let is_long = rope.get("long_factor").is_some();
-    if matches!(rope.text("rope_type"), Some("su")) || is_long {
-        rope.set("rope_type", Json::string("longrope"));
-    }
-    rope
-}
-
-/// What Llama 3 and those after it multiply the length of each wave with. The short
-/// ones stay as they were in the training on short texts, the long ones are stretched,
-/// and those in between by part.
-///
-/// llama.cpp's converter computes them with 32 bits. The steps are the same here, for
-/// the same last bit.
-fn llama3_factors(rope: &Config, head: usize) -> Vec<f32> {
-    let setting = |key: &str, usual: f64| rope.number(key).unwrap_or(usual);
-    let base = setting("rope_theta", 10000.0);
-    let factor = setting("factor", 8.0) as f32;
-    let (low, high) = (
-        setting("low_freq_factor", 1.0),
-        setting("high_freq_factor", 4.0),
-    );
-    let trained_on = setting("original_max_position_embeddings", 8192.0);
-    let of_wave = |index: usize| {
-        let exponent = (2 * index) as f32 / head as f32;
-        let turn = 1.0 / base.powf(exponent.into()) as f32;
-        let wave = 1.0 / turn * (2.0 * PI);
-        if f64::from(wave) < trained_on / high {
-            1.0
-        } else if f64::from(wave) > trained_on / low {
-            factor
-        } else {
-            let share = 1.0 / wave * trained_on as f32;
-            let smooth = (share - low as f32) / (high - low) as f32;
-            1.0 / ((1.0 - smooth) / factor + smooth)
-        }
-    };
-    (0..head / 2).map(of_wave).collect()
 }
 
 /// Whether a Qwen3 was trained to say how well a text answers a question. Nothing but its

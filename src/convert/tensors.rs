@@ -7,14 +7,16 @@
 
 use std::collections::BTreeMap;
 
+use super::facts::Facts;
 use super::family::Kind;
+use super::hybrids::Mamba2;
 use super::names::{gguf_name, layer_of};
-use super::settings::{Made, Settings};
+use super::rope::Made;
+use super::rows::{Change, Rows, old_place};
+use super::settings::Settings;
 use super::weights::{Number, Weights};
 use crate::error::{Error, Result};
-use crate::json::Json;
 use crate::tensor::TensorType;
-use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 
 /// A tensor of the new file.
 pub struct Part {
@@ -31,18 +33,6 @@ enum Values {
     Made(Vec<f32>),
     /// They are in the files of the model.
     Read(Rows),
-}
-
-/// Rows of tensors in the files of the model.
-struct Rows {
-    /// The tensors with the first row of each, which follow one another.
-    from: Vec<(usize, usize)>,
-    /// How many rows come from each.
-    each: usize,
-    /// For how many heads the rows of a tensor are, if they change places. Otherwise 0.
-    heads: usize,
-    /// What is added to every value.
-    plus: f32,
 }
 
 impl Part {
@@ -69,58 +59,18 @@ impl Part {
     /// Whether its type has room for all that its values have.
     pub fn is_exact(&self, weights: &Weights) -> bool {
         match &self.values {
-            Values::Read(rows) if self.ty != TensorType::F32 => {
-                let old = |(index, _): &(usize, usize)| weights.list[*index].number;
-                rows.from
-                    .iter()
-                    .all(|from| old(from) == Number::Weight(self.ty))
-            }
+            Values::Read(rows) if self.ty != TensorType::F32 => rows.are_as_in(weights, self.ty),
             _ => true,
         }
     }
 
     /// Reads the row `row` into `out`.
     pub fn read(&self, weights: &Weights, row: usize, out: &mut [f32]) {
-        let rows = match &self.values {
-            Values::Made(values) => return out.copy_from_slice(values),
-            Values::Read(rows) => rows,
-        };
-        let (index, first) = rows.from[row / rows.each];
-        let row = row % rows.each;
-        if self.dims.len() < 2 && rows.heads > 0 {
-            // The values of a bias change places like the rows of the matrix.
-            let count = out.len();
-            for (place, value) in out.iter_mut().enumerate() {
-                let old = old_row(place, count / rows.heads);
-                weights.read(index, old, std::slice::from_mut(value));
-            }
-            return;
-        }
-        let row = match rows.heads {
-            0 => row,
-            heads => old_row(row, rows.each / heads),
-        };
-        weights.read(index, (first + row) * out.len(), out);
-        if rows.plus != 0.0 {
-            // The library adds with the bits that the tensor has, if they are 16.
-            let is_half = weights.list[index].number == Number::Weight(TensorType::F16);
-            for value in out {
-                *value += rows.plus;
-                if is_half {
-                    *value = f16_to_f32(f32_to_f16(*value));
-                }
-            }
+        match &self.values {
+            Values::Made(values) => out.copy_from_slice(values),
+            Values::Read(rows) => rows.read(weights, row, out),
         }
     }
-}
-
-/// Where the row `row` is in the files of Hugging Face's library. A head has `each`.
-///
-/// Two neighbors were turned together when the model was trained. The library turns the
-/// first half of a head with the second one.
-fn old_row(row: usize, each: usize) -> usize {
-    let (head, row) = (row / each * each, row % each);
-    head + row % 2 * (each / 2) + row / 2
 }
 
 /// Tensors of the new file, in the order in which llama.cpp's converter writes them.
@@ -129,9 +79,25 @@ pub struct Parts<'a> {
     weights: &'a Weights,
     /// The type of a matrix.
     ty: TensorType,
+    /// Which layers are recurrent.
+    recurrent: Vec<bool>,
+    /// The sizes of those, if they are like a Mamba 2.
+    mamba2: Option<Mamba2>,
     list: Vec<Part>,
     /// The experts of a layer that have come so far, by their number and their matrix.
     experts: BTreeMap<usize, BTreeMap<(usize, String), usize>>,
+    /// The first half of a matrix that is made of two, once it has come. It may be the
+    /// upper one or the lower one.
+    halves: BTreeMap<String, Half>,
+    /// The table of tokens, once it has come.
+    table: Option<usize>,
+}
+
+/// Half of a matrix that is made of two.
+struct Half {
+    is_upper: bool,
+    rows: Rows,
+    dims: Vec<usize>,
 }
 
 /// The type that the matrices of a model have already: that of the first one, if it
@@ -164,7 +130,7 @@ fn name_of(settings: &Settings, name: &str) -> Option<String> {
         "sound_projection.",
         "speech_embeddings.",
     ];
-    const OF_OTHERS: [&str; 15] = [
+    const OF_OTHERS: [&str; 16] = [
         "visual.",
         "vision.",
         "audio.",
@@ -178,6 +144,7 @@ fn name_of(settings: &Settings, name: &str) -> Option<String> {
         "image_newline",
         "view_seperator",
         "patch_embed",
+        "patch_embedding",
         "patch_merger.",
         "patch_merge_mlp.",
     ];
@@ -194,12 +161,88 @@ fn name_of(settings: &Settings, name: &str) -> Option<String> {
     {
         return None;
     }
-    // The first Gemmas score tokens with the table that reads them.
-    let shares = matches!(settings.family.kind, Kind::Gemma | Kind::Gemma2);
-    if shares && name == "lm_head.weight" {
-        return None;
+    let mut name = name.replace("language_model.", "");
+    // These are biases, though their names do not end like those of the others.
+    for (old, new) in [
+        ("e_score_correction_bias", "e_score_correction.bias"),
+        (".expert_bias", ".expert_bias.bias"),
+    ] {
+        if let Some(start) = name.strip_suffix(old) {
+            name = format!("{start}{new}");
+        }
     }
-    Some(name.replace("language_model.", ""))
+    match settings.family.kind {
+        // The first Gemmas score tokens with the table that reads them.
+        Kind::Gemma | Kind::Gemma2 if name == "lm_head.weight" => return None,
+        Kind::Hunyuan if name == "lm_head.weight" && settings.is_tied() => return None,
+        Kind::Llama => name = name.replace("text_model.", ""),
+        Kind::Qwen | Kind::QwenExperts => name = name.replace("thinker.", ""),
+        Kind::QwenLinear => {
+            let guesses = ["model.mtp.", "mtp."];
+            let guesses = guesses.iter().find_map(|start| name.strip_prefix(start));
+            if let Some(place) = guesses {
+                if settings.is_inner_qwen() {
+                    return None;
+                }
+                name = settings.name_of_guessing(place).unwrap_or(name);
+            }
+            name = name.replace(".dt_bias", ".dt_proj.bias");
+        }
+        Kind::Granite | Kind::GraniteHybrid => {
+            let of_images = ["image_", "layerwise_projectors", "spatial_projectors"];
+            if name.starts_with("encoder.") || of_images.iter().any(|part| name.contains(part)) {
+                return None;
+            }
+        }
+        Kind::Lfm2 => name = name.replace("lfm.", "model."),
+        Kind::Ernie | Kind::ErnieExperts => {
+            name = name.replace("ernie.", "model.");
+            // These guess the tokens after the next one. No engine for GGUF files does so.
+            if name.starts_with("model.mtp_") {
+                return None;
+            }
+        }
+        // These are settings in a GGUF file.
+        Kind::Apertus if name.contains(".act_fn.") => return None,
+        _ => {}
+    }
+    if matches!(
+        settings.family.kind,
+        Kind::Mamba2 | Kind::FalconH1 | Kind::GraniteHybrid
+    ) {
+        for (start, short) in [("model.backbone", "backbone"), ("model.lm_head", "lm_head")] {
+            if let Some(rest) = name.strip_prefix(start) {
+                name = format!("{short}{rest}");
+            }
+        }
+        name = name.replace(".dt_bias", ".dt_proj.bias");
+    }
+    // Packed experts.
+    if name.ends_with("mlp.experts.gate_up_proj") || name.ends_with("mlp.experts.down_proj") {
+        name.push_str(".weight");
+    }
+    Some(name)
+}
+
+/// Tells how the activation function of an Apertus is bent. Each layer has four numbers
+/// for that, which are tensors in its files.
+pub fn tell_curves(settings: &Settings, weights: &Weights, facts: &mut Facts) -> Result<()> {
+    if settings.family.kind != Kind::Apertus {
+        return Ok(());
+    }
+    for number in ["alpha_n", "alpha_p", "beta", "eps"] {
+        let of_layer = |layer: usize| {
+            let name = format!("model.layers.{layer}.mlp.act_fn.{number}");
+            let index = weights.find(&name);
+            let index = index.ok_or_else(|| Error::format(format!("tensor {name} is missing")))?;
+            let mut value = [0.0];
+            weights.read(index, 0, 1, &mut value);
+            Ok(value[0])
+        };
+        let values: Result<Vec<f32>> = (0..settings.layers).map(of_layer).collect();
+        facts.set(format!("xielu.{number}"), &values?[..]);
+    }
+    Ok(())
 }
 
 impl<'a> Parts<'a> {
@@ -216,8 +259,12 @@ impl<'a> Parts<'a> {
             settings,
             weights,
             ty,
+            recurrent: settings.recurrent_layers()?,
+            mamba2: settings.mamba2()?,
             list: Vec::new(),
             experts: BTreeMap::new(),
+            halves: BTreeMap::new(),
+            table: None,
         };
         for (name, values) in made {
             let (name, dims) = (name.to_string(), vec![values.len()]);
@@ -227,6 +274,11 @@ impl<'a> Parts<'a> {
             if let Some(name) = name_of(settings, &weight.name) {
                 parts.convert(index, &name, tokens)?;
             }
+        }
+        if let Some(name) = parts.halves.keys().next() {
+            return Err(Error::format(format!(
+                "one of the two matrices that make {name} is missing"
+            )));
         }
         match parts.experts.iter().find(|(_, left)| !left.is_empty()) {
             Some((layer, left)) => Err(Error::format(format!(
@@ -240,7 +292,12 @@ impl<'a> Parts<'a> {
 
     fn add(&mut self, name: String, dims: Vec<usize>, values: Values) {
         // What is small, or is computed with 32 bits in any case.
-        const PLAIN: [&str; 3] = ["ffn_gate_inp", "ffn_gate_inp_shexp", "shortconv.conv"];
+        const PLAIN: [&str; 4] = [
+            "ffn_gate_inp",
+            "ffn_gate_inp_shexp",
+            "shortconv.conv",
+            "ssm_conv1d",
+        ];
         let place = layer_of_gguf(&name).unwrap_or(&name);
         let place = place.strip_suffix(".weight");
         let is_plain = dims.len() < 2
@@ -263,29 +320,12 @@ impl<'a> Parts<'a> {
                 experts.insert((expert, matrix.to_string()), index);
                 return self.join_experts(layer);
             }
-            if let Some(joined) = joined_of(place, self.settings.experts() > 0) {
-                return self.split(index, layer, joined);
+            if self.take_apart(index, layer, place)? {
+                return Ok(());
             }
         }
-        if let Some([yes, no]) = self.settings.answers {
-            // It scores two tokens and no others.
-            let is_tied = self.settings.config.get("tie_word_embeddings");
-            let is_tied = is_tied.and_then(Json::as_bool) == Some(true);
-            let scores = if is_tied { "embed_tokens" } else { "lm_head" };
-            let shape = &self.weights.list[index].shape;
-            if name.contains(scores) && shape.len() == 2 && yes.max(no) < shape[0] {
-                let dims = vec![shape[1], 2];
-                let rows = Rows {
-                    from: vec![(index, yes), (index, no)],
-                    each: 1,
-                    heads: 0,
-                    plus: 0.0,
-                };
-                self.add("cls.output.weight".to_string(), dims, Values::Read(rows));
-                if !is_tied {
-                    return Ok(());
-                }
-            }
+        if self.settings.answers.is_some() && self.add_answers(index, name) {
+            return Ok(());
         }
         let new = gguf_name(self.settings, name).ok_or_else(|| {
             Error::unsupported(format!(
@@ -293,35 +333,158 @@ impl<'a> Parts<'a> {
                 self.settings.config.class().unwrap_or("such model")
             ))
         })?;
+        match new.as_str() {
+            "token_embd.weight" => self.table = Some(index),
+            // Many a Mamba has its table of tokens twice.
+            "output.weight" if kind == Kind::Mamba => {
+                let is_table = |table| self.weights.are_equal(table, index);
+                if self.table.is_some_and(is_table) {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        if kind == Kind::Cohere2 && new.ends_with(".bias") {
+            return match self.weights.is_zero(index) {
+                true => Ok(()),
+                false => Err(Error::unsupported(format!(
+                    "{name} is a bias other than zero, which a Cohere 2 has no use for"
+                ))),
+            };
+        }
+        let dims = self.dims_of(index, &new, tokens);
+        let rows = match layer_of(name) {
+            Some((_, place)) => {
+                let shape = &self.weights.list[index].shape;
+                self.settings.rows_of_linear(place, index, shape)?
+            }
+            None => None,
+        };
+        let rows = match rows {
+            Some(rows) => rows,
+            None => self.rows_of(index, name, &new, &dims)?,
+        };
+        let is_less_one = kind.has_norms_less_one()
+            && name.ends_with("norm.weight")
+            && !name.ends_with("linear_attn.norm.weight");
+        let change = match kind {
+            _ if is_less_one => Change::Plus(1.0),
+            _ if name.ends_with(".A_log") => Change::MinusExp,
+            Kind::FalconH1 => self.settings.factors_of_falcon(name)?,
+            _ => Change::Nothing,
+        };
+        self.add_or_join(new, dims, rows.changed(change));
+        Ok(())
+    }
+
+    /// The shape of the tensor `index` in the new file, where it is called `new`.
+    fn dims_of(&self, index: usize, new: &str, tokens: usize) -> Vec<usize> {
         let mut dims = self.weights.list[index].shape.clone();
-        if new.ends_with("shortconv.conv.weight") && dims.len() == 3 {
+        let place = layer_of_gguf(new).unwrap_or(new);
+        // A convolution has one input for each output.
+        let is_convolution = matches!(place, "shortconv.conv.weight" | "ssm_conv1d.weight");
+        if is_convolution && dims.len() == 3 {
             dims.remove(1);
         }
         dims.reverse();
-        if kind == Kind::Gemma3 && new == "token_embd.weight" && dims.len() == 2 {
+        match (&self.mamba2, place) {
+            (Some(_), "ssm_a" | "ssm_d") if dims.len() == 1 => dims.insert(0, 1),
+            (Some(sizes), "ssm_norm.weight") if dims == [sizes.inner] => {
+                dims = vec![sizes.inner / sizes.groups, sizes.groups];
+            }
+            _ => {}
+        }
+        if self.settings.family.kind == Kind::Gemma3
+            && new == "token_embd.weight"
+            && dims.len() == 2
+        {
             dims[1] = dims[1].min(tokens);
         }
+        dims
+    }
+
+    /// The rows of the tensor `index`, which has the shape `dims` in the new file. Those of
+    /// queries and keys may change places.
+    fn rows_of(&self, index: usize, name: &str, new: &str, dims: &[usize]) -> Result<Rows> {
+        let cols = dims.first().copied().unwrap_or(1);
+        let rows = Rows::new(vec![(index, 0)], dims.iter().skip(1).product(), cols);
         let heads = match () {
-            _ if !kind.is_reordered() => 0,
+            _ if !self.settings.family.kind.is_reordered() => return Ok(rows),
             _ if new.contains(".attn_q.") => self.settings.heads()?,
             _ if new.contains(".attn_k.") => self.settings.key_heads()?,
-            _ => 0,
+            _ => return Ok(rows),
         };
-        let outputs = dims.get(1).or(dims.first()).copied().unwrap_or(0);
-        if heads > 0 && (outputs == 0 || outputs % (2 * heads) != 0) {
+        let outputs = dims.get(1).copied().unwrap_or(cols);
+        if heads == 0 || outputs == 0 || outputs % (2 * heads) != 0 {
             return Err(Error::format(format!(
                 "tensor {name} has {outputs} rows, which do not fit {heads} heads"
             )));
         }
-        let is_shifted = kind.has_norms_less_one() && name.ends_with("norm.weight");
-        let rows = Rows {
-            from: vec![(index, 0)],
-            each: dims.iter().skip(1).product(),
-            heads,
-            plus: if is_shifted { 1.0 } else { 0.0 },
+        Ok(match dims.len() {
+            // The values of a bias change places like the rows of the matrix.
+            1 => {
+                let old = |place| old_place(place, outputs / heads) as u32;
+                rows.with_places((0..outputs).map(old).collect())
+            }
+            _ => rows.for_heads(heads),
+        })
+    }
+
+    /// Adds a tensor, or keeps it until the other half of what it is a part of has come.
+    ///
+    /// The recurrent layers of a Qwen3.5 compute two pairs of matrices from the same
+    /// values. It is quicker to have each pair in one.
+    fn add_or_join(&mut self, name: String, dims: Vec<usize>, rows: Rows) {
+        let joined = match layer_of_blocks(&name) {
+            Some((layer, place)) if self.recurrent.get(layer) == Some(&true) => match place {
+                "attn_qkv.weight" => Some(("attn_qkv_gate", true, layer)),
+                "attn_gate.weight" => Some(("attn_qkv_gate", false, layer)),
+                "ssm_beta.weight" => Some(("ssm_beta_alpha", true, layer)),
+                "ssm_alpha.weight" => Some(("ssm_beta_alpha", false, layer)),
+                _ => None,
+            },
+            _ => None,
         };
-        self.add(new, dims, Values::Read(rows));
-        Ok(())
+        let joined = joined.filter(|_| matches!(self.settings.name, "qwen35" | "qwen35moe"));
+        let Some((joined, is_upper, layer)) = joined else {
+            return self.add(name, dims, Values::Read(rows));
+        };
+        let joined = format!("blk.{layer}.{joined}.weight");
+        let half = Half {
+            is_upper,
+            rows,
+            dims,
+        };
+        let Some(other) = self.halves.remove(&joined) else {
+            self.halves.insert(joined, half);
+            return;
+        };
+        let (upper, lower) = match other.is_upper {
+            true => (other, half),
+            false => (half, other),
+        };
+        let count = |half: &Half| half.dims.get(1).copied().unwrap_or(1);
+        let dims = vec![upper.dims[0], count(&upper) + count(&lower)];
+        let rows = upper.rows.followed_by(lower.rows);
+        self.add(joined, dims, Values::Read(rows));
+    }
+
+    /// Adds the scores of a model that answers with one of two tokens and scores no others.
+    /// Returns whether the tensor is needed for nothing else.
+    fn add_answers(&mut self, index: usize, name: &str) -> bool {
+        let Some([yes, no]) = self.settings.answers else {
+            return false;
+        };
+        let is_tied = self.settings.is_tied();
+        let scores = if is_tied { "embed_tokens" } else { "lm_head" };
+        let shape = &self.weights.list[index].shape;
+        if !name.contains(scores) || shape.len() != 2 || yes.max(no) >= shape[0] {
+            return false;
+        }
+        let dims = vec![shape[1], 2];
+        let rows = Rows::new(vec![(index, yes), (index, no)], 1, shape[1]);
+        self.add("cls.output.weight".to_string(), dims, Values::Read(rows));
+        !is_tied
     }
 
     /// Makes one tensor of each of the three matrices of the experts of a layer, once
@@ -333,15 +496,19 @@ impl<'a> Parts<'a> {
             return Ok(());
         }
         let experts = std::mem::take(experts);
-        // In the order of their old names, as llama.cpp has them.
-        for (old, new) in [
+        // In the order of their old names, as llama.cpp has them for most models.
+        let mut matrices = [
             ("down_proj", "ffn_down_exps"),
             ("gate_proj", "ffn_gate_exps"),
             ("up_proj", "ffn_up_exps"),
             ("w1", "ffn_gate_exps"),
             ("w2", "ffn_down_exps"),
             ("w3", "ffn_up_exps"),
-        ] {
+        ];
+        if self.settings.family.kind == Kind::ErnieExperts {
+            matrices[..3].rotate_left(1);
+        }
+        for (old, new) in matrices {
             let of_expert = |expert: usize| experts.get(&(expert, old.to_string())).copied();
             let Some(first) = of_expert(0) else {
                 continue;
@@ -359,12 +526,7 @@ impl<'a> Parts<'a> {
                     }
                 }
             }
-            let rows = Rows {
-                from,
-                each: shape[0],
-                heads: 0,
-                plus: 0.0,
-            };
+            let rows = Rows::new(from, shape[0], shape[1]);
             let dims = vec![shape[1], shape[0], count];
             let name = format!("blk.{layer}.{new}.weight");
             self.add(name, dims, Values::Read(rows));
@@ -372,76 +534,152 @@ impl<'a> Parts<'a> {
         Ok(())
     }
 
-    /// Makes two tensors of one that has the rows of both, one after the other for each
-    /// expert.
-    fn split(&mut self, index: usize, layer: usize, names: [&str; 2]) -> Result<()> {
+    /// Makes several tensors of one that has the rows of all, if the one at `place` is of
+    /// that kind. Returns whether it is.
+    fn take_apart(&mut self, index: usize, layer: usize, place: &str) -> Result<bool> {
+        let settings = self.settings;
+        let kind = settings.family.kind;
+        let shape = &self.weights.list[index].shape;
+        match (kind, place) {
+            (Kind::QwenLinear, "linear_attn.in_proj_qkvz.weight") => {
+                let parts = settings.parts_of_linear(index, shape)?;
+                let cols = shape[1];
+                for (new, from) in ["attn_qkv", "attn_gate"].iter().zip(parts) {
+                    let dims = vec![cols, from.len()];
+                    let rows = Rows::new(from, 1, cols);
+                    self.add(
+                        format!("blk.{layer}.{new}.weight"),
+                        dims,
+                        Values::Read(rows),
+                    );
+                }
+                return Ok(true);
+            }
+            (Kind::QwenExperts, _) if settings.name == "qwen3vlmoe" => {
+                return self.turn_experts(index, layer, place);
+            }
+            _ => {}
+        }
+        let has_experts = settings.experts() > 0;
+        let names: &[&str] = match place {
+            "mlp.experts.gate_up_proj.weight" | "block_sparse_moe.input_linear.weight" => {
+                &["ffn_gate_exps", "ffn_up_exps"]
+            }
+            "shared_mlp.input_linear.weight" if has_experts => &["ffn_gate_shexp", "ffn_up_shexp"],
+            // A Granite without experts only has the shared one, which is a plain feed
+            // forward part then.
+            "shared_mlp.input_linear.weight" | "mlp.up_gate_proj.weight" => &["ffn_gate", "ffn_up"],
+            "self_attn.qkv_proj.weight" if kind == Kind::Ernie => &["attn_q", "attn_k", "attn_v"],
+            _ => return Ok(false),
+        };
+        // How many shares of the rows each of them gets.
+        let shares = match names.len() {
+            3 => vec![
+                settings.heads()?,
+                settings.key_heads()?,
+                settings.key_heads()?,
+            ],
+            _ => vec![1; names.len()],
+        };
+        self.split(index, layer, names, &shares)?;
+        Ok(true)
+    }
+
+    /// Makes several tensors of one that has the rows of all, one after the other for each
+    /// expert. `shares` says how the rows are shared out.
+    fn split(
+        &mut self,
+        index: usize,
+        layer: usize,
+        names: &[&str],
+        shares: &[usize],
+    ) -> Result<()> {
         let weight = &self.weights.list[index];
         let (experts, rows, cols) = match weight.shape[..] {
             [experts, rows, cols] => (experts, rows, cols),
             [rows, cols] => (1, rows, cols),
             _ => (0, 0, 0),
         };
-        if rows == 0 || rows % 2 != 0 {
+        let all: usize = shares.iter().sum();
+        if rows == 0 || all == 0 || rows % all != 0 {
             return Err(Error::format(format!(
-                "tensor {} has no two halves",
-                weight.name
+                "tensor {} has {rows} rows, which cannot be shared out among {}",
+                weight.name,
+                names.join(", ")
             )));
         }
-        let mut dims = vec![cols, rows / 2];
-        if weight.shape.len() == 3 {
-            dims.push(experts);
-        }
-        for (half, name) in names.iter().enumerate() {
-            let first = |expert: usize| (index, expert * rows + half * (rows / 2));
-            let rows = Rows {
-                from: (0..experts).map(first).collect(),
-                each: rows / 2,
-                heads: 0,
-                plus: 0.0,
-            };
+        let mut start = 0;
+        for (name, share) in names.iter().zip(shares) {
+            let each = rows / all * share;
+            let mut dims = vec![cols, each];
+            if weight.shape.len() == 3 {
+                dims.push(experts);
+            }
+            let from = (0..experts).map(|expert| (index, expert * rows + start));
+            let from = Rows::new(from.collect(), each, cols);
             let name = format!("blk.{layer}.{name}.weight");
-            self.add(name, dims.clone(), Values::Read(rows));
+            self.add(name, dims, Values::Read(from));
+            start += each;
         }
         Ok(())
     }
+
+    /// Adds the experts of a Qwen3-VL. They are in one tensor for each layer already, but
+    /// with the rows for columns. Returns whether the tensor at `place` is one of them.
+    fn turn_experts(&mut self, index: usize, layer: usize, place: &str) -> Result<bool> {
+        let names: &[&str] = match place {
+            "mlp.experts.gate_up_proj.weight" => &["ffn_gate_exps", "ffn_up_exps"],
+            "mlp.experts.down_proj.weight" => &["ffn_down_exps"],
+            _ => return Ok(false),
+        };
+        let weight = &self.weights.list[index];
+        let (experts, rows, cols) = match weight.shape[..] {
+            [experts, rows, cols] if cols % names.len() == 0 => (experts, rows, cols),
+            _ => {
+                return Err(Error::format(format!(
+                    "tensor {} has the shape {:?}, which is none for experts",
+                    weight.name, weight.shape
+                )));
+            }
+        };
+        let each = cols / names.len();
+        for (at, name) in names.iter().enumerate() {
+            let from = (0..experts).map(|expert| (index, expert * rows * cols + at * each));
+            let from = Rows::turned(from.collect(), each, cols);
+            let name = format!("blk.{layer}.{name}.weight");
+            self.add(name, vec![rows, each, experts], Values::Read(from));
+        }
+        Ok(true)
+    }
 }
 
-/// The place of a tensor in its layer, from its name in a GGUF file.
+/// The number of the layer and the place in it, from the name in a GGUF file.
+fn layer_of_blocks(name: &str) -> Option<(usize, &str)> {
+    let (layer, place) = name.strip_prefix("blk.")?.split_once('.')?;
+    Some((layer.parse().ok()?, place))
+}
+
+/// Only the place.
 fn layer_of_gguf(name: &str) -> Option<&str> {
-    let (_, place) = name.strip_prefix("blk.")?.split_once('.')?;
-    Some(place)
+    layer_of_blocks(name).map(|(_, place)| place)
 }
 
 /// The number of the expert that a matrix belongs to, and what it is called there.
 fn expert_of(place: &str) -> Option<(usize, &str)> {
-    let place = place
-        .strip_prefix("mlp.experts.")
-        .or_else(|| place.strip_prefix("block_sparse_moe.experts."))?;
+    let place = [
+        "mlp.experts.",
+        "block_sparse_moe.experts.",
+        "feed_forward.experts.",
+    ]
+    .iter()
+    .find_map(|start| place.strip_prefix(start))?;
     let (expert, matrix) = place.strip_suffix(".weight")?.split_once('.')?;
     Some((expert.parse().ok()?, matrix))
-}
-
-/// The two tensors that Granite has in one. A model without experts only has the shared
-/// one, which is a plain feed forward part then.
-fn joined_of(place: &str, has_experts: bool) -> Option<[&'static str; 2]> {
-    match (place, has_experts) {
-        ("block_sparse_moe.input_linear.weight", _) => Some(["ffn_gate_exps", "ffn_up_exps"]),
-        ("shared_mlp.input_linear.weight", true) => Some(["ffn_gate_shexp", "ffn_up_shexp"]),
-        ("shared_mlp.input_linear.weight", false) => Some(["ffn_gate", "ffn_up"]),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rows_of_a_head_find_their_old_places() {
-        // Two heads of six rows.
-        let old: Vec<usize> = (0..12).map(|row| old_row(row, 6)).collect();
-        assert_eq!(old, [0, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11]);
-    }
 
     #[test]
     fn experts_have_numbers() {

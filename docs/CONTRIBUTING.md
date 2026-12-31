@@ -103,9 +103,12 @@ SmaLLM/
 │   │   ├── family.rs        the families of models, and their usual settings
 │   │   ├── config.rs        reads config.json
 │   │   ├── settings.rs      what the new file says about how to run the model
+│   │   ├── rope.rs          the part of that about positions
+│   │   ├── hybrids.rs       models with recurrent layers
 │   │   ├── weights.rs       reads safetensors files
 │   │   ├── names.rs         what a tensor is called in a GGUF file
 │   │   ├── tensors.rs       the new file's tensors, and where their values are
+│   │   ├── rows.rs          the rows of a tensor, in a new order or changed
 │   │   ├── vocab.rs         the vocabulary, and how it splits text
 │   │   ├── special.rs       tokens with a purpose, and the chat template
 │   │   ├── pieces.rs        reads tokenizer.model
@@ -636,7 +639,7 @@ engine and explains the design choices.
 |---|---|
 | support a new architecture | `ARCHITECTURES` and the `match` in `model/config/arch.rs`, which sets the model-wide switches and each layer's `LayerSpec`. New tensors go in `model/weights.rs`, new math in `model/forward.rs` and the oracle in `model/tests.rs`. Add an entry to `tools/reference/tiny.py`, which compares it with llama.cpp on a random model, and a golden file from a real model |
 | support a new weight format | `TensorType` in `tensor/mod.rs`, a decoder in `tensor/quant.rs`, and a row in `kernels/scalar.rs`. The scalar row is enough to be correct. Add the format to `tools/reference/quant.c` and `tests/quant.rs` to check it against ggml. To write it too, an encoder in `quantize/blocks.rs` or `grids.rs`, its line in `encoder` (`quantize/mod.rs`), and the format in `tools/reference/encode.c` |
-| convert another family of models | a `Family` in `convert/family.rs`, its tensors in `convert/names.rs`, and in `convert/settings.rs` what its files say beyond the usual. Then a model in `convert/tests.rs`, whose head says how to record what llama.cpp makes of it |
+| convert another family of models | a `Family` in `convert/family.rs`, its tensors in `convert/names.rs`, and in `convert/settings.rs` what its files say beyond the usual. `convert/rope.rs` has what they say about positions, and `convert/hybrids.rs` what is special about recurrent layers. Then a model in `convert/tests.rs`, whose head says how to record what llama.cpp makes of it |
 | speed up a weight format | a kernel in `kernels/x86.rs` or `kernels/arm.rs`. `kernels/tests.rs` checks it against the scalar one without further work |
 | add a built-in chat format | `Template` in `text/src/chat/builtin.rs`: detection, rendering and a test. Only needed for models whose template does not run |
 | run more of Jinja | a filter, test, method or function in `text/src/jinja/filters.rs`, with a case in its `tests.rs` that jinja2 confirms |

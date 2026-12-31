@@ -6,6 +6,7 @@
 //! also split text into words first, each in a way of its own. A GGUF file names that
 //! way, and [`Vocabulary::family`] finds out which one it is.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -78,16 +79,12 @@ pub fn tell(
         config: &config,
     };
     match settings.family.kind {
-        Kind::Llama | Kind::Ministral3 | Kind::Granite => {
+        Kind::Llama | Kind::Ministral3 | Kind::Apertus | Kind::Granite => {
             let prefix = config.get("add_prefix_space").and_then(Json::as_bool);
             if let Some(prefix) = prefix {
                 facts.set("tokenizer.ggml.add_space_prefix", prefix);
             }
-            match &tokenizer {
-                _ if has_pieces => source.tell_pieces(facts)?,
-                Some(json) if is_like_llama2(json) => source.tell_joined_pieces(json, facts)?,
-                _ => source.tell_words(facts)?,
-            }
+            source.tell_either(facts)?;
             // SmolLM and small Granites start no text with a token.
             if settings.config.whole("vocab_size") == Some(49152) {
                 facts.set("tokenizer.ggml.add_bos_token", false);
@@ -115,10 +112,39 @@ pub fn tell(
         {
             source.tell_pieces(facts)?;
         }
-        Kind::Qwen if has_pieces => source.tell_pieces(facts)?,
+        Kind::Qwen | Kind::Mamba2 | Kind::GraniteHybrid if has_pieces => {
+            source.tell_pieces(facts)?;
+        }
+        Kind::Mamba if has_pieces && tokenizer.is_none() => source.tell_pieces(facts)?,
+        Kind::MiniCpm => source.tell_either(facts)?,
+        Kind::Ernie | Kind::ErnieExperts => {
+            source.tell_either(facts)?;
+            let prefix = config.get("add_prefix_space").and_then(Json::as_bool);
+            if let Some(prefix) = prefix {
+                facts.set("tokenizer.ggml.add_space_prefix", prefix);
+            }
+        }
+        Kind::Hunyuan => {
+            source.tell_words(facts)?;
+            if let Some(end) = first_of_ends(folder)? {
+                facts.set("tokenizer.ggml.eot_token_id", end);
+            }
+        }
         _ => source.tell_words(facts)?,
     }
     Ok(())
+}
+
+/// The first of the tokens that end an answer, if `generation_config.json` has several.
+fn first_of_ends(folder: &Path) -> Result<Option<u32>> {
+    let path = folder.join("generation_config.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let config = read_json(&path)?;
+    let ends = config.get("eos_token_id").and_then(Json::as_array);
+    let first = ends.filter(|ends| ends.len() > 1).and_then(<[Json]>::first);
+    Ok(first.and_then(Json::as_usize).map(|end| end as u32))
 }
 
 /// How many rows the table of tokens needs for the vocabulary of a Gemma 3. The table
@@ -140,7 +166,9 @@ pub fn rows_of_gemma3(settings: &Settings, folder: &Path) -> Result<usize> {
 /// The numbers of two tokens in the `tokenizer.json` of the model in `folder`.
 pub fn ids_of(folder: &Path, texts: [&str; 2]) -> Result<[usize; 2]> {
     let tokenizer = read_json(&folder.join("tokenizer.json"))?;
-    let (_, words) = words_in(&tokenizer)?;
+    let (_, mut words) = words_in(&tokenizer)?;
+    let added = added_in(&tokenizer);
+    words.extend(added.iter().map(|added| (&added.text[..], added.id)));
     match texts.map(|text| words.get(text).copied()) {
         [Some(first), Some(second)] => Ok([first, second]),
         _ => Err(Error::format(format!(
@@ -183,6 +211,15 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
+    /// Writes down the vocabulary, whichever of the two kinds it is.
+    fn tell_either(&self, facts: &mut Facts) -> Result<()> {
+        match self.tokenizer {
+            _ if self.folder.join("tokenizer.model").is_file() => self.tell_pieces(facts),
+            Some(json) if is_like_llama2(json) => self.tell_joined_pieces(json, facts),
+            _ => self.tell_words(facts),
+        }
+    }
+
     /// Writes down the vocabulary in `tokenizer.model`.
     fn tell_pieces(&self, facts: &mut Facts) -> Result<()> {
         let path = self.folder.join("tokenizer.model");
@@ -358,7 +395,21 @@ impl Source<'_> {
     }
 
     fn special(&self, count: Option<usize>) -> Result<Special> {
-        Special::read(self.folder, self.tokenizer, &USUAL, count)
+        let mut purposes = USUAL.to_vec();
+        let padding = self.settings.config.number("pad_token_id");
+        // Some Hunyuans have the number -1 for a token that they do not have.
+        if self.settings.family.kind == Kind::Hunyuan && padding.is_some_and(|id| id < 0.0) {
+            purposes.retain(|purpose| *purpose != "pad");
+        }
+        let mut special = Special::read(self.folder, self.tokenizer, &purposes, count)?;
+        // The files of GLM-4 do not say what these are for.
+        if self.settings.family.kind == Kind::Glm4 {
+            let [end, user] = ids_of(self.folder, ["<|endoftext|>", "<|user|>"])?;
+            for (purpose, id) in [("eos", end), ("eot", user), ("unk", end), ("bos", end)] {
+                special.set(purpose, Some(id), count);
+            }
+        }
+        Ok(special)
     }
 
     fn tell_special(&self, count: Option<usize>, facts: &mut Facts) -> Result<()> {
@@ -580,6 +631,8 @@ fn byte_of(letter: char) -> Option<u8> {
 struct Splitter {
     /// Its expressions, one after the other. `None` if it does it with something else.
     expressions: Option<Vec<String>>,
+    /// Whether letters that are only written differently become the usual ones before.
+    is_plain: bool,
     /// Whether a word that is a token is not looked at any further.
     ignores_merges: bool,
 }
@@ -590,6 +643,7 @@ impl Splitter {
         let ignores = model.and_then(|model| model.get("ignore_merges"));
         Splitter {
             expressions: expressions_in(tokenizer.get("pre_tokenizer")),
+            is_plain: is_plain(tokenizer.get("normalizer")),
             ignores_merges: ignores.and_then(Json::as_bool).unwrap_or(false),
         }
     }
@@ -600,6 +654,7 @@ impl Splitter {
     /// have a name are only tried where the file does it with something else than
     /// expressions, and then it is one list of tokens for each.
     fn readings(&self, words: &mut Tokenizer, text: &str) -> Result<Vec<Vec<u32>>> {
+        let text = &self.normal(text)[..];
         if let Some(expressions) = &self.expressions {
             if words.split_by(expressions, self.ignores_merges).is_ok() {
                 return Ok(vec![words.encode(text, false, true)]);
@@ -612,10 +667,37 @@ impl Splitter {
         families.collect()
     }
 
+    /// [`checks::TEXT`] as the file changes it before it looks for words. Only a wide
+    /// tilde is not in Unicode's plainest form (NFKC) there. EXAONE 3.5 and 4 differ in
+    /// nothing else.
+    fn normal<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        match self.is_plain {
+            true => Cow::Owned(text.replace('\u{ff5e}', "~")),
+            false => Cow::Borrowed(text),
+        }
+    }
+
     /// The way with a name that splits a few difficult texts as this one does.
     fn known(&self) -> Option<&'static str> {
         let expressions = self.expressions.as_ref()?;
         family_that_splits(expressions, self.ignores_merges, &[checks::TEXT, MORE])
+    }
+}
+
+/// Whether the steps of a `tokenizer.json` before all others make text plain, which is
+/// Unicode's normal form KC or KD.
+fn is_plain(normalizer: Option<&Json>) -> bool {
+    let kind = normalizer.and_then(|step| step.get("type")?.as_str());
+    match kind {
+        Some("NFKC" | "NFKD") => true,
+        Some("Sequence") => {
+            let steps = normalizer.and_then(|step| step.get("normalizers")?.as_array());
+            steps
+                .unwrap_or_default()
+                .iter()
+                .any(|step| is_plain(Some(step)))
+        }
+        _ => false,
     }
 }
 

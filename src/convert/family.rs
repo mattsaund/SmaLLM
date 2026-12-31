@@ -7,11 +7,18 @@ use crate::json::Json;
 /// Families that are alike in how they are converted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// Nothing about it is special.
+    Plain,
     Llama,
     Ministral3,
+    Apertus,
     Granite,
+    /// Granite 4, with recurrent layers or without.
+    GraniteHybrid,
     Qwen,
     QwenExperts,
+    /// A Qwen with recurrent layers, whose attention is linear.
+    QwenLinear,
     Gemma,
     Gemma2,
     Gemma3,
@@ -23,6 +30,19 @@ pub enum Kind {
     OlmoExperts,
     SeedOss,
     Lfm2,
+    Lfm2Experts,
+    Exaone,
+    Exaone4,
+    Ernie,
+    ErnieExperts,
+    Hunyuan,
+    Cohere,
+    Cohere2,
+    Glm4,
+    MiniCpm,
+    Mamba,
+    Mamba2,
+    FalconH1,
 }
 
 impl Kind {
@@ -31,7 +51,12 @@ impl Kind {
     pub fn has_norm_after_attention(self) -> bool {
         matches!(
             self,
-            Kind::Gemma2 | Kind::Gemma3 | Kind::Olmo2 | Kind::SeedOss
+            Kind::Gemma2
+                | Kind::Gemma3
+                | Kind::Olmo2
+                | Kind::SeedOss
+                | Kind::Exaone4
+                | Kind::QwenLinear
         )
     }
 
@@ -40,13 +65,21 @@ impl Kind {
     pub fn is_reordered(self) -> bool {
         matches!(
             self,
-            Kind::Llama | Kind::Ministral3 | Kind::Granite | Kind::Olmo
+            Kind::Llama
+                | Kind::Ministral3
+                | Kind::Granite
+                | Kind::GraniteHybrid
+                | Kind::Olmo
+                | Kind::MiniCpm
         )
     }
 
     /// Whether its files have the norms less one.
     pub fn has_norms_less_one(self) -> bool {
-        matches!(self, Kind::Gemma | Kind::Gemma2 | Kind::Gemma3)
+        matches!(
+            self,
+            Kind::Gemma | Kind::Gemma2 | Kind::Gemma3 | Kind::QwenLinear
+        )
     }
 }
 
@@ -61,14 +94,23 @@ pub struct Family {
     defaults: &'static str,
 }
 
-/// Every family.
-pub const FAMILIES: [Family; 24] = [
+/// Every family. llama.cpp's converter reads the settings of some as they are, without
+/// what the library takes for missing ones. Those have no defaults here either.
+pub const FAMILIES: [Family; 47] = [
     Family {
         classes: &["LlamaForCausalLM", "LLaMAForCausalLM"],
         name: "llama",
         kind: Kind::Llama,
         defaults: "vocab_size=32000 max_position_embeddings=2048 rms_norm_eps=1e-6 \
                    rope_theta=10000.0",
+    },
+    Family {
+        // The text model of SmolVLM.
+        classes: &["VLlama3ForCausalLM"],
+        name: "llama",
+        kind: Kind::Llama,
+        defaults: "vocab_size=32000 num_attention_heads=32 max_position_embeddings=2048 \
+                   rms_norm_eps=1e-6 rope_theta=10000.0",
     },
     Family {
         classes: &["MistralForCausalLM"],
@@ -107,6 +149,16 @@ pub const FAMILIES: [Family; 24] = [
                    rope_theta=10000.0",
     },
     Family {
+        classes: &["ApertusForCausalLM"],
+        name: "apertus",
+        kind: Kind::Apertus,
+        defaults: "vocab_size=131072 max_position_embeddings=65536 rms_norm_eps=1e-5 \
+                   rope_theta=12000000.0 \
+                   rope_scaling={\"rope_type\":\"llama3\",\"factor\":8.0,\
+                   \"original_max_position_embeddings\":8192,\"low_freq_factor\":1.0,\
+                   \"high_freq_factor\":4.0}",
+    },
+    Family {
         classes: &["GraniteForCausalLM"],
         name: "granite",
         kind: Kind::Granite,
@@ -122,6 +174,12 @@ pub const FAMILIES: [Family; 24] = [
                    rope_theta=10000.0 embedding_multiplier=1.0 logits_scaling=1.0 \
                    residual_multiplier=1.0 attention_multiplier=1.0 num_local_experts=8 \
                    num_experts_per_tok=2",
+    },
+    Family {
+        classes: &["GraniteMoeHybridForCausalLM", "BambaForCausalLM"],
+        name: "granitehybrid",
+        kind: Kind::GraniteHybrid,
+        defaults: "",
     },
     Family {
         classes: &["Qwen2ForCausalLM", "Qwen2Model"],
@@ -152,6 +210,61 @@ pub const FAMILIES: [Family; 24] = [
         defaults: "vocab_size=151936 num_key_value_heads=4 max_position_embeddings=32768 \
                    rms_norm_eps=1e-6 rope_theta=10000.0 moe_intermediate_size=768 \
                    num_experts_per_tok=8 num_experts=128",
+    },
+    Family {
+        classes: &[
+            "Qwen2VLForConditionalGeneration",
+            "Qwen2_5_VLForConditionalGeneration",
+        ],
+        name: "qwen2vl",
+        kind: Kind::Qwen,
+        defaults: "vocab_size=152064 num_key_value_heads=8 max_position_embeddings=32768 \
+                   rms_norm_eps=1e-5 rope_theta=1000000.0",
+    },
+    Family {
+        classes: &["Qwen3VLForConditionalGeneration"],
+        name: "qwen3vl",
+        kind: Kind::Qwen,
+        defaults: "vocab_size=151936 num_key_value_heads=32 max_position_embeddings=128000 \
+                   rms_norm_eps=1e-6 rope_theta=5000000.0 head_dim=128",
+    },
+    Family {
+        classes: &["Qwen3VLMoeForConditionalGeneration"],
+        name: "qwen3vlmoe",
+        kind: Kind::QwenExperts,
+        defaults: "vocab_size=151936 num_key_value_heads=16 max_position_embeddings=128000 \
+                   rms_norm_eps=1e-6 rope_theta=5000000.0 moe_intermediate_size=1408 \
+                   num_experts_per_tok=4 num_experts=60",
+    },
+    Family {
+        classes: &["Qwen3NextForCausalLM"],
+        name: "qwen3next",
+        kind: Kind::QwenLinear,
+        defaults: "vocab_size=151936 num_key_value_heads=2 max_position_embeddings=32768 \
+                   rms_norm_eps=1e-6 rope_theta=10000.0 partial_rotary_factor=0.25 \
+                   head_dim=256 linear_conv_kernel_dim=4 linear_key_head_dim=128 \
+                   linear_value_head_dim=128 linear_num_key_heads=16 \
+                   linear_num_value_heads=32 moe_intermediate_size=512 \
+                   shared_expert_intermediate_size=512 num_experts_per_tok=10 num_experts=512",
+    },
+    Family {
+        classes: &[
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5ForCausalLM",
+            "Qwen3_5TextModel",
+        ],
+        name: "qwen35",
+        kind: Kind::QwenLinear,
+        defaults: "",
+    },
+    Family {
+        classes: &[
+            "Qwen3_5MoeForConditionalGeneration",
+            "Qwen3_5MoeForCausalLM",
+        ],
+        name: "qwen35moe",
+        kind: Kind::QwenLinear,
+        defaults: "",
     },
     Family {
         classes: &["GemmaForCausalLM"],
@@ -242,6 +355,101 @@ pub const FAMILIES: [Family; 24] = [
         defaults: "vocab_size=65536 num_key_value_heads=8 max_position_embeddings=128000 \
                    norm_eps=1e-5 rope_theta=1000000.0 conv_L_cache=3 block_multiple_of=256 \
                    block_ffn_dim_multiplier=1.0 block_auto_adjust_ff_dim=true",
+    },
+    Family {
+        classes: &["Lfm2MoeForCausalLM"],
+        name: "lfm2moe",
+        kind: Kind::Lfm2Experts,
+        defaults: "",
+    },
+    Family {
+        classes: &["Starcoder2ForCausalLM"],
+        name: "starcoder2",
+        kind: Kind::Plain,
+        defaults: "vocab_size=49152 num_key_value_heads=2 max_position_embeddings=4096 \
+                   norm_epsilon=1e-5 rope_theta=10000.0",
+    },
+    Family {
+        classes: &["ExaoneForCausalLM"],
+        name: "exaone",
+        kind: Kind::Exaone,
+        defaults: "",
+    },
+    Family {
+        classes: &["Exaone4ForCausalLM"],
+        name: "exaone4",
+        kind: Kind::Exaone4,
+        defaults: "vocab_size=102400 num_key_value_heads=32 max_position_embeddings=2048 \
+                   rms_norm_eps=1e-5 rope_theta=10000.0 sliding_window=4096",
+    },
+    Family {
+        classes: &["Ernie4_5ForCausalLM", "Ernie4_5_ForCausalLM"],
+        name: "ernie4_5",
+        kind: Kind::Ernie,
+        defaults: "vocab_size=103424 num_key_value_heads=2 max_position_embeddings=131072 \
+                   rms_norm_eps=1e-5 rope_theta=500000.0 head_dim=128",
+    },
+    Family {
+        classes: &["Ernie4_5_MoeForCausalLM"],
+        name: "ernie4_5-moe",
+        kind: Kind::ErnieExperts,
+        defaults: "vocab_size=103424 num_key_value_heads=4 max_position_embeddings=131072 \
+                   rms_norm_eps=1e-5 rope_theta=500000.0 moe_intermediate_size=1536 moe_k=6 \
+                   moe_num_experts=64 moe_num_shared_experts=2 moe_layer_start_index=1 \
+                   moe_layer_interval=1",
+    },
+    Family {
+        classes: &["HunYuanDenseV1ForCausalLM"],
+        name: "hunyuan-dense",
+        kind: Kind::Hunyuan,
+        defaults: "vocab_size=290943 max_position_embeddings=2048 rms_norm_eps=1e-5 \
+                   rope_theta=10000.0",
+    },
+    Family {
+        classes: &["CohereForCausalLM"],
+        name: "command-r",
+        kind: Kind::Cohere,
+        defaults: "vocab_size=256000 max_position_embeddings=8192 layer_norm_eps=1e-5 \
+                   rope_theta=10000.0 logit_scale=0.0625",
+    },
+    Family {
+        classes: &["Cohere2ForCausalLM"],
+        name: "cohere2",
+        kind: Kind::Cohere2,
+        defaults: "vocab_size=256000 max_position_embeddings=8192 layer_norm_eps=1e-5 \
+                   rope_theta=10000.0 logit_scale=0.0625 sliding_window=4096",
+    },
+    Family {
+        classes: &["Glm4ForCausalLM"],
+        name: "glm4",
+        kind: Kind::Glm4,
+        defaults: "vocab_size=151552 num_key_value_heads=2 max_position_embeddings=131072 \
+                   rms_norm_eps=1.5625e-7 rope_theta=10000.0 partial_rotary_factor=0.5 \
+                   head_dim=128",
+    },
+    Family {
+        classes: &["MiniCPMForCausalLM"],
+        name: "minicpm",
+        kind: Kind::MiniCpm,
+        defaults: "",
+    },
+    Family {
+        classes: &["MambaForCausalLM", "FalconMambaForCausalLM"],
+        name: "mamba",
+        kind: Kind::Mamba,
+        defaults: "",
+    },
+    Family {
+        classes: &["Mamba2ForCausalLM"],
+        name: "mamba2",
+        kind: Kind::Mamba2,
+        defaults: "",
+    },
+    Family {
+        classes: &["FalconH1ForCausalLM"],
+        name: "falcon-h1",
+        kind: Kind::FalconH1,
+        defaults: "",
     },
 ];
 

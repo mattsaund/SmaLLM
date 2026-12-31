@@ -11,9 +11,12 @@
 //! | `family.rs` | The families of models that are known, and their usual settings. |
 //! | `config.rs` | Reads `config.json`. |
 //! | `settings.rs` | What a GGUF file says about how to run a model. |
+//! | `rope.rs` | The part of that on how a model tells positions apart. |
+//! | `hybrids.rs` | Models with recurrent layers: Mamba, Falcon-H1, Granite 4, Qwen3.5. |
 //! | `weights.rs` | Reads the weights. |
 //! | `names.rs` | What a tensor is called in a GGUF file. |
-//! | `tensors.rs` | The tensors of the new file, and where their values are. |
+//! | `tensors.rs` | The tensors of the new file, and what they are made of. |
+//! | `rows.rs` | Where the rows of a tensor are, and what is done to their values. |
 //! | `vocab.rs` | The vocabulary: its tokens, and how text becomes tokens. |
 //! | `special.rs` | The tokens with a purpose, such as the one that ends a text. |
 //! | `pieces.rs` | Reads `tokenizer.model`. |
@@ -27,8 +30,11 @@ mod checks;
 mod config;
 mod facts;
 mod family;
+mod hybrids;
 mod names;
 mod pieces;
+mod rope;
+mod rows;
 mod settings;
 mod special;
 mod tensors;
@@ -81,8 +87,9 @@ impl Conversion {
     /// Reads all of the model in `folder` but its weights, and decides what becomes of
     /// each tensor. Nothing is written yet.
     pub fn new(folder: &Path, options: &Options) -> Result<Conversion> {
-        let settings = Settings::read(folder)?;
+        let mut settings = Settings::read(folder)?;
         let weights = Weights::open(folder)?;
+        settings.look_at(&weights);
         let own = tensors::usual_type(&settings, &weights);
         let (mix, ty) = match (options.mix, own) {
             (Some(mix @ Mix::F32), _) => (mix, TensorType::F32),
@@ -99,7 +106,8 @@ impl Conversion {
             _ => usize::MAX,
         };
         let mut facts = Facts::default();
-        facts.set("general.architecture", settings.family.name);
+        facts.set("general.architecture", settings.name);
+        tensors::tell_curves(&settings, &weights, &mut facts)?;
         let made = settings.made(&mut facts)?;
         let parts = Parts::list(&settings, &weights, ty, tokens, made)?;
         let about = About::read(folder, options.name.as_deref(), count(&parts));
@@ -255,7 +263,37 @@ fn count(parts: &[Part]) -> Counts {
 /// Reads a file with JSON.
 fn read_json(path: &Path) -> Result<Json> {
     let text = read_text(path)?;
-    Json::parse(&text).map_err(|error| Error::format(format!("{}: {error}", path.display())))
+    Json::parse(&text)
+        .or_else(|error| Json::parse(&without_infinities(&text)).map_err(|_| error))
+        .map_err(|error| Error::format(format!("{}: {error}", path.display())))
+}
+
+/// Python writes numbers without an end as `Infinity`, which JSON does not know. None of
+/// the settings that matter here is one, so they count as missing.
+fn without_infinities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut is_in_string = false;
+    let mut rest = text;
+    while let Some(letter) = rest.chars().next() {
+        let mut words = ["-Infinity", "Infinity", "NaN"].iter();
+        let mut len = letter.len_utf8();
+        match letter {
+            '"' => is_in_string = !is_in_string,
+            // The next letter does not end the string.
+            '\\' => len += rest[1..].chars().next().map_or(0, char::len_utf8),
+            _ if is_in_string => {}
+            _ => {
+                if let Some(word) = words.find(|word| rest.starts_with(**word)) {
+                    out.push_str("null");
+                    rest = &rest[word.len()..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out
 }
 
 fn read_text(path: &Path) -> Result<String> {

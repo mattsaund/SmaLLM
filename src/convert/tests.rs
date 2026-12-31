@@ -33,10 +33,10 @@ struct Model {
     /// What its weights are stored as, and in how many files.
     ty: &'static str,
     files: usize,
-    /// Its settings beside [`USUAL`].
+    /// Its settings beside [`USUAL`]. Those after a slash are the ones of its part for
+    /// text, and the usual ones belong there too.
     settings: &'static str,
-    /// Its tensors. A name that starts with a dot is there in each layer, and one with a
-    /// `#` for each expert. The letters are sizes, see [`Model::size`].
+    /// Its tensors, see [`Model::tensors`].
     tensors: &'static [&'static str],
     /// Its model card.
     readme: &'static str,
@@ -66,11 +66,37 @@ const SPARSE: &str = ".block_sparse_moe.gate.weight E.H, \
                       .block_sparse_moe.experts.#.w1.weight F.H, \
                       .block_sparse_moe.experts.#.w2.weight H.F, \
                       .block_sparse_moe.experts.#.w3.weight F.H";
+const SHARED: &str = ".mlp.shared_expert.gate_proj.weight S.H, \
+                      .mlp.shared_expert.up_proj.weight S.H, \
+                      .mlp.shared_expert.down_proj.weight H.S, \
+                      .mlp.shared_expert_gate.weight 1.H";
+/// A layer with the linear attention of Qwen3.5, one with the usual attention, and what
+/// belongs to its layer that guesses ahead.
+const LINEAR: &str = "model.layers.0.linear_attn.A_log 6, model.layers.0.linear_attn.dt_bias 6, \
+                      model.layers.0.linear_attn.norm.weight 4, \
+                      model.layers.0.linear_attn.conv1d.weight 40.1.4, \
+                      model.layers.0.linear_attn.in_proj_qkv.weight 40.H, \
+                      model.layers.0.linear_attn.in_proj_z.weight 24.H, \
+                      model.layers.0.linear_attn.in_proj_a.weight 6.H, \
+                      model.layers.0.linear_attn.in_proj_b.weight 6.H, \
+                      model.layers.0.linear_attn.out_proj.weight H.24, \
+                      model.layers.1.self_attn.q_proj.weight 64.H, \
+                      model.layers.1.self_attn.k_proj.weight K.H, \
+                      model.layers.1.self_attn.v_proj.weight K.H, \
+                      model.layers.1.self_attn.o_proj.weight H.Q, \
+                      model.layers.1.self_attn.q_norm.weight P, \
+                      model.layers.1.self_attn.k_norm.weight P, \
+                      mtp.fc.weight H.32, mtp.norm.weight H, \
+                      mtp.pre_fc_norm_embedding.weight H, mtp.pre_fc_norm_hidden.weight H, \
+                      mtp.layers.0.input_layernorm.weight H, \
+                      mtp.layers.0.post_attention_layernorm.weight H, \
+                      mtp.layers.0.self_attn.q_proj.weight 64.H";
 /// Layers that are named after a part of a larger model.
-const LANGUAGE: &str = "language_model.";
+const LANGUAGE: &str = "=language_model.model.";
+const INNER_LANGUAGE: &str = "=model.language_model.";
 
 /// One or more models of each kind.
-const MODELS: [Model; 24] = [
+const MODELS: [Model; 49] = [
     Model {
         name: "Tiny-Llama-3B-Instruct-v0.2",
         has_pieces: true,
@@ -451,6 +477,552 @@ const MODELS: [Model; 24] = [
         ],
         readme: "",
     },
+    Model {
+        name: "LFM2-MoE-tiny",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Lfm2MoeForCausalLM\"] model_type=\"lfm2_moe\" \
+                   num_key_value_heads=2 norm_eps=1e-05 \
+                   layer_types=[\"conv\",\"full_attention\"] conv_L_cache=3 \
+                   moe_intermediate_size=8 num_dense_layers=1 num_experts=3 \
+                   num_experts_per_tok=2 use_expert_bias=true",
+        tensors: &[
+            "model.embed_tokens.weight V.H, model.embedding_norm.weight H, \
+             .operator_norm.weight H, .ffn_norm.weight H, \
+             model.layers.0.feed_forward.w1.weight F.H, \
+             model.layers.0.feed_forward.w2.weight H.F, \
+             model.layers.0.feed_forward.w3.weight F.H, \
+             model.layers.0.conv.conv.weight H.1.3, model.layers.0.conv.in_proj.weight D.H, \
+             model.layers.0.conv.out_proj.weight H.H, \
+             model.layers.1.feed_forward.gate.weight E.H, \
+             model.layers.1.feed_forward.expert_bias E, \
+             model.layers.1.feed_forward.experts.#.w1.weight X.H, \
+             model.layers.1.feed_forward.experts.#.w2.weight H.X, \
+             model.layers.1.feed_forward.experts.#.w3.weight X.H, \
+             model.layers.1.self_attn.q_proj.weight H.H, \
+             model.layers.1.self_attn.k_proj.weight K.H, \
+             model.layers.1.self_attn.v_proj.weight K.H, \
+             model.layers.1.self_attn.out_proj.weight H.H, \
+             model.layers.1.self_attn.q_layernorm.weight P, \
+             model.layers.1.self_attn.k_layernorm.weight P",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "SmolVLM-tiny-Instruct",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Idefics3ForConditionalGeneration\"] \
+                   model_type=\"idefics3\" vision_config={\"model_type\":\"idefics3\"} / \
+                   architectures=[\"VLlama3ForCausalLM\"] model_type=\"llama\" \
+                   num_key_value_heads=2 head_dim=4",
+        tensors: &[
+            "=model.text_model.",
+            ENDS,
+            NORMS,
+            ATTENTION,
+            FEED_FORWARD,
+            "/model.connector.modality_projection.proj.weight H.32, \
+             /model.vision_model.embeddings.patch_embedding.weight 8.3.4.4",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Apertus-tiny",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"ApertusForCausalLM\"] model_type=\"apertus\" \
+                   num_key_value_heads=2 rope_scaling={\"rope_type\":\"default\"}",
+        tensors: &[
+            ENDS,
+            ATTENTION,
+            NORMS_OF_HEADS,
+            ".attention_layernorm.weight H, .feedforward_layernorm.weight H, \
+             .mlp.up_proj.weight F.H, .mlp.down_proj.weight H.F, \
+             .mlp.act_fn.alpha_n 1, .mlp.act_fn.alpha_p 1, .mlp.act_fn.beta -, \
+             .mlp.act_fn.eps -",
+        ],
+        readme: "",
+    },
+    // Tables that go through an exponential are in 16 bits here. In 32 bits the last one
+    // of them is not the same on every machine with llama.cpp's converter.
+    Model {
+        name: "granite-9.0-h-tiny",
+        has_pieces: false,
+        ty: "F16",
+        files: 1,
+        settings: "architectures=[\"GraniteMoeHybridForCausalLM\"] \
+                   model_type=\"granitemoehybrid\" vocab_size=49147 \
+                   num_key_value_heads=2 intermediate_size=8 shared_intermediate_size=12 \
+                   num_local_experts=3 num_experts_per_tok=2 \
+                   layer_types=[\"mamba\",\"attention\"] mamba_d_conv=4 mamba_d_head=8 \
+                   mamba_d_state=4 mamba_expand=2 mamba_n_groups=1 mamba_n_heads=4 \
+                   attention_multiplier=0.0078125 embedding_multiplier=12 logits_scaling=6 \
+                   residual_multiplier=0.22",
+        tensors: &[
+            "model.embed_tokens.weight 49152.H, model.norm.weight H",
+            NORMS,
+            ".block_sparse_moe.input_linear.weight E.H.H, \
+             .block_sparse_moe.output_linear.weight E.H.X, \
+             .block_sparse_moe.router.layer.weight E.H, \
+             .shared_mlp.input_linear.weight F.H, .shared_mlp.output_linear.weight H.S, \
+             model.layers.0.mamba.A_log 4, model.layers.0.mamba.D 4, \
+             model.layers.0.mamba.conv1d.bias 40, model.layers.0.mamba.conv1d.weight 40.1.4, \
+             model.layers.0.mamba.dt_bias 4, model.layers.0.mamba.in_proj.weight 76.H, \
+             model.layers.0.mamba.norm.weight 32, model.layers.0.mamba.out_proj.weight H.32, \
+             model.layers.1.self_attn.q_proj.weight Q.H, \
+             model.layers.1.self_attn.k_proj.weight K.H, \
+             model.layers.1.self_attn.v_proj.weight K.H, \
+             model.layers.1.self_attn.o_proj.weight H.Q",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "granite-9.0-tiny",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"GraniteMoeHybridForCausalLM\"] \
+                   model_type=\"granitemoehybrid\" num_key_value_heads=2 \
+                   shared_intermediate_size=24 num_local_experts=0 num_experts_per_tok=0 \
+                   layer_types=[\"attention\",\"attention\"] mamba_d_conv=4 mamba_d_head=8 \
+                   mamba_d_state=4 mamba_expand=2 mamba_n_groups=1 mamba_n_heads=4 \
+                   attention_multiplier=0.015625 embedding_multiplier=12 logits_scaling=10 \
+                   residual_multiplier=0.22",
+        tensors: &[
+            ENDS,
+            NORMS,
+            ATTENTION,
+            ".shared_mlp.input_linear.weight D.H, .shared_mlp.output_linear.weight H.F",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Bamba-9B-tiny",
+        has_pieces: false,
+        ty: "F16",
+        files: 1,
+        settings: "architectures=[\"BambaForCausalLM\"] model_type=\"bamba\" \
+                   num_key_value_heads=2 attn_layer_indices=[1] attn_rotary_emb=64 \
+                   partial_rotary_factor=0.5 mamba_d_conv=4 mamba_d_head=8 mamba_d_state=4 \
+                   mamba_expand=2 mamba_n_groups=1 mamba_n_heads=4 tie_word_embeddings=false",
+        tensors: &[
+            "model.embed_tokens.weight V.H, model.final_layernorm.weight H",
+            HEAD,
+            ".input_layernorm.weight H, .pre_ff_layernorm.weight H, \
+             .feed_forward.gate_proj.weight F.H, .feed_forward.up_proj.weight F.H, \
+             .feed_forward.down_proj.weight H.F, \
+             model.layers.0.mamba.A_log 4, model.layers.0.mamba.D 4, \
+             model.layers.0.mamba.conv1d.bias 40, model.layers.0.mamba.conv1d.weight 40.1.4, \
+             model.layers.0.mamba.dt_bias 4, model.layers.0.mamba.in_proj.weight 76.H, \
+             model.layers.0.mamba.norm.weight 32, model.layers.0.mamba.out_proj.weight H.32, \
+             model.layers.1.self_attn.q_proj.weight Q.H, \
+             model.layers.1.self_attn.k_proj.weight K.H, \
+             model.layers.1.self_attn.v_proj.weight K.H, \
+             model.layers.1.self_attn.o_proj.weight H.Q",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Qwen2-VL-tiny-Instruct",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Qwen2VLForConditionalGeneration\"] \
+                   model_type=\"qwen2_vl\" num_key_value_heads=2 sliding_window=32768 \
+                   use_sliding_window=false max_window_layers=2 vision_config={} \
+                   rope_scaling={\"type\":\"mrope\",\"mrope_section\":[16,24,24]}",
+        tensors: &[
+            ENDS,
+            NORMS,
+            ATTENTION,
+            BIASES,
+            FEED_FORWARD,
+            "visual.patch_embed.proj.weight 8.3.2.4.4",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Qwen3-VL-tiny-Instruct",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Qwen3VLForConditionalGeneration\"] \
+                   model_type=\"qwen3_vl\" vision_config={\"model_type\":\"qwen3_vl\",\
+                   \"deepstack_visual_indexes\":[5,11,17]} / model_type=\"qwen3_vl_text\" \
+                   num_key_value_heads=2 head_dim=8 rope_scaling={\"rope_type\":\"default\",\
+                   \"mrope_interleaved\":true,\"mrope_section\":[24,20,20]}",
+        tensors: &[
+            INNER_LANGUAGE,
+            ENDS,
+            NORMS,
+            ATTENTION,
+            NORMS_OF_HEADS,
+            FEED_FORWARD,
+            "/model.visual.blocks.0.norm1.weight 8",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Qwen3-VL-MoE-tiny-Instruct",
+        has_pieces: false,
+        ty: "BF16",
+        files: 2,
+        settings: "architectures=[\"Qwen3VLMoeForConditionalGeneration\"] \
+                   model_type=\"qwen3_vl_moe\" vision_config={\"model_type\":\"qwen3_vl_moe\",\
+                   \"deepstack_visual_indexes\":[8,16,24]} / model_type=\"qwen3_vl_moe_text\" \
+                   num_key_value_heads=2 head_dim=8 moe_intermediate_size=8 num_experts=3 \
+                   num_experts_per_tok=2 decoder_sparse_step=1 mlp_only_layers=[] \
+                   rope_scaling={\"rope_type\":\"default\",\"mrope_interleaved\":true,\
+                   \"mrope_section\":[24,20,20]}",
+        tensors: &[
+            INNER_LANGUAGE,
+            ENDS,
+            NORMS,
+            ATTENTION,
+            NORMS_OF_HEADS,
+            ".mlp.gate.weight E.H, .mlp.experts.gate_up_proj E.H.H, \
+             .mlp.experts.down_proj E.X.H",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Qwen3-Next-tiny-Instruct",
+        has_pieces: false,
+        ty: "F16",
+        files: 2,
+        settings: "architectures=[\"Qwen3NextForCausalLM\"] model_type=\"qwen3_next\" \
+                   num_key_value_heads=2 head_dim=8 full_attention_interval=2 \
+                   linear_conv_kernel_dim=4 linear_num_key_heads=2 linear_num_value_heads=4 \
+                   linear_key_head_dim=4 linear_value_head_dim=6 partial_rotary_factor=0.25 \
+                   decoder_sparse_step=1 mlp_only_layers=[] moe_intermediate_size=8 \
+                   num_experts=3 num_experts_per_tok=2 shared_expert_intermediate_size=12 \
+                   rope_scaling=null tie_word_embeddings=false",
+        tensors: &[
+            ENDS,
+            HEAD,
+            NORMS,
+            EXPERTS,
+            SHARED,
+            "model.layers.0.linear_attn.A_log 4, model.layers.0.linear_attn.dt_bias 4, \
+             model.layers.0.linear_attn.norm.weight 6, \
+             model.layers.0.linear_attn.conv1d.weight 40.1.4, \
+             model.layers.0.linear_attn.in_proj_qkvz.weight 64.H, \
+             model.layers.0.linear_attn.in_proj_ba.weight 8.H, \
+             model.layers.0.linear_attn.out_proj.weight H.24, \
+             model.layers.1.self_attn.q_proj.weight 64.H, \
+             model.layers.1.self_attn.k_proj.weight K.H, \
+             model.layers.1.self_attn.v_proj.weight K.H, \
+             model.layers.1.self_attn.o_proj.weight H.Q, \
+             model.layers.1.self_attn.q_norm.weight P, \
+             model.layers.1.self_attn.k_norm.weight P, \
+             mtp.fc.weight H.32, mtp.norm.weight H, mtp.pre_fc_norm_embedding.weight H, \
+             mtp.pre_fc_norm_hidden.weight H, mtp.layers.0.input_layernorm.weight H, \
+             mtp.layers.0.post_attention_layernorm.weight H, \
+             mtp.layers.0.self_attn.q_proj.weight 64.H, \
+             mtp.layers.0.mlp.gate.weight E.H, \
+             mtp.layers.0.mlp.experts.#.gate_proj.weight X.H, \
+             mtp.layers.0.mlp.experts.#.up_proj.weight X.H, \
+             mtp.layers.0.mlp.experts.#.down_proj.weight H.X",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Qwen3.5-tiny",
+        has_pieces: false,
+        ty: "F16",
+        files: 1,
+        settings: "architectures=[\"Qwen3_5ForConditionalGeneration\"] model_type=\"qwen3_5\" \
+                   vision_config={\"model_type\":\"qwen3_5\"} / model_type=\"qwen3_5_text\" \
+                   num_key_value_heads=2 head_dim=8 full_attention_interval=2 \
+                   layer_types=[\"linear_attention\",\"full_attention\"] \
+                   linear_conv_kernel_dim=4 linear_num_key_heads=2 linear_num_value_heads=6 \
+                   linear_key_head_dim=4 linear_value_head_dim=4 mtp_num_hidden_layers=1 \
+                   rope_parameters={\"rope_type\":\"default\",\"rope_theta\":10000000,\
+                   \"mrope_interleaved\":true,\"mrope_section\":[11,11,10],\
+                   \"partial_rotary_factor\":0.25}",
+        tensors: &[
+            INNER_LANGUAGE,
+            ENDS,
+            NORMS,
+            FEED_FORWARD,
+            LINEAR,
+            "mtp.layers.0.mlp.gate_proj.weight F.H, mtp.layers.0.mlp.up_proj.weight F.H, \
+             mtp.layers.0.mlp.down_proj.weight H.F, /model.visual.blocks.0.norm1.weight 8",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Qwen3.5-MoE-tiny",
+        has_pieces: false,
+        ty: "F16",
+        files: 1,
+        settings: "architectures=[\"Qwen3_5MoeForConditionalGeneration\"] \
+                   model_type=\"qwen3_5_moe\" vision_config={\"model_type\":\"qwen3_5_moe\"} / \
+                   model_type=\"qwen3_5_moe_text\" \
+                   num_key_value_heads=2 head_dim=8 full_attention_interval=2 \
+                   layer_types=[\"linear_attention\",\"full_attention\"] \
+                   linear_conv_kernel_dim=4 linear_num_key_heads=2 linear_num_value_heads=6 \
+                   linear_key_head_dim=4 linear_value_head_dim=4 mtp_num_hidden_layers=1 \
+                   moe_intermediate_size=8 num_experts=3 num_experts_per_tok=2 \
+                   shared_expert_intermediate_size=12 \
+                   rope_parameters={\"rope_type\":\"default\",\"rope_theta\":10000000,\
+                   \"mrope_interleaved\":true,\"mrope_section\":[11,11,10],\
+                   \"partial_rotary_factor\":0.25}",
+        tensors: &[
+            INNER_LANGUAGE,
+            ENDS,
+            NORMS,
+            SHARED,
+            ".mlp.gate.weight E.H, .mlp.experts.gate_up_proj E.H.H, \
+             .mlp.experts.down_proj E.H.X",
+            LINEAR,
+            "mtp.layers.0.mlp.gate.weight E.H, \
+             mtp.layers.0.mlp.experts.#.gate_proj.weight X.H, \
+             mtp.layers.0.mlp.experts.#.up_proj.weight X.H, \
+             mtp.layers.0.mlp.experts.#.down_proj.weight H.X",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "starcoder2-tiny",
+        has_pieces: false,
+        ty: "F32",
+        files: 1,
+        settings: "architectures=[\"Starcoder2ForCausalLM\"] model_type=\"starcoder2\" \
+                   num_key_value_heads=2 norm_epsilon=1e-05 sliding_window=4096 use_bias=true",
+        tensors: &[
+            ENDS,
+            NORMS,
+            ATTENTION,
+            BIASES,
+            "model.norm.bias H, .input_layernorm.bias H, .post_attention_layernorm.bias H, \
+             .self_attn.o_proj.bias H, .mlp.c_fc.weight F.H, .mlp.c_fc.bias F, \
+             .mlp.c_proj.weight H.F, .mlp.c_proj.bias H",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "EXAONE-3.5-tiny-Instruct",
+        has_pieces: false,
+        ty: "F32",
+        files: 1,
+        settings: "architectures=[\"ExaoneForCausalLM\"] model_type=\"exaone\" num_layers=2 \
+                   num_key_value_heads=2 head_dim=4 activation_function=\"silu\" \
+                   layer_norm_epsilon=1e-05 rope_scaling={\"factor\":8.0,\
+                   \"high_freq_factor\":4.0,\"low_freq_factor\":1.0,\
+                   \"original_max_position_embeddings\":8192,\"rope_type\":\"llama3\"}",
+        tensors: &["transformer.wte.weight V.H, transformer.ln_f.weight H, \
+                    transformer.h.@.ln_1.weight H, transformer.h.@.ln_2.weight H, \
+                    transformer.h.@.attn.attention.q_proj.weight Q.H, \
+                    transformer.h.@.attn.attention.k_proj.weight K.H, \
+                    transformer.h.@.attn.attention.v_proj.weight K.H, \
+                    transformer.h.@.attn.attention.out_proj.weight H.Q, \
+                    transformer.h.@.mlp.c_fc_0.weight F.H, transformer.h.@.mlp.c_fc_1.weight F.H, \
+                    transformer.h.@.mlp.c_proj.weight H.F"],
+        readme: "",
+    },
+    Model {
+        name: "EXAONE-4.0-tiny",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Exaone4ForCausalLM\"] model_type=\"exaone4\" \
+                   num_key_value_heads=2 head_dim=4 sliding_window=4096 \
+                   sliding_window_pattern=\"LG\" \
+                   layer_types=[\"sliding_attention\",\"full_attention\"] \
+                   rope_scaling={\"factor\":16.0,\"high_freq_factor\":4.0,\
+                   \"low_freq_factor\":1.0,\"original_max_position_embeddings\":8192,\
+                   \"rope_type\":\"llama3\"}",
+        tensors: &[
+            ENDS,
+            ATTENTION,
+            NORMS_OF_HEADS,
+            FEED_FORWARD,
+            ".post_attention_layernorm.weight H, .post_feedforward_layernorm.weight H",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "ERNIE-4.5-tiny-PT",
+        has_pieces: true,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Ernie4_5ForCausalLM\"] model_type=\"ernie4_5\" \
+                   vocab_size=301 num_key_value_heads=2 head_dim=8 use_bias=false",
+        tensors: &[ENDS, NORMS, ATTENTION, FEED_FORWARD],
+        readme: "",
+    },
+    Model {
+        name: "ERNIE-4.5-MoE-tiny-PT",
+        has_pieces: true,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Ernie4_5_MoeForCausalLM\"] model_type=\"ernie4_5_moe\" \
+                   vocab_size=301 num_key_value_heads=2 use_bias=false \
+                   moe_intermediate_size=8 moe_k=2 moe_num_experts=3 moe_num_shared_experts=2 \
+                   moe_layer_start_index=1 moe_layer_end_index=1 moe_layer_interval=1 \
+                   num_nextn_predict_layers=1",
+        tensors: &[
+            ENDS,
+            NORMS,
+            ATTENTION,
+            "model.layers.0.mlp.gate_proj.weight F.H, model.layers.0.mlp.up_proj.weight F.H, \
+             model.layers.0.mlp.down_proj.weight H.F, model.layers.1.mlp.gate.weight E.H, \
+             model.layers.1.mlp.moe_statics.e_score_correction_bias 1.E, \
+             model.layers.1.mlp.experts.#.gate_proj.weight X.H, \
+             model.layers.1.mlp.experts.#.up_proj.weight X.H, \
+             model.layers.1.mlp.experts.#.down_proj.weight H.X, \
+             model.layers.1.mlp.shared_experts.gate_proj.weight 16.H, \
+             model.layers.1.mlp.shared_experts.up_proj.weight 16.H, \
+             model.layers.1.mlp.shared_experts.down_proj.weight H.16, \
+             model.mtp_emb_norm.0.weight H, model.mtp_linear_proj.0.weight H.32",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Hunyuan-tiny-Instruct",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"HunYuanDenseV1ForCausalLM\"] \
+                   model_type=\"hunyuan_v1_dense\" num_key_value_heads=2 head_dim=8 \
+                   max_position_embeddings=262144 rope_scaling={\"alpha\":1000.0,\
+                   \"beta_fast\":32,\"beta_slow\":1,\"factor\":1.0,\"mscale\":1.0,\
+                   \"mscale_all_dim\":1.0,\"type\":\"dynamic\"}",
+        tensors: &[
+            ENDS,
+            NORMS,
+            ATTENTION,
+            FEED_FORWARD,
+            ".self_attn.query_layernorm.weight P, .self_attn.key_layernorm.weight P",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "command-r-tiny",
+        has_pieces: false,
+        ty: "F16",
+        files: 1,
+        settings: "architectures=[\"CohereForCausalLM\"] model_type=\"cohere\" \
+                   num_key_value_heads=4 layer_norm_eps=1e-05 logit_scale=0.0625",
+        tensors: &[ENDS, ATTENTION, FEED_FORWARD, ".input_layernorm.weight H"],
+        readme: "",
+    },
+    Model {
+        name: "command-r7b-tiny",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Cohere2ForCausalLM\"] model_type=\"cohere2\" \
+                   num_key_value_heads=2 head_dim=8 layer_norm_eps=1e-05 logit_scale=0.25 \
+                   rotary_pct=1.0 sliding_window=4096 sliding_window_pattern=2 \
+                   layer_types=[\"sliding_attention\",\"full_attention\"]",
+        tensors: &[ENDS, ATTENTION, FEED_FORWARD, ".input_layernorm.weight H"],
+        readme: "",
+    },
+    Model {
+        name: "GLM-4-tiny-0414",
+        has_pieces: false,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"Glm4ForCausalLM\"] model_type=\"glm4\" \
+                   num_key_value_heads=2 head_dim=4 partial_rotary_factor=0.5 \
+                   attention_bias=true tie_word_embeddings=false",
+        tensors: &[
+            ENDS,
+            HEAD,
+            NORMS,
+            ATTENTION,
+            BIASES,
+            ".post_self_attn_layernorm.weight H, .post_mlp_layernorm.weight H, \
+             .mlp.gate_up_proj.weight D.H, .mlp.down_proj.weight H.F",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "MiniCPM4-tiny",
+        has_pieces: true,
+        ty: "BF16",
+        files: 1,
+        settings: "architectures=[\"MiniCPMForCausalLM\"] vocab_size=304 \
+                   num_key_value_heads=2 scale_emb=12 dim_model_base=256 scale_depth=1.4 \
+                   bos_token_id=1 eos_token_id=[2,300] \
+                   rope_scaling={\"rope_type\":\"longrope\",\"long_factor\":[1.0004,1.0668],\
+                   \"short_factor\":[1.0,1.5],\"original_max_position_embeddings\":2048}",
+        tensors: &[ENDS, NORMS, ATTENTION, FEED_FORWARD],
+        readme: "",
+    },
+    Model {
+        name: "mamba-tiny-hf",
+        has_pieces: false,
+        ty: "F16",
+        files: 1,
+        settings: "architectures=[\"MambaForCausalLM\"] model_type=\"mamba\" \
+                   vocab_size=49149 intermediate_size=32 conv_kernel=4 expand=2 state_size=4 \
+                   time_step_rank=2 layer_norm_epsilon=1e-05",
+        tensors: &[
+            "backbone.embeddings.weight 49152.H, backbone.norm_f.weight H, \
+                    backbone.layers.@.norm.weight H, backbone.layers.@.mixer.A_log 32.4, \
+                    backbone.layers.@.mixer.D 32, backbone.layers.@.mixer.conv1d.bias 32, \
+                    backbone.layers.@.mixer.conv1d.weight 32.1.4, \
+                    backbone.layers.@.mixer.dt_proj.bias 32, \
+                    backbone.layers.@.mixer.dt_proj.weight 32.2, \
+                    backbone.layers.@.mixer.in_proj.weight 64.H, \
+                    backbone.layers.@.mixer.out_proj.weight H.32, \
+                    backbone.layers.@.mixer.x_proj.weight 10.32",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "mamba2-tiny",
+        has_pieces: false,
+        ty: "F16",
+        files: 1,
+        settings: "architectures=[\"Mamba2ForCausalLM\"] model_type=\"mamba2\" \
+                   intermediate_size=32 conv_kernel=4 expand=2 head_dim=8 num_heads=4 \
+                   n_groups=2 state_size=4 time_step_limit=[0.0,Infinity] \
+                   layer_norm_epsilon=1e-05 tie_word_embeddings=false",
+        tensors: &[
+            HEAD,
+            "backbone.embeddings.weight V.H, backbone.norm_f.weight H, \
+             backbone.layers.@.norm.weight H, backbone.layers.@.mixer.A_log 4, \
+             backbone.layers.@.mixer.D 4, backbone.layers.@.mixer.conv1d.bias D, \
+             backbone.layers.@.mixer.conv1d.weight D.1.4, backbone.layers.@.mixer.dt_bias 4, \
+             backbone.layers.@.mixer.in_proj.weight 84.H, backbone.layers.@.mixer.norm.weight 32, \
+             backbone.layers.@.mixer.out_proj.weight H.32",
+        ],
+        readme: "",
+    },
+    Model {
+        name: "Falcon-H1-tiny-Instruct",
+        has_pieces: false,
+        ty: "F16",
+        files: 1,
+        settings: "architectures=[\"FalconH1ForCausalLM\"] model_type=\"falcon_h1\" \
+                   num_key_value_heads=2 head_dim=4 mamba_d_conv=4 mamba_d_head=8 \
+                   mamba_d_ssm=32 mamba_d_state=4 mamba_expand=2 mamba_n_groups=1 \
+                   mamba_n_heads=4 mamba_rms_norm=false attention_in_multiplier=1.0 \
+                   attention_out_multiplier=0.9375 embedding_multiplier=5.656854249492381 \
+                   key_multiplier=0.390625 lm_head_multiplier=0.0390625 \
+                   mlp_multipliers=[0.8838834764831844,0.5859375] ssm_in_multiplier=1.25 \
+                   ssm_multipliers=[0.35,0.25,0.36,0.5,0.37] \
+                   ssm_out_multiplier=0.23570226039551587 tie_word_embeddings=false",
+        tensors: &[
+            "model.embed_tokens.weight V.H, model.final_layernorm.weight H",
+            HEAD,
+            ATTENTION,
+            ".input_layernorm.weight H, .pre_ff_layernorm.weight H, \
+             .feed_forward.gate_proj.weight F.H, .feed_forward.up_proj.weight F.H, \
+             .feed_forward.down_proj.weight H.F, .mamba.A_log 4, .mamba.D 4, \
+             .mamba.conv1d.bias 40, .mamba.conv1d.weight 40.1.4, .mamba.dt_bias 4, \
+             .mamba.in_proj.weight 76.H, .mamba.out_proj.weight H.32",
+        ],
+        readme: "",
+    },
 ];
 
 /// The types that the models are converted to. All of them are only tried with the
@@ -485,21 +1057,27 @@ fn object(members: &[(&str, &str)]) -> String {
 
 impl Model {
     fn config(&self) -> String {
-        let settings = [settings_in(USUAL), settings_in(self.settings)].concat();
         // A larger model has the settings of its part for text in one of its own.
-        match self.settings.contains("text_config") {
-            true => {
-                let mut outer = settings_in(self.settings);
-                outer.push(("tie_word_embeddings", "true"));
-                object(&outer)
-            }
-            false => object(&settings),
+        let (outer, inner) = match self.settings.split_once(" / ") {
+            Some((outer, inner)) => (Some(outer), inner),
+            None if self.settings.contains("text_config") => (Some(self.settings), ""),
+            None => (None, self.settings),
+        };
+        let inner = object(&[settings_in(USUAL), settings_in(inner)].concat());
+        let Some(outer) = outer else {
+            return inner;
+        };
+        let mut outer = settings_in(outer);
+        if !self.settings.contains("text_config") {
+            outer.push(("text_config", &inner));
         }
+        outer.push(("tie_word_embeddings", "true"));
+        object(&outer)
     }
 
     /// A number among the settings, also of the part for text.
     fn setting(&self, key: &str) -> Option<usize> {
-        let config = Json::parse(&self.config()).unwrap();
+        let config = Json::parse(&without_infinities(&self.config())).unwrap();
         let text = config.get("text_config").unwrap_or(&config);
         text.get(key).and_then(Json::as_usize)
     }
@@ -524,27 +1102,30 @@ impl Model {
     }
 
     /// Its tensors with their shapes.
+    ///
+    /// The lists have names and shapes. The letters of a shape are sizes, see
+    /// [`Model::size`], and `-` is a single number. A name with an `@` is there in each
+    /// layer, and one with a `#` for each expert. One that starts with a dot belongs to
+    /// the usual layers. A list with an equals sign is what the names begin with in place
+    /// of `model.`, but for those after a slash.
     fn tensors(&self) -> Vec<(String, Vec<usize>)> {
         let mut tensors = Vec::new();
         let layers = self.setting("num_hidden_layers").unwrap();
-        let prefix = match self.tensors[0] == LANGUAGE {
-            true => LANGUAGE,
-            false => "",
-        };
-        let lists = self.tensors.iter().filter(|list| **list != LANGUAGE);
+        let start = self.tensors[0].strip_prefix('=').unwrap_or("model.");
+        let lists = self.tensors.iter().filter(|list| !list.starts_with('='));
         for tensor in lists.flat_map(|list| list.split(", ")) {
             let (name, shape) = tensor.split_once(' ').unwrap();
-            let shape: Vec<usize> = shape.split('.').map(|letter| self.size(letter)).collect();
-            let names: Vec<String> = match name.strip_prefix('.') {
-                Some(name) => (0..layers)
-                    .map(|layer| format!("{prefix}model.layers.{layer}.{name}"))
-                    .collect(),
-                None if name.starts_with("model.") => vec![format!("{prefix}{name}")],
-                None => vec![name.to_string()],
+            let letters = shape.split('.').filter(|letter| *letter != "-");
+            let shape: Vec<usize> = letters.map(|letter| self.size(letter)).collect();
+            let name = match (name.split_at(1), name.strip_prefix("model.")) {
+                ((".", name), _) => format!("{start}layers.@.{name}"),
+                (("/", name), _) => name.to_string(),
+                (_, Some(name)) => format!("{start}{name}"),
+                _ => name.to_string(),
             };
-            for name in names {
-                let experts = if name.contains('#') { 3 } else { 1 };
-                for expert in 0..experts {
+            for layer in 0..if name.contains('@') { layers } else { 1 } {
+                let name = name.replace('@', &layer.to_string());
+                for expert in 0..if name.contains('#') { 3 } else { 1 } {
                     tensors.push((name.replace('#', &expert.to_string()), shape.clone()));
                 }
             }
@@ -575,17 +1156,24 @@ impl Model {
                 std::fs::remove_file(folder.join("added_tokens.json")).unwrap();
             }
         } else {
+            // The files of a GLM-4 need a token with this name.
+            let named = |text: &str| match self.name.starts_with("GLM-4") {
+                true => text.replace("<|im_start|>", "<|user|>"),
+                false => text.to_string(),
+            };
             write(
                 "tokenizer.json",
-                include_str!("../../tests/golden/convert-bpe.json"),
+                &named(include_str!("../../tests/golden/convert-bpe.json")),
             );
             write(
                 "tokenizer_config.json",
-                r#"{"add_prefix_space": false, "bos_token": "<|im_start|>",
+                &named(
+                    r#"{"add_prefix_space": false, "bos_token": "<|im_start|>",
                     "eos_token": "<|im_end|>", "pad_token": "<|im_end|>",
                     "clean_up_tokenization_spaces": false, "tokenizer_class": "GPT2Tokenizer",
                     "chat_template": [{"name": "default", "template": "{{ messages }}"},
                         {"name": "tool_use", "template": "{{ tools }}"}]}"#,
+                ),
             );
         }
         self.write_weights(folder);
@@ -740,11 +1328,19 @@ fn files_are_those_of_llama_cpp() {
 /// the other.
 #[test]
 fn one_step_is_as_good_as_two() {
+    for name in [
+        "Qwen1.5-MoE-tiny-Chat",
+        "Qwen3.5-MoE-tiny",
+        "granite-9.0-h-tiny",
+    ] {
+        let model = MODELS.iter().find(|model| model.name == name);
+        steps_make_no_difference(model.unwrap());
+    }
+}
+
+fn steps_make_no_difference(model: &Model) {
     let folder = folder("one-step");
-    let model = MODELS
-        .iter()
-        .find(|model| model.name == "Qwen1.5-MoE-tiny-Chat");
-    model.unwrap().write(&folder);
+    model.write(&folder);
     let pool = ThreadPool::new(2);
     let first = Gguf::from_bytes(converted(&folder, "auto")).unwrap();
     for mix in [Mix::Q4KM, Mix::Q8_0, Mix::F16] {
@@ -762,7 +1358,7 @@ fn one_step_is_as_good_as_two() {
         let mut one = Vec::new();
         let plan = model.plan(&file, &options).unwrap();
         plan.write_to(&mut one, &pool, &mut |_| {}).unwrap();
-        assert!(one == two, "{mix:?}");
+        assert!(one == two, "{} {mix:?}", folder.display());
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
