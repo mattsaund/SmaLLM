@@ -5,7 +5,7 @@
 //! take whatever there is. The kernels for blocks of weights know how many
 //! elements they need, 16 or 32, so each is built three times, for registers
 //! of 128, 256 and 512 bits and more, with those elements in as few
-//! registers as hold them (see [`block_kernels`]).
+//! registers as hold them (see `block_kernels`).
 //!
 //! Rust has no intrinsics for these instructions yet, so every kernel is
 //! inline assembly. The assembler learns the extension inside of each block
@@ -77,7 +77,7 @@ macro_rules! fold {
 }
 
 /// `v8 = exp(v8)`, in four registers each: [`scalar::exp_approx`], step by
-/// step. It uses `v12` to `v23`, and [`with_exp`] gives it its constants.
+/// step. It uses `v12` to `v23`, and `with_exp` gives it its constants.
 macro_rules! exp {
     () => {
         "vfmax.vf v8, v8, {lowest}
@@ -1387,7 +1387,7 @@ unsafe fn mul_f8(a: FloatRows, x: Vectors, n: usize, out: *mut f32, out_stride: 
     unsafe { scalar::mul_each(row_f8, a, x, n, out, out_stride) }
 }
 
-/// See [`Widen`](super::Widen): half floats.
+/// See [`Widen`]: half floats.
 unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
     if !has_half() || row as usize % 2 != 0 || n == 0 {
         // SAFETY: forwarded contract.
@@ -1416,7 +1416,7 @@ unsafe fn widen_f16(row: *const u8, out: *mut f32, n: usize) {
     }
 }
 
-/// See [`Widen`](super::Widen): blocks of a scale and 32 signed bytes, whose
+/// See [`Widen`]: blocks of a scale and 32 signed bytes, whose
 /// floats fill eight registers of any size.
 unsafe fn widen_q8(row: *const u8, out: *mut f32, n: usize) {
     for block in 0..n / 32 {
@@ -1440,7 +1440,7 @@ unsafe fn widen_q8(row: *const u8, out: *mut f32, n: usize) {
     }
 }
 
-/// See [`Widen`](super::Widen): brain floats.
+/// See [`Widen`]: brain floats.
 unsafe fn widen_bf16(row: *const u8, out: *mut f32, n: usize) {
     if row as usize % 2 != 0 || n == 0 {
         // SAFETY: forwarded contract.
@@ -1894,7 +1894,7 @@ unsafe fn interleave(rows: &[Group; 8], cols: usize, out: *mut i8, stride: usize
 }
 
 /// The dot product of a row and activations for formats without a kernel of
-/// their own: [`scalar`]'s, with the integers multiplied here.
+/// their own: [`mod@scalar`]'s, with the integers multiplied here.
 unsafe fn row_decoded(
     ty: TensorType,
     decode: quant::Decoder,
@@ -2947,7 +2947,7 @@ macro_rules! block_kernels {
     };
 }
 
-/// A run of 32 weights of Q6_K in [`block_kernels`]: `v24` has their low
+/// A run of 32 weights of Q6_K in `block_kernels`: `v24` has their low
 /// nibbles, and bits 4 and 5 of `v26` the two above. They are multiplied by
 /// their activations and by the scales of their two halves, and added to the
 /// sum in `v16`.
@@ -2976,7 +2976,7 @@ macro_rules! take_run {
     };
 }
 
-/// The levels of the 16 weights of NVFP4 at `{w}` in [`block_kernels`], from
+/// The levels of the 16 weights of NVFP4 at `{w}` in `block_kernels`, from
 /// the table in `v6` to `v4`: the low nibbles of eight bytes, then the high
 /// ones. Moves on to the next eight bytes.
 macro_rules! take_levels {
@@ -2998,7 +2998,7 @@ macro_rules! take_levels {
     };
 }
 
-/// The values of 2 bits of the bytes at `{w}` in [`block_kernels`], a byte of
+/// The values of 2 bits of the bytes at `{w}` in `block_kernels`, a byte of
 /// `v4` for each. A byte becomes a word, and copies of it that are shifted by
 /// 6, 12 and 18 bits put its values at the start of the word's four bytes.
 macro_rules! spread_pairs {

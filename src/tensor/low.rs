@@ -59,7 +59,7 @@ pub const fn zero(format: u8) -> i32 {
 pub(crate) struct Tables {
     /// The eight weights of each grid code: magnitudes for IQ2. IQ1 has every code twice,
     /// with weights one more than the grid's and with weights one less, because a stored bit
-    /// says which of the two a group has. They have [`zero`] added on x86, which multiplies
+    /// says which of the two a group has. They have `zero` added on x86, which multiplies
     /// unsigned numbers.
     pub grid: *const u64,
     /// The eight signs that seven stored bits stand for, as [`SIGN`] has
