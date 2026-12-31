@@ -172,7 +172,20 @@ fn a_job_gets_on_within_a_prompt() {
 
     // Each run ends as soon as it has saved something. A request that gets
     // nowhere is given up after three of them, so each has to get on.
-    let size = |name: &str| std::fs::metadata(folder.path(name)).map_or(0, |of| of.len());
+    //
+    // Only what is whole of a context is something to go on from. A save writes the
+    // length of its part last, which stands before the part.
+    let size = |name: &str| {
+        let bytes = std::fs::read(folder.path(name)).unwrap_or_default();
+        let mut end = 16;
+        while let Some(length) = bytes.get(end..end + 8) {
+            match u64::from_le_bytes(length.try_into().unwrap()) {
+                0 => break,
+                length => end += 8 + length as usize,
+            }
+        }
+        if end > 16 { end } else { 0 }
+    };
     let sizes = || [0, 1].map(|number| size(&format!("broken.jsonl.context-{number}")));
     let (mut kills, mut most) = (0, 0);
     // Requests that were begun. The first run of each saves only that.

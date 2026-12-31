@@ -63,6 +63,15 @@ impl Contexts {
         is_needed.then(|| Kept::new(path, key, keeping.clone()))
     }
 
+    /// How much of the context of request `number` is on the drive. See
+    /// [`Kept::whole_bytes`].
+    pub fn size(&self, number: usize) -> u64 {
+        match &self.keeping {
+            Some(_) => Kept::whole_bytes(&self.path(number)),
+            None => 0,
+        }
+    }
+
     /// Deletes that of request `number`, if there is one.
     pub fn delete(&self, number: usize) {
         let _ = std::fs::remove_file(self.path(number));

@@ -6,14 +6,14 @@
 //! | Entry                                            | What it says                             |
 //! |--------------------------------------------------|------------------------------------------|
 //! | `{"job": J, "time": T}`                          | The first two lines, both the same: which job this is, and when it began. With `"checks": true` only what was checked counts. |
-//! | `{"begun": N}`                                   | Work on request N begins.                |
+//! | `{"begun": N, "kept": B}`                        | Work on request N begins, with B bytes of its context. Without them there is none. |
 //! | `{"request": N, "answer": A, "from": F, "tokens": [...]}` | The tokens of answer A from place F on. |
 //! | `{"context": N}`                                 | More of the context of request N was saved (`contexts.rs`). |
 //! | `{"result": N, "line": L}`                       | The result of request N, which waits for those before it. |
 //! | `{"done": N, "crc": C, "bytes": B}`              | The result of request N went into the file. This is the checksum of its line there. |
 //! | `{"whole": true}`                                | The model was whole in memory after all that stands above was made. |
 //! | `{"stopped": S}`                                 | The program ended as it was asked to, with status S. |
-//! | `{"tried": N, "times": K}`                       | Request N was begun K times in a row and got nowhere. |
+//! | `{"tried": N, "times": K, "kept": B}`            | Request N was begun K times in a row and got nowhere, the last time with B bytes. |
 //!
 //! Requests are counted from zero. A break leaves the last lines torn or
 //! missing, and a bit may flip in any of them. A line that is not whole says
@@ -43,6 +43,9 @@ pub struct Past {
     /// How many times in a row it was begun, and the program ended before it
     /// got any further.
     pub tries: usize,
+    /// How large its context was when it was last begun. A run may end before it can
+    /// say that it has saved more, and then the drive has another size.
+    pub kept: u64,
     /// The tokens of each of its answers.
     pub answers: Vec<Vec<u32>>,
     /// Its result, if it has one.
@@ -154,12 +157,16 @@ fn read(text: &[u8]) -> Option<Notes> {
                 done.insert(request, Sum { crc, bytes });
             }
         } else if let Some(request) = of("begun") {
-            pasts.entry(request).or_default().tries += 1;
+            let past = pasts.entry(request).or_default();
+            past.tries += 1;
+            past.kept = of("kept").unwrap_or(0) as u64;
             begun.push(request);
         } else if let Some(request) = of("context") {
             pasts.entry(request).or_default().tries = 0;
         } else if let (Some(request), Some(times)) = (of("tried"), of("times")) {
-            pasts.entry(request).or_default().tries = times;
+            let past = pasts.entry(request).or_default();
+            past.tries = times;
+            past.kept = of("kept").unwrap_or(0) as u64;
         } else if let (Some(request), Some(answer), Some(from)) =
             (of("request"), of("answer"), of("from"))
         {
@@ -233,7 +240,8 @@ impl Journal {
                 }
                 if past.tries > 0 {
                     let tried = [("tried", number(request)), ("times", number(past.tries))];
-                    out.write_all(line(&Json::object(tried)).as_bytes())?;
+                    let entry = Json::object(tried.into_iter().chain(kept(past.kept)));
+                    out.write_all(line(&entry).as_bytes())?;
                 }
             }
             if head.checks {
@@ -269,9 +277,10 @@ impl Journal {
         Ok(())
     }
 
-    /// Says that work on `request` begins.
-    pub fn begun(&mut self, request: usize) -> io::Result<()> {
-        self.add(&Json::object([("begun", number(request))]))
+    /// Says that work on `request` begins, whose context has `bytes`.
+    pub fn begun(&mut self, request: usize, bytes: u64) -> io::Result<()> {
+        let begun = [("begun", number(request))];
+        self.add(&Json::object(begun.into_iter().chain(kept(bytes))))
     }
 
     /// Says that `written` are the tokens of `answer` to `request` from place
@@ -339,6 +348,11 @@ fn in_file(request: usize, sum: Sum) -> Json {
     ])
 }
 
+/// The size of a context in an entry, if there is one.
+fn kept(bytes: u64) -> Option<(&'static str, Json)> {
+    (bytes > 0).then_some(("kept", Json::Number(bytes as f64)))
+}
+
 fn waiting(request: usize, result: &str) -> Json {
     Json::object([("result", number(request)), ("line", Json::string(result))])
 }
@@ -361,8 +375,8 @@ mod tests {
         let sums = [Sum::of(b"one\n"), Sum::of(b"another\n")];
         let mut journal = Journal::write(&path, &head, &sums[..1], &BTreeMap::new()).unwrap();
         journal.done(1, sums[1]).unwrap();
-        journal.begun(3).unwrap();
-        journal.begun(4).unwrap();
+        journal.begun(3, 0).unwrap();
+        journal.begun(4, 700).unwrap();
         journal.wrote(3, 1, 0, &[7, 8, 9]).unwrap();
         journal.wrote(3, 1, 2, &[5]).unwrap();
         journal.result(5, "{\"id\":\"\u{e9}\\n\"}").unwrap();
@@ -374,6 +388,7 @@ mod tests {
         let answers = vec![Vec::new(), vec![7, 8, 5]];
         assert_eq!(pasts[&3].answers, answers);
         assert_eq!((pasts[&3].tries, pasts[&4].tries), (0, 1));
+        assert_eq!((pasts[&3].kept, pasts[&4].kept), (0, 700));
         let result = pasts[&5].result.as_deref();
         assert_eq!(result, Some("{\"id\":\"\u{e9}\\n\"}"));
 
@@ -382,17 +397,17 @@ mod tests {
         let mut journal = Journal::write(&path, &head, &sums, &pasts).unwrap();
         let read_pasts = || Journal::past(&path).unwrap().unwrap().pasts;
         assert_eq!(read_pasts(), pasts);
-        journal.begun(4).unwrap();
+        journal.begun(4, 700).unwrap();
         assert_eq!(read_pasts()[&4].tries, 2);
         journal.stopped(143).unwrap();
         assert_eq!(read_pasts(), pasts);
         // Nor does one that has saved its context.
-        journal.begun(4).unwrap();
-        journal.begun(6).unwrap();
+        journal.begun(4, 700).unwrap();
+        journal.begun(6, 0).unwrap();
         journal.kept(4).unwrap();
         assert_eq!([4, 6].map(|request| read_pasts()[&request].tries), [0, 1]);
         let mut journal = Journal::write(&path, &head, &sums, &pasts).unwrap();
-        journal.begun(4).unwrap();
+        journal.begun(4, 700).unwrap();
         journal.stopped(143).unwrap();
         assert_eq!(read_pasts(), pasts);
 
@@ -439,7 +454,7 @@ mod tests {
         let mut journal = Journal::write(&path, &head, &sums, &pasts).unwrap();
         assert_eq!(read_pasts(), pasts);
         assert!(!journal.is_doubtful());
-        journal.begun(4).unwrap();
+        journal.begun(4, 700).unwrap();
         assert!(!journal.is_doubtful());
         assert_eq!(read_pasts()[&4].tries, 2);
         journal.wrote(4, 0, 0, &[1, 2]).unwrap();

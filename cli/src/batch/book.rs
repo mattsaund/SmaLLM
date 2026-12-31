@@ -45,6 +45,8 @@ struct AtWork {
     job: Arc<InJob>,
     /// How many times in a row it had got nowhere before.
     tries: usize,
+    /// How large its context was when it was begun.
+    kept: u64,
 }
 
 /// A result as a line of the file, its end included, and the checksum that it
@@ -172,6 +174,13 @@ impl Book {
             pasts.entry(number).or_default().result = Some(result);
         }
         pasts.retain(|&number, _| number >= done.len());
+        let contexts = Contexts::of(plan);
+        for (&number, past) in &mut pasts {
+            // The last run may have ended between saving a context and saying so.
+            if past.tries > 0 && past.kept != contexts.size(number) {
+                past.tries = 0;
+            }
+        }
         // Results that come after a damaged one are in the journal before they
         // go from the file. What a break left torn goes as well.
         let journal = Journal::write(&journal_path, &head, &done, &pasts).map_err(journal_error)?;
@@ -203,7 +212,7 @@ impl Book {
             waiting,
             at_work: Vec::new(),
             pasts,
-            contexts: Contexts::of(plan),
+            contexts,
             spent: Vec::new(),
             guard: None,
         };
@@ -276,14 +285,16 @@ impl Book {
     pub fn begin(&mut self, number: usize, seed: u64) -> io::Result<Arc<InJob>> {
         let past = self.pasts.remove(&number);
         let context = self.contexts.of_request(number, seed, past.is_some());
+        let kept = self.contexts.size(number);
         let past = past.unwrap_or_default();
         let label = format!("request {}", number + 1);
         let job = Arc::new(InJob::new(label, seed, past.answers, context));
-        self.journal.begun(number)?;
+        self.journal.begun(number, kept)?;
         self.at_work.push(AtWork {
             number,
             job: Arc::clone(&job),
             tries: past.tries,
+            kept,
         });
         Ok(job)
     }
@@ -432,6 +443,7 @@ impl Book {
             });
             let past = Past {
                 tries: work.tries,
+                kept: work.kept,
                 answers: answers.collect(),
                 result: None,
             };
@@ -440,7 +452,7 @@ impl Book {
         self.check_model()?;
         self.journal = Journal::write(&self.journal_path, &self.head, &self.done, &pasts)?;
         for work in &self.at_work {
-            self.journal.begun(work.number)?;
+            self.journal.begun(work.number, work.kept)?;
         }
         Ok(())
     }

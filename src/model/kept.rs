@@ -140,6 +140,21 @@ impl Kept {
         &self.path
     }
 
+    /// How many bytes of the context at `path` are in parts that were written to
+    /// their end, or zero without any. After a save it is another number, and a part
+    /// that was broken off changes nothing.
+    pub fn whole_bytes(path: &Path) -> u64 {
+        let Ok(file) = File::open(path) else {
+            return 0;
+        };
+        let len = file.metadata().map_or(0, |of| of.len());
+        let mut end = HEADER;
+        while let Some(length) = length_at(&file, end, len) {
+            end += WORD + length;
+        }
+        if end > HEADER { end } else { 0 }
+    }
+
     /// Whether something was saved since the last call.
     pub fn take_news(&self) -> bool {
         self.news.swap(false, Ordering::Relaxed)
