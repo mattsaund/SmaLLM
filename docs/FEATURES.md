@@ -465,6 +465,27 @@ Omni takes questions by voice, with a sound in the place of the `instructions`.
 What a request says is read as text. The name of a control token in it, such as
 `<|im_end|>`, does not end a message.
 
+**Converting a model.** Most models are published as a folder in the form of Hugging
+Face's library, with `.safetensors` files, `config.json` and the vocabulary. `smallm
+convert` makes a GGUF file of one:
+
+```sh
+smallm convert Qwen3-0.6B                             # writes Qwen3-0.6B/Qwen3-0.6B-BF16.gguf
+smallm convert Qwen3-0.6B small.gguf Q4_K_M           # quantized in the same step
+smallm convert Qwen3-0.6B --dry-run                   # what the file would have in it
+```
+
+It is the file that llama.cpp's `convert_hf_to_gguf.py` writes, to the byte, and it needs
+no Python and no PyTorch. Weights go through in pieces, so a small board can do it: on a
+Raspberry Pi 5, Qwen3 0.6B takes 2.0 seconds and 94 MB of memory, where the Python script
+takes 16.2 seconds and 1.5 GB. As a Q4_K_M it takes 17 seconds. These families can be
+converted: Llama, Mistral, Mixtral and Ministral 3, Qwen 1.5, 2 and 3 with their mixtures
+of experts, Gemma 1 to 3, Phi 2 to 4, SmolLM 1 to 3, Granite 3, OLMo 1 to 3 and OLMoE,
+LFM2, Arcee and Seed-OSS, and models that were trained further from one of them. The part
+of Gemma 3 and Ministral 3 that sees is left out. A vocabulary that nobody has a name for
+is recognized by the expressions in its `tokenizer.json`, and `--pre` names its kind
+where that is not enough.
+
 **Making a model smaller.** `smallm quantize` writes a model with fewer bits for
 each weight, from one with 16 or 32:
 

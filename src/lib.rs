@@ -33,6 +33,8 @@
 //! | [`evaluate`]  | Perplexity, KL divergence, and tests with questions.     |
 //! | [`speech`]    | Text to speech: OuteTTS, and models with synthesizers.   |
 //! | [`request`]   | Requests as JSON, in the form of OpenAI's API.           |
+//! | [`sha256`]    | The checksum that downloads and vocabularies have.       |
+//! | [`convert`]   | Makes GGUF files of the models of Hugging Face.          |
 //!
 //! # Example
 //!
@@ -57,6 +59,7 @@ compile_error!("SmaLLM runs on little-endian machines only, like the GGUF files 
 
 pub mod audio;
 pub(crate) mod checksum;
+pub mod convert;
 pub mod decide;
 pub mod diffuse;
 pub mod evaluate;
@@ -72,6 +75,7 @@ pub mod pulse;
 pub mod quantize;
 pub mod request;
 pub mod sampler;
+pub mod sha256;
 pub mod speech;
 pub mod tensor;
 pub mod threads;

@@ -98,6 +98,7 @@ name is enough when it singles one out.
 | `info <model>` | Shows what a model is: size, layers, weight format, chat format |
 | `bench <model>` | Measures speed on this machine. `--profile` shows where the time goes |
 | `devices` | Lists the GPUs that models can run on |
+| `convert <folder>` | Makes a GGUF file of a model as Hugging Face has them, the same file as llama.cpp's converter without Python. `convert <folder> Q4_K_M` quantizes it as well |
 | `quantize <model> <type>` | Writes a model with fewer bits for each weight, such as `Q4_K_M`, with the options of `llama-quantize` and the same files |
 | `imatrix <model> -f <file>` | Finds out which weights matter most by running the model over a text, for `quantize --imatrix` |
 | `perplexity <model> -f <file>` | Measures how well a model predicts a text, or how many questions it answers right |

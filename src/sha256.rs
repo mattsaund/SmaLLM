@@ -1,8 +1,11 @@
-//! SHA-256, to check that a download arrived intact.
+//! SHA-256, to check that a download arrived intact, and to recognize vocabularies.
 //!
 //! Hugging Face publishes the SHA-256 of every large file. The downloader
 //! hashes the bytes as they arrive and compares the result with it, so a
 //! corrupted or cut-short model is caught before it is ever loaded.
+//!
+//! llama.cpp's converter knows the vocabularies of models by the SHA-256 of what they
+//! make of one text. `convert` finds them in the same way.
 //!
 //! This is the algorithm of FIPS 180-4, written plainly. It hashes several
 //! hundred megabytes a second, faster than most connections deliver.
@@ -35,6 +38,12 @@ pub struct Sha256 {
     pending_len: usize,
     /// Total bytes hashed.
     length: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Sha256 {
+        Sha256::new()
+    }
 }
 
 impl Sha256 {

@@ -344,7 +344,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Tells a program that hangs from one that takes long | Yes (`/health`, systemd's messages, `--stall-limit`) | `/health` says that it runs | No |
 | Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
 | Quantize | Yes, to all 36 types, and it measures the importance of weights. The files are the same as llama.cpp's | Yes | Quantize on create |
-| Convert from other formats | No | Yes | Yes |
+| Convert from other formats | Hugging Face's, for 24 families of language models (`smallm convert`). The files are the same as llama.cpp's | Hugging Face's, for nearly every family that it runs, their encoders and LoRA adapters | Yes |
 | Perplexity and evaluation | Perplexity, KL divergence, HellaSwag, WinoGrande, multiple choice | The same | No |
 | Benchmark | `bench`, with a per-stage profile | `llama-bench` | Timings only |
 | C API | Yes, with images and sounds from files or memory | Yes, with libmtmd for media | No, HTTP only |
@@ -387,7 +387,7 @@ embeddings and reranking, reasoning output, and full-context handling.
 3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried,
    but for the Raspberry Pi 5's, which computes right but far slower than the
    board's CPU, as llama.cpp's Vulkan build does.
-4. Converting models from other formats.
+4. Converting models of rarer families, encoders and adapters from Hugging Face's format.
 5. Generation on GPUs with LFM3, the two smaller mixtures of experts and
    Gemma 4, 2 to 10 percent behind CUDA on an RTX 5060 Ti, and the prompts of
    gpt-oss (33 percent), Mamba 2 130M (12), LFM2 8B A1B (8) and Gemma 4 (4).

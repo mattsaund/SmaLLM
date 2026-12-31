@@ -58,12 +58,13 @@ impl Json {
         Ok((value, parser.pos))
     }
 
-    /// The member `key` of an object.
+    /// The member `key` of an object. The last one counts if there are several, as
+    /// everywhere else.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Object(members) => members
                 .iter()
-                .find(|(name, _)| name == key)
+                .rfind(|(name, _)| name == key)
                 .map(|(_, value)| value),
             _ => None,
         }

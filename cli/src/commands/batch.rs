@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smallm::gguf::open_files;
 use smallm::pulse::{self, Pulse};
+use smallm::sha256::Sha256;
 
 use super::embed::POOLING;
 use super::sound::MMPROJ;
@@ -20,7 +21,6 @@ use crate::batch::request::{Line, Wanted, digest};
 use crate::batch::{self, Job, Plan, reply};
 use crate::failure::{AGAIN, Failure};
 use crate::server::http::{InJob, Request};
-use crate::sha256::Sha256;
 use crate::watch::{Kind, STALL_LIMIT, WATCH, stall_limit};
 use crate::weights::{CHECK_WEIGHTS, Weights};
 use crate::{models, term};

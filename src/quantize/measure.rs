@@ -18,7 +18,7 @@ use super::importance::{Contents, name_of};
 use crate::error::{Error, Result};
 use crate::evaluate::as_a_text;
 use crate::files;
-use crate::gguf::{Array, Header, Value, strings};
+use crate::gguf::{Array, Header, Value, ValueType, strings};
 use crate::model::{Session, Sums};
 use crate::tensor::TensorType;
 
@@ -264,7 +264,7 @@ impl Measure {
         let datasets = strings(&self.datasets);
         let mut header = Header::new();
         let count = |number: usize| Value::U32(u32::try_from(number).unwrap_or(u32::MAX));
-        let names = Array::of_strings(&datasets, self.datasets.len());
+        let names = Array::of_bytes(ValueType::String, self.datasets.len(), &datasets);
         header.set("general.type", Value::Str(b"imatrix"));
         header.set("imatrix.datasets", Value::Array(names));
         header.set("imatrix.chunk_count", count(self.chunks()));

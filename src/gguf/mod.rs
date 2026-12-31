@@ -205,11 +205,11 @@ pub struct Array<'a> {
 }
 
 impl<'a> Array<'a> {
-    /// An array of `len` strings that `data` has as a file has them, each after its
-    /// length ([`write::strings`]).
-    pub(crate) fn of_strings(data: &'a [u8], len: usize) -> Array<'a> {
+    /// An array of `len` values that `data` has as a file has them. For strings
+    /// [`write::strings`] makes it.
+    pub(crate) fn of_bytes(ty: ValueType, len: usize, data: &'a [u8]) -> Array<'a> {
         Array {
-            ty: ValueType::String,
+            ty,
             len,
             data,
             offset: 0,
@@ -429,7 +429,7 @@ impl Gguf {
     }
 
     fn open_with_parts(path: &Path) -> Result<Gguf> {
-        let file = Gguf::parse_files(Arc::new(Mapping::open(path)?))?;
+        let file = Gguf::parse_files(Arc::new(Mapping::open(path)?), true)?;
         let count = file.get_usize("split.count").unwrap_or(1);
         if count <= 1 {
             return file.marked();
@@ -512,10 +512,16 @@ impl Gguf {
         Gguf::parse(Arc::new(Mapping::from_vec(bytes)))
     }
 
+    /// Parses the start of a file that is still to be written, up to the weights. They
+    /// are not there, so nobody may ask for them.
+    pub(crate) fn of_header(bytes: Vec<u8>) -> Result<Gguf> {
+        Gguf::parse_files(Arc::new(Mapping::from_vec(bytes)), false)?.marked()
+    }
+
     /// Parses the header, metadata and tensor table of a mapped file, or of
     /// all the files of a model.
     pub fn parse(map: Arc<Mapping>) -> Result<Gguf> {
-        let file = Gguf::parse_files(map)?;
+        let file = Gguf::parse_files(map, true)?;
         let expected = file.get_usize("split.tensors.count");
         let count = file.get_usize("split.count").unwrap_or(1);
         if count != file.map.files().len() && count > 1
@@ -536,8 +542,8 @@ impl Gguf {
     }
 
     /// [`parse`](Self::parse), without checking that the files belong
-    /// together.
-    fn parse_files(map: Arc<Mapping>) -> Result<Gguf> {
+    /// together. With `has_weights` those of every tensor have to be in there.
+    fn parse_files(map: Arc<Mapping>, has_weights: bool) -> Result<Gguf> {
         let mut file = Gguf {
             map: Arc::clone(&map),
             version: 0,
@@ -551,7 +557,7 @@ impl Gguf {
         // The metadata is the first file's. The others only number
         // themselves.
         for (index, part) in map.files().iter().enumerate() {
-            let parsed = Gguf::parse_file(&map, part.clone())?;
+            let parsed = Gguf::parse_file(&map, part.clone(), has_weights)?;
             if index == 0 {
                 file.version = parsed.version;
                 file.entries = parsed.entries;
@@ -574,7 +580,7 @@ impl Gguf {
 
     /// Parses the file in the range `part` of a mapping. Offsets count from
     /// the start of the mapping.
-    fn parse_file(map: &Arc<Mapping>, part: Range<usize>) -> Result<Gguf> {
+    fn parse_file(map: &Arc<Mapping>, part: Range<usize>, has_weights: bool) -> Result<Gguf> {
         let data = &map.as_slice()[..part.end];
         let mut reader = Reader::new(data, part.start);
 
@@ -689,7 +695,9 @@ impl Gguf {
                 .and_then(|r| r.checked_add(file.data_start));
             let end = offset.and_then(|o| o.checked_add(tensor.size));
             match (offset, end) {
-                (Some(offset), Some(end)) if end <= data.len() => tensor.offset = offset,
+                (Some(offset), Some(end)) if end <= data.len() || !has_weights => {
+                    tensor.offset = offset;
+                }
                 _ => {
                     return Err(Error::format(format!(
                         "tensor {} extends past the end of the file",

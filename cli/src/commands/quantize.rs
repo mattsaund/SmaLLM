@@ -395,7 +395,7 @@ fn beside(path: &Path, mix: Option<Mix>) -> PathBuf {
 }
 
 /// Shows what would become of the model.
-fn show(plan: &Plan<'_>) {
+pub(super) fn show(plan: &Plan<'_>) {
     for change in plan.changes() {
         println!("{}", row(change));
     }
@@ -440,14 +440,24 @@ fn outcome(plan: &Plan<'_>) -> String {
     )
 }
 
-/// Writes the new file, with a progress bar.
-fn write(plan: &Plan<'_>, target: &Path, pool: &ThreadPool, verbose: bool) -> Result<(), String> {
-    // One that is broken off leaves nothing behind, and what was there stays.
+/// Sees to it that a new file that is broken off leaves nothing behind. What was there
+/// before stays.
+pub(super) fn leave_nothing_of(target: &Path) {
     let partial = files::partial(target);
     term::before_the_end(move |status| {
         let _ = std::fs::remove_file(&partial);
         term::leave(status)
     });
+}
+
+/// Writes the new file, with a progress bar.
+pub(super) fn write(
+    plan: &Plan<'_>,
+    target: &Path,
+    pool: &ThreadPool,
+    verbose: bool,
+) -> Result<(), String> {
+    leave_nothing_of(target);
     let started = Instant::now();
     let mut screen = Screen::new();
     let all = plan.changes().iter().map(|change| change.old_size as u64);

@@ -14,8 +14,7 @@ use std::path::Path;
 
 use smallm::json::Json;
 use smallm::pulse;
-
-use crate::sha256::Sha256;
+use smallm::sha256::Sha256;
 
 /// The endpoints that the requests of a job may be for.
 const ENDPOINTS: [&str; 6] = [

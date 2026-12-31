@@ -42,6 +42,7 @@ mod wordpiece;
 /// The letters and numbers of Unicode, for code that reads text as Python
 /// does (`str.isalnum`).
 pub(crate) use compose::decompose_first as without_accent;
+pub(crate) use pretok::{families, family_that_splits, is_family};
 pub(crate) use regex::Regex;
 pub(crate) use unicode::{is_letter, is_number, major_class};
 
@@ -702,6 +703,14 @@ impl Tokenizer {
             .find(&self.tokens, hash_more(HASH_SEED, text), |candidate| {
                 candidate == text
             })
+    }
+
+    /// Splits text into words as the BPE vocabularies of `family` do from now on, for
+    /// those who look for the right one.
+    pub(crate) fn split_like(&mut self, family: &str) -> Result<()> {
+        self.pre = PreTokenizer::for_name(family)?;
+        self.pre_name = family.to_string();
+        Ok(())
     }
 
     /// Converts text to token ids.

@@ -1,0 +1,35 @@
+# Checksums (XXH64) of the files that llama.cpp's convert_hf_to_gguf.py makes of the
+# models of src/convert/tests.rs. That file says how they are made.
+Tiny-Llama-3B-Instruct-v0.2 auto 61002567f66348ed
+Tiny-Llama-3B-Instruct-v0.2 f32 cee24f546c268fb1
+Tiny-Llama-3B-Instruct-v0.2 f16 61002567f66348ed
+Tiny-Llama-3B-Instruct-v0.2 bf16 8d204e7bb54959f9
+llama-3.2-tiny auto e08b095aef92ce54
+Some-Mixtral-4x7B-DPO auto 4b3a9e3d7f1930fe
+Ministral-3-tiny-2512 auto d4e858c239e823e6
+SmolLM3-tiny auto e5b9095e23a0f3bf
+AFM-tiny-base auto b3fb27d3cc2759ab
+granite-9.1-tiny-instruct auto cb132c1ab903318c
+granite-9.1-1b-a400m-tiny auto 29481a2519340545
+Qwen2-tiny auto 31f48e3e3aee461e
+Qwen2-tiny f32 08123af538516d57
+Qwen2-tiny f16 31f48e3e3aee461e
+Qwen2-tiny bf16 2a1d2d940cd7e38b
+Qwen3-tiny auto c7ba8623fb67140f
+Qwen3-Reranker-tiny auto 3300525b1dcefffa
+Qwen1.5-MoE-tiny-Chat auto 4b151bbb0e525068
+Qwen3-30B-A3B-tiny auto 51e8f8a12b2c9f23
+gemma-tiny-it auto 8bf42c25e95e0240
+gemma-2-tiny-it auto 68d70008e81cbca7
+gemma-2-tiny-it f32 ba67d908ef6c642c
+gemma-2-tiny-it f16 390ba894435d6c37
+gemma-2-tiny-it bf16 68d70008e81cbca7
+gemma-3-tiny-it auto 14935c3ae7b16cb9
+phi-2-tiny auto 741f5dd8f74d8249
+Phi-3-tiny-128k-instruct auto 081bfe78d537aad2
+Phi-3.5-MoE-tiny auto 0097ed3ea91f7e24
+OLMo-tiny-hf auto fec4557f8ce28167
+Olmo-3-tiny auto 95cd8a27b69567c9
+OLMoE-1B-7B-tiny auto 116a37bc920d2fd9
+Seed-OSS-tiny auto c6ae21e91242ab64
+LFM2-tiny auto d15d06cd45a0fa4b

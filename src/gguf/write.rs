@@ -16,7 +16,7 @@ const VERSION: u32 = 3;
 /// A tensor in the table.
 struct Row {
     name: String,
-    dims: [usize; MAX_DIMS],
+    dims: Vec<usize>,
     type_id: u32,
     size: usize,
 }
@@ -27,6 +27,8 @@ pub struct Header<'a> {
     entries: Vec<(Cow<'a, str>, Value<'a>)>,
     tensors: Vec<Row>,
     alignment: usize,
+    /// How many dimensions the table has for each tensor at least.
+    least_dims: usize,
 }
 
 impl<'a> Header<'a> {
@@ -36,7 +38,16 @@ impl<'a> Header<'a> {
             entries: Vec::new(),
             tensors: Vec::new(),
             alignment: DEFAULT_ALIGNMENT,
+            // ggml writes all four for every tensor, also those of one.
+            least_dims: MAX_DIMS,
         }
+    }
+
+    /// Tensors get as many dimensions as they have, as llama.cpp's converter writes
+    /// them.
+    pub fn with_plain_dims(mut self) -> Header<'a> {
+        self.least_dims = 0;
+        self
     }
 
     /// Adds an entry to the metadata. One that has the same key goes.
@@ -58,7 +69,7 @@ impl<'a> Header<'a> {
     pub fn add(&mut self, name: &str, dims: &[usize], type_id: u32, size: usize) {
         self.tensors.push(Row {
             name: name.to_string(),
-            dims: std::array::from_fn(|index| dims.get(index).copied().unwrap_or(1)),
+            dims: dims.to_vec(),
             type_id,
             size,
         });
@@ -83,10 +94,10 @@ impl<'a> Header<'a> {
         let mut offset = 0;
         for tensor in &self.tensors {
             put_text(&mut out, tensor.name.as_bytes());
-            // ggml writes all four for every tensor, also those of one.
-            out.extend((MAX_DIMS as u32).to_le_bytes());
-            for dim in tensor.dims {
-                out.extend((dim as u64).to_le_bytes());
+            let count = tensor.dims.len().max(self.least_dims);
+            out.extend((count as u32).to_le_bytes());
+            for dim in tensor.dims.iter().chain(&[1; MAX_DIMS]).take(count) {
+                out.extend((*dim as u64).to_le_bytes());
             }
             out.extend(tensor.type_id.to_le_bytes());
             out.extend((offset as u64).to_le_bytes());
@@ -103,7 +114,7 @@ impl<'a> Header<'a> {
     }
 }
 
-/// Strings as they lie in a file, for an array of them ([`Array::of_strings`]).
+/// Strings as they lie in a file, for an array of them ([`Array::of_bytes`]).
 pub fn strings(list: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     list.iter()

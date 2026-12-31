@@ -19,9 +19,9 @@ use std::process::{Command, Stdio};
 use crate::args::{self, Args, Spec, switch};
 use crate::models::{self, human_bytes};
 use crate::screen::{Screen, clock};
-use crate::sha256::Sha256;
 use smallm::gguf::{Gguf, Part};
 use smallm::json::Json;
+use smallm::sha256::Sha256;
 
 /// Quantizations to prefer when the user names none, best first. Q4_K_M is
 /// the usual balance of size and quality.

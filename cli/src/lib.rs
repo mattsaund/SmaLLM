@@ -11,7 +11,6 @@
 //! | `models.rs`   | Finds downloaded models.                           |
 //! | `term.rs`     | Signals, and what the terminal can show.           |
 //! | `screen.rs`   | A scrolling log with one progress bar under it.    |
-//! | `sha256.rs`   | Checks that a download arrived intact.             |
 //! | `crc32.rs`    | The checksum of a job's results, and of a model.   |
 //! | `weights.rs`  | Finds a bit of the model that has flipped.         |
 //! | `config.rs`   | The settings file, `smallm.conf`.                  |
@@ -25,7 +24,6 @@ mod failure;
 mod models;
 mod screen;
 mod server;
-mod sha256;
 mod term;
 mod watch;
 mod weights;
@@ -46,6 +44,7 @@ Commands:
   list                   List downloaded models
   rm <model>             Delete a downloaded model
   info <model>           Show what a model is
+  convert <folder> [new.gguf] [type]  Make a GGUF file of a model from Hugging Face
   quantize <model> [new.gguf] <type>  Write a model with fewer bits for each weight
   imatrix <model> -f <text>  Find out which weights matter most, for quantize
   bench <model>          Measure speed on this machine
@@ -99,6 +98,7 @@ pub fn main() -> ExitCode {
         ("tokenize", true) => show(commands::info::tokenize_help()),
         ("uninstall", true) => show(commands::uninstall::help()),
         ("perplexity", true) => show(commands::perplexity::help()),
+        ("convert", true) => show(commands::convert::help()),
         ("quantize", true) => show(commands::quantize::help()),
         ("imatrix", true) => show(commands::imatrix::help()),
         ("embed", true) => show(commands::embed::embed_help()),
@@ -131,6 +131,7 @@ pub fn main() -> ExitCode {
         ("tokenize", false) => commands::info::tokenize(rest),
         ("uninstall", false) => commands::uninstall::main(rest),
         ("perplexity", false) => commands::perplexity::main(rest),
+        ("convert", false) => commands::convert::main(rest),
         ("quantize", false) => commands::quantize::main(rest),
         ("imatrix", false) => commands::imatrix::main(rest),
         ("embed", false) => commands::embed::embed(rest),
@@ -210,6 +211,7 @@ mod tests {
             commands::bench::help(),
             commands::devices::help(),
             commands::perplexity::help(),
+            commands::convert::help(),
             commands::quantize::help(),
             commands::imatrix::help(),
             commands::embed::embed_help(),

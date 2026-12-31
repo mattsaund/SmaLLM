@@ -97,8 +97,26 @@ SmaLLM/
 │   │   ├── iq_tables.rs     the IQ formats' grids, from tools/gen_iq_tables.py
 │   │   ├── low.rs           what the SIMD kernels of the low-bit formats share
 │   │   └── f16.rs           half-float conversion
+│   ├── sha256.rs            SHA-256, for downloads and to recognize vocabularies
+│   ├── convert/             makes GGUF files of the models of Hugging Face
+│   │   ├── mod.rs           a new file from a folder, and the writing
+│   │   ├── family.rs        the families of models, and their usual settings
+│   │   ├── config.rs        reads config.json
+│   │   ├── settings.rs      what the new file says about how to run the model
+│   │   ├── weights.rs       reads safetensors files
+│   │   ├── names.rs         what a tensor is called in a GGUF file
+│   │   ├── tensors.rs       the new file's tensors, and where their values are
+│   │   ├── vocab.rs         the vocabulary, and how it splits text
+│   │   ├── special.rs       tokens with a purpose, and the chat template
+│   │   ├── pieces.rs        reads tokenizer.model
+│   │   ├── checks.rs        how llama.cpp recognizes vocabularies, from tools/gen_checks.py
+│   │   ├── about.rs         the model's name, authors and origins
+│   │   ├── yaml.rs          reads the settings at the top of a model card
+│   │   ├── facts.rs         the new file's metadata
+│   │   └── tests.rs         whole files against llama.cpp's
 │   ├── quantize/            writes models with fewer bits for each weight
 │   │   ├── mod.rs           a new file: what becomes of each tensor, and the writing
+│   │   ├── rows.rs          packs the rows of one tensor, on several threads
 │   │   ├── plan.rs          which type each tensor gets in a mix like Q4_K_M
 │   │   ├── importance.rs    reads importance matrices
 │   │   ├── measure.rs       makes them: runs a model over a text
@@ -443,7 +461,8 @@ SmaLLM/
 │       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
 │       ├── commands/        run, serve, batch, embed, speak, pull, info, bench, devices,
-│       │                    perplexity, quantize, imatrix, config, uninstall, diffuse, which run
+│       │                    perplexity, convert, quantize, imatrix, config, uninstall,
+│       │                    diffuse, which run
 │       │                    answers with for diffusion models, aloud, which has it
 │       │                    say its answers, sound and image, which give run and
 │       │                    serve the sounds a model hears and the images it sees,
@@ -493,7 +512,6 @@ SmaLLM/
 │       ├── models.rs        where downloaded models live
 │       ├── config.rs        the settings file, smallm.conf
 │       ├── screen.rs        the log and progress bar of downloads
-│       ├── sha256.rs        checks downloads against Hugging Face
 │       └── term.rs          Ctrl+C and other signals, colors and the terminal width
 ├── program/                 the program's main, a crate compiled for speed
 │   └── tests/watched.rs     the program as whoever starts it sees it: killed, watched
@@ -561,6 +579,7 @@ SmaLLM/
 │   ├── gen_pretok.py        writes the BPE families from llama.cpp's source
 │   ├── gen_unicode_maps.py  writes the tables of lowercase letters and composed characters
 │   ├── gen_iq_tables.py     writes the IQ grids from ggml's source
+│   ├── gen_checks.py        writes the vocabularies that llama.cpp's converter knows
 │   ├── check_kernels.py     checks that a build's kernels call no other functions
 │   ├── cross_bsd.sh         builds for FreeBSD, OpenBSD and NetBSD on Linux, against their own libraries
 │   ├── test_system.sh       what CI runs in a virtual machine: the installer, the program, every test
@@ -611,6 +630,7 @@ engine and explains the design choices.
 |---|---|
 | support a new architecture | `ARCHITECTURES` and the `match` in `model/config/arch.rs`, which sets the model-wide switches and each layer's `LayerSpec`. New tensors go in `model/weights.rs`, new math in `model/forward.rs` and the oracle in `model/tests.rs`. Add an entry to `tools/reference/tiny.py`, which compares it with llama.cpp on a random model, and a golden file from a real model |
 | support a new weight format | `TensorType` in `tensor/mod.rs`, a decoder in `tensor/quant.rs`, and a row in `kernels/scalar.rs`. The scalar row is enough to be correct. Add the format to `tools/reference/quant.c` and `tests/quant.rs` to check it against ggml. To write it too, an encoder in `quantize/blocks.rs` or `grids.rs`, its line in `encoder` (`quantize/mod.rs`), and the format in `tools/reference/encode.c` |
+| convert another family of models | a `Family` in `convert/family.rs`, its tensors in `convert/names.rs`, and in `convert/settings.rs` what its files say beyond the usual. Then a model in `convert/tests.rs`, whose head says how to record what llama.cpp makes of it |
 | speed up a weight format | a kernel in `kernels/x86.rs` or `kernels/arm.rs`. `kernels/tests.rs` checks it against the scalar one without further work |
 | add a built-in chat format | `Template` in `text/src/chat/builtin.rs`: detection, rendering and a test. Only needed for models whose template does not run |
 | run more of Jinja | a filter, test, method or function in `text/src/jinja/filters.rs`, with a case in its `tests.rs` that jinja2 confirms |

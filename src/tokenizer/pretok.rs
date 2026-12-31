@@ -137,6 +137,43 @@ impl PreTokenizer {
     }
 }
 
+/// The first name of each family whose vocabulary spells text in the letters of GPT-2.
+pub(crate) fn families() -> impl Iterator<Item = &'static str> {
+    let usual = FAMILIES.iter().filter(|family| !family.raw_bytes);
+    usual.map(|family| family.names[0])
+}
+
+/// Whether there is a family with that name.
+pub(crate) fn is_family(name: &str) -> bool {
+    FAMILIES.iter().any(|family| family.names.contains(&name)) || name == "default"
+}
+
+/// The family that splits all of `texts` where `expressions` do, one after the other,
+/// and takes whole words from the vocabulary only if `ignores_merges`. That does not
+/// prove that they are the same, so the texts need all that families differ in.
+pub(crate) fn family_that_splits(
+    expressions: &[String],
+    ignores_merges: bool,
+    texts: &[&str],
+) -> Option<&'static str> {
+    let stages: Option<Vec<Stage>> = expressions
+        .iter()
+        .map(|expression| Stage::new(expression).ok())
+        .collect();
+    let stages = stages?;
+    let expected: Vec<Vec<usize>> = texts.iter().map(|text| split_with(&stages, text)).collect();
+    let splits_so = |family: &&Family| {
+        let splitter = PreTokenizer::for_name(family.names[0]);
+        let mut texts = texts.iter().zip(&expected);
+        splitter.is_ok_and(|splitter| texts.all(|(text, ends)| splitter.split(text) == *ends))
+    };
+    let fits = |family: &&Family| {
+        family.ignore_merges == ignores_merges && !family.raw_bytes && !family.escape_spaces
+    };
+    let family = FAMILIES.iter().filter(fits).find(splits_so)?;
+    Some(family.names[0])
+}
+
 /// Splits `text` with the given stages. See [`PreTokenizer::split`].
 fn split_with(stages: &[Stage], text: &str) -> Vec<usize> {
     let chars: Vec<char> = text.chars().collect();

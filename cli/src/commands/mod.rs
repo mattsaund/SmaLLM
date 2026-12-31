@@ -4,6 +4,7 @@ pub mod aloud;
 pub mod batch;
 pub mod bench;
 pub mod config;
+pub mod convert;
 pub mod devices;
 pub mod diffuse;
 pub mod embed;

@@ -29,6 +29,9 @@ Delete a downloaded model
 \fBinfo\fR <model>
 Show what a model is
 .TP
+\fBconvert\fR <folder> [new.gguf] [type]
+Make a GGUF file of a model from Hugging Face
+.TP
 \fBquantize\fR <model> [new.gguf] <type>
 Write a model with fewer bits for each weight
 .TP
@@ -724,6 +727,39 @@ List every metadata entry in the file
 .TP
 \fB\-\-tensors\fR
 List every tensor with its format and shape
+.SS smallm convert
+.B smallm convert [options] <folder> [new.gguf] [type]
+.PP
+Makes a GGUF file of a model as Hugging Face has them: a folder with config.json, the vocabulary and .safetensors files. It is the file that llama.cpp's convert_hf_to_gguf.py writes. Without a name for it it goes into the folder.
+.PP
+With a type such as Q4_K_M the model is quantized in the same step. 'smallm quantize' has all types and more options for that.
+.TP
+\fB\-\-outfile\fR \fIvalue\fR
+The new file, as may be said after the folder
+.TP
+\fB\-\-outtype\fR \fIvalue\fR
+The type of the weights, as may be said after the file (default: the one they have, F16 or BF16)
+.TP
+\fB\-\-imatrix\fR \fIvalue\fR
+An importance matrix, a file of 'smallm imatrix' or llama\-imatrix, for types with few bits
+.TP
+\fB\-\-model\-name\fR \fIvalue\fR
+What the model is called (default: what its files say, or the folder)
+.TP
+\fB\-\-pre\fR \fIvalue\fR
+How its vocabulary splits text into words, by the name that llama.cpp has for it, such as llama\-bpe or qwen2. Only a new vocabulary needs that
+.TP
+\fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
+Threads to work with (default: every core)
+.TP
+\fB\-\-cpus\fR \fIvalue\fR
+Run on these CPUs only, such as 6\-7 or 0,2,4\-5. Linux and Android (default: all)
+.TP
+\fB\-\-dry\-run\fR
+Show every tensor of the new file and how large it would be, and write nothing
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Show every tensor
 .SS smallm quantize
 .B smallm quantize [options] <model> [new.gguf] <type> [threads]
 .PP

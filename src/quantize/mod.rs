@@ -9,6 +9,7 @@
 //! | `plan.rs` | Which type each tensor gets. |
 //! | `importance.rs` | Reads how much each column of a matrix matters. |
 //! | `measure.rs` | Finds that out, and writes it. |
+//! | `rows.rs` | Packs the rows of a tensor on all cores, and writes them. |
 //! | `search.rs` | The searches for the scale of a group of weights. |
 //! | `blocks.rs` | Encoders of the formats without a grid. |
 //! | `grids.rs` | Encoders of IQ1, IQ2 and IQ3, whose weights lie on a grid. |
@@ -18,14 +19,13 @@ mod grids;
 mod importance;
 mod measure;
 mod plan;
+mod rows;
 mod search;
 #[cfg(test)]
 mod tests;
 
 use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::error::{Error, Result};
 use crate::files;
@@ -33,23 +33,17 @@ use crate::gguf::{Gguf, Header, TensorInfo, Value};
 use crate::grammar::Grammar;
 use crate::json::Json;
 use crate::pulse;
-use crate::tensor::{TensorType, quant::dequantize_row, type_name};
+use crate::tensor::{TensorType, type_name};
 use crate::threads::ThreadPool;
-use blocks::Encoder;
+use rows::{AT_ONCE, encoder};
 
 pub use importance::Importance;
 pub use measure::{Measure, Score, Unused};
 pub use plan::Mix;
+pub(crate) use rows::{ReadRows, Rows};
 
 /// The version of the formats, which `general.quantization_version` says.
-const FORMATS_VERSION: u32 = 2;
-
-/// About how many weights are packed before they are written. Three times as many
-/// are in memory at most.
-const AT_ONCE: usize = 1 << 21;
-
-/// How many weights a thread packs before it takes others.
-const FOR_ONE: usize = 1 << 14;
+pub(crate) const FORMATS_VERSION: u32 = 2;
 
 /// How a model is to be written.
 pub struct Options {
@@ -180,6 +174,8 @@ impl Change {
 /// A model that is to be written.
 pub struct Plan<'a> {
     file: &'a Gguf,
+    /// The weights of its tensors, which may be elsewhere.
+    weights: &'a dyn ReadRows,
     options: &'a Options,
     header: Header<'a>,
     changes: Vec<Change>,
@@ -191,8 +187,19 @@ pub struct Plan<'a> {
 impl<'a> Plan<'a> {
     /// Decides what becomes of each tensor of `file`. Nothing is written yet.
     pub fn new(file: &'a Gguf, options: &'a Options) -> Result<Plan<'a>> {
+        Plan::with(file, file, options)
+    }
+
+    /// The same for a `file` that only says what a model is like. Its weights come from
+    /// `weights`.
+    pub(crate) fn with(
+        file: &'a Gguf,
+        weights: &'a dyn ReadRows,
+        options: &'a Options,
+    ) -> Result<Plan<'a>> {
         let mut plan = Plan {
             file,
+            weights,
             options,
             header: Header::new(),
             changes: Vec::new(),
@@ -444,165 +451,29 @@ impl<'a> Plan<'a> {
     /// ones.
     fn write_tensor(&self, change: &Change, pool: &ThreadPool, out: &mut dyn Write) -> Result<f32> {
         let tensor = &self.file.tensors()[change.source];
-        let old = &self.file.mapping().as_slice()[tensor.offset..][..change.old_size];
-        let Some(ty) = change.target() else {
+        let target = change.target();
+        if let (None, Some(old)) = (target, self.weights.bytes(change.source)) {
             for part in old.chunks(AT_ONCE) {
                 out.write_all(part)?;
                 pulse::beat();
             }
             return Ok(0.0);
-        };
+        }
+        let ty = target.or(tensor.ty).expect("the plan has checked it");
         let rows = Rows {
-            old: (tensor.ty.unwrap_or(ty), old),
-            new: (ty, encoder(ty).expect("the plan has looked for one")),
+            weights: self.weights,
+            tensor: change.source,
+            ty,
             cols: tensor.cols(),
+            rows: tensor.rows(),
             of_expert: tensor.dim(1).max(1),
             importance: self.importance_of(tensor)?,
+            is_exact: target.is_none(),
         };
-        // Those that are packed go to this thread, which writes them while others
-        // are packed. Then their memory goes back.
-        let (full, to_write) = mpsc::sync_channel(1);
-        let (written, empty) = mpsc::channel();
-        for _ in 0..3 {
-            let _ = written.send(Vec::new());
-        }
-        std::thread::scope(|scope| {
-            let packs = scope.spawn(move || rows.pack_all(tensor.rows(), pool, &empty, &full));
-            // It stops by itself when nobody takes what it has.
-            let wrote = write_all(out, to_write, &written);
-            drop(written);
-            let packed = packs.join().unwrap_or_else(|_| {
-                Err(Error::invalid("the thread that packs the weights has died"))
-            });
-            wrote?;
-            packed
-        })
-        .map_err(|error| match error {
+        rows.write(pool, out).map_err(|error| match error {
             Error::Format(message) => Error::Format(format!("tensor {}: {message}", change.name)),
             other => other,
         })
-    }
-}
-
-/// Writes each part that comes, and sends its memory back.
-fn write_all(out: &mut dyn Write, parts: Receiver<Vec<u8>>, back: &Sender<Vec<u8>>) -> Result<()> {
-    for part in parts {
-        out.write_all(&part)?;
-        let _ = back.send(part);
-    }
-    Ok(())
-}
-
-/// The rows of a tensor and what they become.
-struct Rows<'a> {
-    old: (TensorType, &'a [u8]),
-    new: (TensorType, Encoder),
-    cols: usize,
-    /// How many rows each expert has, in a tensor that has several.
-    of_expert: usize,
-    importance: Option<&'a [f32]>,
-}
-
-/// The sum of the squares of some weights, and that of what is wrong with them.
-type Squares = (f64, f64);
-
-impl Rows<'_> {
-    /// Packs `count` rows, a part after the other, into the memory that comes
-    /// through `empty`. Returns how far they are from what they were.
-    fn pack_all(
-        &self,
-        count: usize,
-        pool: &ThreadPool,
-        empty: &Receiver<Vec<u8>>,
-        full: &mpsc::SyncSender<Vec<u8>>,
-    ) -> Result<f32> {
-        let row_bytes = self.new.0.row_bytes(self.cols).unwrap_or(0);
-        let at_once = (AT_ONCE / self.cols).max(1);
-        let (mut all, mut wrong) = (0.0, 0.0);
-        for first in (0..count).step_by(at_once) {
-            // They only end when nobody writes any more, which has its own error.
-            let Ok(mut packed) = empty.recv() else {
-                return Ok(0.0);
-            };
-            let rows = at_once.min(count - first);
-            packed.clear();
-            packed.resize(rows * row_bytes, 0);
-            let sums = self.pack(first, row_bytes, &mut packed, pool)?;
-            (all, wrong) = (all + sums.0, wrong + sums.1);
-            if full.send(packed).is_err() {
-                return Ok(0.0);
-            }
-        }
-        Ok(if all > 0.0 {
-            (wrong / all).sqrt() as f32
-        } else {
-            0.0
-        })
-    }
-
-    /// Packs the rows from `first` on, as many as there is memory for.
-    fn pack(
-        &self,
-        first: usize,
-        row_bytes: usize,
-        packed: &mut [u8],
-        pool: &ThreadPool,
-    ) -> Result<Squares> {
-        let together = FOR_ONE.div_ceil(self.cols);
-        let parts = packed.len().div_ceil(together * row_bytes);
-        let left = Mutex::new(packed.chunks_mut(together * row_bytes).enumerate());
-        let sums = Mutex::new(vec![Ok((0.0, 0.0)); parts]);
-        pool.run(parts, &|_| {
-            let next = left.lock().ok().and_then(|mut left| left.next());
-            let Some((part, packed)) = next else {
-                return;
-            };
-            let sum = self.pack_some(first + part * together, row_bytes, packed);
-            if let Ok(mut sums) = sums.lock() {
-                sums[part] = sum;
-            }
-        });
-        // In the order of the rows, so that the sum is the same every time.
-        let sums = sums.into_inner().unwrap_or_default();
-        sums.into_iter().try_fold((0.0, 0.0), |all, sum| {
-            let sum = sum.map_err(Error::format)?;
-            Ok((all.0 + sum.0, all.1 + sum.1))
-        })
-    }
-
-    /// Packs a few rows in one thread.
-    fn pack_some(
-        &self,
-        first: usize,
-        row_bytes: usize,
-        packed: &mut [u8],
-    ) -> std::result::Result<Squares, &'static str> {
-        let ((old, bytes), (new, encode)) = (self.old, self.new);
-        let old_bytes = old.row_bytes(self.cols).unwrap_or(0);
-        let mut row = vec![0.0; self.cols];
-        let mut again = vec![0.0; self.cols];
-        let (mut all, mut wrong) = (0.0, 0.0);
-        for (at, packed) in packed.chunks_exact_mut(row_bytes).enumerate() {
-            let at = first + at;
-            dequantize_row(old, &bytes[at * old_bytes..][..old_bytes], &mut row);
-            if row.iter().any(|weight| !weight.is_finite()) {
-                return Err("it has weights that are no numbers");
-            }
-            let expert = at / self.of_expert * self.cols;
-            let importance = self.importance.map(|all| &all[expert..][..self.cols]);
-            encode(&row, importance, packed);
-            dequantize_row(new, packed, &mut again);
-            for (&weight, &rounded) in row.iter().zip(&again) {
-                let apart = f64::from(weight) - f64::from(rounded);
-                all += f64::from(weight) * f64::from(weight);
-                wrong += apart * apart;
-            }
-            // A scale that is too large for 16 bits, for example.
-            if !wrong.is_finite() {
-                return Err("its weights are too large for the type that they are to get");
-            }
-        }
-        Ok((all, wrong))
     }
 }
 
@@ -628,42 +499,4 @@ fn size_of(tensor: &TensorInfo) -> Result<usize> {
         }
     };
     Ok(tensor.n_elements() * each)
-}
-
-/// The function that packs rows of weights into blocks of `ty`. There is none for
-/// PQ2_0, which only a fork of llama.cpp has.
-fn encoder(ty: TensorType) -> Option<Encoder> {
-    Some(match ty {
-        TensorType::F32 => blocks::f32,
-        TensorType::F16 => blocks::f16,
-        TensorType::BF16 => blocks::bf16,
-        TensorType::F8E4M3 => blocks::f8_e4m3,
-        TensorType::Q4_0 => blocks::q4_0,
-        TensorType::Q4_1 => blocks::q4_1,
-        TensorType::Q5_0 => blocks::q5_0,
-        TensorType::Q5_1 => blocks::q5_1,
-        TensorType::Q8_0 => blocks::q8_0,
-        TensorType::Q2K => blocks::q2_k,
-        TensorType::Q3K => blocks::q3_k,
-        TensorType::Q4K => blocks::q4_k,
-        TensorType::Q5K => blocks::q5_k,
-        TensorType::Q6K => blocks::q6_k,
-        TensorType::Iq4Nl => blocks::iq4_nl,
-        TensorType::Iq4Xs => blocks::iq4_xs,
-        TensorType::Iq3S => grids::iq3_s,
-        TensorType::Iq3Xxs => grids::iq3_xxs,
-        TensorType::Iq2S => grids::iq2_s,
-        TensorType::Iq2Xs => grids::iq2_xs,
-        TensorType::Iq2Xxs => grids::iq2_xxs,
-        TensorType::Iq1M => grids::iq1_m,
-        TensorType::Iq1S => grids::iq1_s,
-        TensorType::Tq2_0 => blocks::tq2_0,
-        TensorType::Tq1_0 => blocks::tq1_0,
-        TensorType::Ptq1_0 => blocks::ptq1_0,
-        TensorType::Mxfp4 => blocks::mxfp4,
-        TensorType::Nvfp4 => blocks::nvfp4,
-        TensorType::Q1_0 => blocks::q1_0,
-        TensorType::Q2_0 => blocks::q2_0,
-        TensorType::Pq2_0 => return None,
-    })
 }
