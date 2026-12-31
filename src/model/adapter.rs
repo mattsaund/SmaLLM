@@ -45,15 +45,24 @@ const MAX_RANK: usize = 512;
 const MARKS: usize = 16;
 
 /// Matrices that do more than multiply their input: embeddings, which are
-/// looked up, and what expands latent keys and values, which meets queries
-/// instead.
-const ELSEWHERE: [&str; 4] = ["_embd.", "attn_kv_b.", "attn_k_b.", "attn_v_b."];
+/// looked up, and what expands latent keys and values in older files, whose
+/// rows for the keys meet queries instead.
+const ELSEWHERE: [&str; 2] = ["_embd.", "attn_kv_b."];
 
 /// The embeddings of the tokens, the only ones that an adapter may change.
 const TOKENS: &str = "token_embd.weight";
 
-/// Matrices that hold those of all experts, one after another.
-const STACKED: &str = "_exps.";
+/// Matrices that hold several of the same kind, one after another: those of
+/// all experts, those of all heads that expand latent keys and values in newer
+/// files, and those between the streams of Gemma 3n. The one for latent keys is
+/// turned in those files, so that it multiplies queries.
+const STACKED: [&str; 5] = [
+    "_exps.",
+    "attn_k_b.",
+    "attn_v_b.",
+    "altup_proj.",
+    "altup_unembd_proj.",
+];
 
 /// How much of each LoRA adapter of a model is added, in the order they were
 /// loaded. 1 is as it was trained, and 0 leaves it out.
@@ -100,7 +109,7 @@ impl Default for Adapters {
 }
 
 /// What one adapter adds to one matrix, or to the same matrix of every
-/// expert.
+/// expert or head.
 pub(super) struct Delta {
     file: Arc<Gguf>,
     /// The number of the adapter.
@@ -111,8 +120,8 @@ pub(super) struct Delta {
     b: Narrow,
     /// Elements of the product between the two.
     rank: usize,
-    /// Rows of the matrix that belong to one expert, all of them where there
-    /// are no experts. Each has a pair of its own.
+    /// Rows of the matrix that belong to one expert or head, all of them where
+    /// it is not stacked. Each has a pair of its own.
     rows: usize,
     /// What the product is multiplied by at scale 1.
     gain: f32,
@@ -299,13 +308,13 @@ impl Delta {
     }
 
     /// Adds `gain` times what the adapter makes of `x` to `out`, the outputs
-    /// of the matrix from row `first_row` on, which belong to one expert.
+    /// of the matrix from row `first_row` on, which belong to one expert or head.
     pub fn add(&self, kernels: &Kernels, gain: f32, x: &[f32], first_row: usize, out: &mut [f32]) {
         let mut between = [0.0f32; MAX_RANK];
         let between = &mut between[..self.rank];
-        let expert = first_row / self.rows;
+        let of_stack = first_row / self.rows;
         let (file, a, b) = (&self.file, &self.a, &self.b);
-        a.multiply(file, kernels, expert * self.rank, x, between);
+        a.multiply(file, kernels, of_stack * self.rank, x, between);
         between.iter_mut().for_each(|value| *value *= gain);
         b.multiply(file, kernels, first_row, between, out);
     }
@@ -516,19 +525,19 @@ impl Adapters {
                 .ok_or_else(|| missing("the adapter has only half of it"))?;
             let looked_up = name == TOKENS;
             let elsewhere = ELSEWHERE.iter().any(|part| name.contains(part));
-            let stacked = matrix.dims.len() == 3 && name.contains(STACKED);
+            let stacked = matrix.dims.len() == 3 && STACKED.iter().any(|part| name.contains(part));
             if matrix.dims.len() > 2 && !stacked || elsewhere && !looked_up {
                 return Err(Error::unsupported(format!("an adapter of {name}")));
             }
             let shapes = (matrix.shape::<3>(), tensor.shape::<3>(), other.shape::<3>());
-            let (Some([cols, rows, experts]), Some(of_a), Some(of_b)) = shapes else {
+            let (Some([cols, rows, stack]), Some(of_a), Some(of_b)) = shapes else {
                 return Err(missing("the adapter has another shape"));
             };
             let rank = of_b[0];
             // The embeddings' matrices lie the other way around.
             let fits = match looked_up {
                 true => (of_a, of_b) == ([rank, rows, 1], [rank, cols, 1]),
-                false => (of_a, of_b) == ([cols, rank, experts], [rank, rows, experts]),
+                false => (of_a, of_b) == ([cols, rank, stack], [rank, rows, stack]),
             };
             if !fits {
                 return Err(missing("the adapter has another shape"));

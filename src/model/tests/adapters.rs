@@ -92,6 +92,12 @@ fn changed(name: &str) -> bool {
         "ffn_down",
         "ffn_up",
         "ffn_gate_exps",
+        "attn_k_b.",
+        "altup_router.",
+        "altup_predict_coef.",
+        "altup_correct_coef.",
+        "altup_proj.",
+        "altup_unembd_proj.",
         "ssm_in.",
         "ssm_out.",
     ];
@@ -112,7 +118,8 @@ fn exact(values: &[f32]) -> Vec<f64> {
 #[test]
 fn adapters_do_what_changed_weights_do() {
     // Separate and fused projections, experts, latent attention, hybrids.
-    for arch in [
+    let of = |arch| TinyModel::new(arch, TensorType::F32);
+    let mut models = [
         "llama",
         "phi3",
         "qwen2moe",
@@ -120,8 +127,17 @@ fn adapters_do_what_changed_weights_do() {
         "deepseek2",
         "granitehybrid",
         "gpt2",
-    ] {
-        let bytes = TinyModel::new(arch, TensorType::F32).build();
+        "gemma3n",
+    ]
+    .map(of)
+    .to_vec();
+    // Latent keys and values are expanded by a matrix for each head in newer files.
+    let mut split = of("deepseek2");
+    split.split_kv_b = true;
+    split.value_dims = 2 * split.nope_dims;
+    models.push(split);
+    for tiny in models {
+        let (arch, bytes) = (tiny.arch, tiny.build());
         let (adapter, merged) = adapter_and_merged(&bytes, 0.7, 0, changed);
         let base = Arc::new(Model::from_bytes(bytes.clone()).unwrap());
         let merged = Arc::new(Model::from_bytes(merged).unwrap());
@@ -133,9 +149,12 @@ fn adapters_do_what_changed_weights_do() {
             relative_error(&logits(&base, &LONG_PROMPT, 1, 1), &expected) > 1e-2,
             "{arch}"
         );
+        // Gemma 3n divides its streams by each other's lengths. That makes the rounding of
+        // the merged weights about a thousand times larger than elsewhere.
+        let most = if arch == "gemma3n" { 1e-3 } else { 2e-4 };
         for (threads, batch) in [(1, 1), (3, 5), (4, 32)] {
             let error = relative_error(&logits(&adapted, &LONG_PROMPT, threads, batch), &expected);
-            assert!(error < 2e-4, "{arch} batch {batch}: error {error}");
+            assert!(error < most, "{arch} batch {batch}: error {error}");
         }
         // A few tokens together are exactly the single ones.
         let alone = logits(&adapted, &PROMPT, 1, 1);

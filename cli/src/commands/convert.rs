@@ -17,7 +17,7 @@ use crate::screen::Screen;
 
 const USAGE: &str = "smallm convert [options] <folder> [new.gguf] [type]";
 
-const SPECS: [Spec; 10] = [
+const SPECS: [Spec; 11] = [
     value(
         "outfile",
         None,
@@ -39,6 +39,12 @@ const SPECS: [Spec; 10] = [
         "allow-requantize",
         None,
         "Round weights again that have few bits already, as in gpt-oss. MXFP4_MOE keeps those",
+    ),
+    value(
+        "base",
+        None,
+        "For a LoRA adapter, the folder of the model that it was trained for. Only config.json \
+         has to be in it",
     ),
     value(
         "model-name",
@@ -78,6 +84,8 @@ pub fn help() -> String {
          the folder.\n\n\
          With a type such as Q4_K_M the model is quantized in the same step.\n\
          'smallm quantize' has all types and more options for that.\n\n\
+         A folder with a LoRA adapter (adapter_config.json) becomes a file for\n\
+         --lora, as convert_lora_to_gguf.py makes it.\n\n\
          Options:\n{}",
         args::describe(&SPECS)
     )
@@ -93,7 +101,14 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(list) = args.get("cpus") {
         threads::run_on_cpus(list).map_err(|error| format!("--cpus: {error}"))?;
     }
-    if !folder.join("config.json").is_file() {
+    let is_adapter = Conversion::is_adapter(folder);
+    if !is_adapter && args.has("base") {
+        return Err(format!(
+            "--base is for a LoRA adapter, and {} has none",
+            folder.display()
+        ));
+    }
+    if !is_adapter && !folder.join("config.json").is_file() {
         return Err(format!(
             "{} is no folder with a model. It would have a config.json",
             folder.display()
@@ -103,6 +118,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         mix,
         name: args.get("model-name").map(str::to_string),
         splits_like: args.get("pre").map(str::to_string),
+        base: args.get("base").map(PathBuf::from),
     };
     let failed = |error| format!("{}: {error}", folder.display());
     let model = Conversion::new(folder, &options).map_err(failed)?;

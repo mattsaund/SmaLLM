@@ -115,20 +115,54 @@ impl Weights {
                 missing.display()
             )));
         }
-        let map = Mapping::open_all(&parts)?;
-        let mut list = Vec::new();
-        for (path, part) in parts.iter().zip(map.files()) {
-            let table = table(&map.as_slice()[part.clone()], part.start);
-            let mut table =
-                table.map_err(|error| Error::format(format!("{}: {error}", path.display())))?;
-            table.sort_by(|a, b| a.name.cmp(&b.name));
-            list.append(&mut table);
-        }
-        let weights = Weights { map, list };
+        let mut weights = Weights::of_files(&parts)?;
+        // The files stay in their order, and the tensors of each get that of their names.
+        let of_file = |weight: &Weight| {
+            let files = weights.map.files().iter();
+            files
+                .take_while(|file| file.end <= weight.place.start)
+                .count()
+        };
+        weights
+            .list
+            .sort_by_cached_key(|weight| (of_file(weight), weight.name.clone()));
         if let Some(listed) = listed {
             weights.check(&listed)?;
         }
         Ok(weights)
+    }
+
+    /// Opens the file of an adapter. Its tensors keep the order that they have there.
+    pub fn of_adapter(path: &Path) -> Result<Weights> {
+        let mut weights = Weights::of_files(&[path.to_path_buf()])?;
+        weights.list.sort_by_key(|weight| weight.place.start);
+        Ok(weights)
+    }
+
+    /// Tensors that are in no file, and of which only this is known.
+    pub fn of_shapes(list: Vec<(String, Number, Vec<usize>)>) -> Weights {
+        let weight = |(name, number, shape)| Weight {
+            name,
+            number,
+            shape,
+            place: 0..0,
+        };
+        Weights {
+            map: Mapping::from_vec(Vec::new()),
+            list: list.into_iter().map(weight).collect(),
+        }
+    }
+
+    fn of_files(files: &[PathBuf]) -> Result<Weights> {
+        let map = Mapping::open_all(files)?;
+        let mut list = Vec::new();
+        for (path, part) in files.iter().zip(map.files()) {
+            let table = table(&map.as_slice()[part.clone()], part.start);
+            let mut table =
+                table.map_err(|error| Error::format(format!("{}: {error}", path.display())))?;
+            list.append(&mut table);
+        }
+        Ok(Weights { map, list })
     }
 
     /// Whether the files have what the list says, and nothing else.

@@ -25,7 +25,7 @@ pub struct Part {
     /// Its shape. The values of a row come first, as everywhere in this engine.
     pub dims: Vec<usize>,
     pub ty: TensorType,
-    values: Values,
+    pub values: Values,
 }
 
 /// Where the values of a tensor come from.

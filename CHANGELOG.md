@@ -54,6 +54,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   families, among them Llama, Mistral, Qwen 2 to 3.6, Gemma 1 to 4, gpt-oss, GLM-4 to
   4.7, DeepSeek 1 and 2, Phi, Granite, OLMo, LFM2 and 3, Cohere, EXAONE, ERNIE 4.5,
   Hunyuan, MiniCPM, Nemotron, Mamba and Falcon-H1.
+- **`smallm convert` takes LoRA adapters too**, as Hugging Face's PEFT library writes
+  them, and makes a file for `--lora` of one. Strengths for single matrices and
+  rank-stabilized LoRA count. Adapters may also change what expands DeepSeek 2's latent
+  keys and values, and what leads from one stream of Gemma 3n to another. Those were
+  refused before.
 - **`smallm quantize` writes a model with fewer bits for each weight.** It has all 36
   types of llama.cpp's `llama-quantize`, takes the same options and an importance
   matrix, and writes the same files, to the byte. Weights go through in pieces, so a

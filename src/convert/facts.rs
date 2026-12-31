@@ -67,6 +67,13 @@ impl From<&[String]> for Fact {
     }
 }
 
+impl From<&[u32]> for Fact {
+    fn from(list: &[u32]) -> Fact {
+        let bytes = list.iter().flat_map(|value| value.to_le_bytes());
+        Fact::List(ValueType::U32, list.len(), bytes.collect())
+    }
+}
+
 impl From<&[i32]> for Fact {
     fn from(list: &[i32]) -> Fact {
         let bytes = list.iter().flat_map(|value| value.to_le_bytes());

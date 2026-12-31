@@ -64,6 +64,7 @@ const SAMPLING: [(&str, &str, bool); 11] = [
 /// The numbers of weights in a model, from which it gets the label of its size.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Counts {
+    /// All of them. For an adapter it is those that it changes.
     pub all: usize,
     /// Those that every token uses.
     pub shared: usize,
@@ -71,6 +72,8 @@ pub struct Counts {
     pub expert: usize,
     /// How many experts there are, zero for a model without.
     pub experts: usize,
+    /// Whether it is only an adapter for a model.
+    pub is_adapter: bool,
 }
 
 /// What is known about a model.
@@ -83,6 +86,7 @@ pub struct About {
     languages: Vec<String>,
     /// `generation_config.json`
     sampling: Json,
+    is_adapter: bool,
 }
 
 impl About {
@@ -94,11 +98,12 @@ impl About {
         let json = |name: &str| read_json(&folder.join(name)).unwrap_or(Json::Null);
         let mut about = About {
             texts: Vec::new(),
-            bases: made_of(&card, "base_model", "", counts.all),
-            datasets: made_of(&card, "dataset", "datasets/", counts.all),
+            bases: made_of(&card, "base_model", "", &counts),
+            datasets: made_of(&card, "dataset", "datasets/", &counts),
             tags: lists(&card, ["tags", "pipeline_tag"]),
             languages: lists(&card, ["languages", "language"]),
             sampling: json("generation_config.json"),
+            is_adapter: counts.is_adapter,
         };
         for (key, entries) in TEXTS {
             let text = entries.iter().find_map(|entry| match card.get(entry)? {
@@ -122,7 +127,7 @@ impl About {
         };
         let folder = folder.file_name().and_then(|name| name.to_str());
         for name in [path, folder].into_iter().flatten() {
-            let id = Id::new(name, counts.all);
+            let id = Id::new(name, &counts);
             about.know("name", id.name.as_deref().map(title));
             about.know("organization", id.organization.as_deref().map(title));
             about.know("basename", id.basename);
@@ -134,7 +139,7 @@ impl About {
             about.texts.retain(|(key, _)| *key != "name");
             about.know("name", Some(name.to_string()));
         }
-        if counts.all > 0 {
+        if counts.all > 0 && !counts.is_adapter {
             about.know("size_label", Some(counts.label()));
         }
         about
@@ -168,7 +173,8 @@ impl About {
                 file = format!("{file}-{}", plain(text));
             }
         }
-        format!("{file}-{}.gguf", ty.to_uppercase())
+        let kind = if self.is_adapter { "-LoRA" } else { "" };
+        format!("{file}-{}{kind}.gguf", ty.to_uppercase())
     }
 
     /// Writes it all down.
@@ -249,7 +255,7 @@ fn lists(card: &Card, keys: [&str; 2]) -> Vec<String> {
 
 /// The models or the texts that a model was made of. The entry of the card has one of
 /// three names, and has a name or an address for each.
-fn made_of(card: &Card, key: &str, place: &str, weights: usize) -> Option<Vec<Json>> {
+fn made_of(card: &Card, key: &str, place: &str, counts: &Counts) -> Option<Vec<Json>> {
     let keys = [key.to_string(), format!("{key}s"), format!("{key}_sources")];
     // The set of texts is asked for in the plural first.
     let order = if key == "dataset" {
@@ -265,14 +271,14 @@ fn made_of(card: &Card, key: &str, place: &str, weights: usize) -> Option<Vec<Js
         _ => Vec::new(),
     };
     let read = |entry: Json| match entry {
-        Json::String(text) => source(&text, place, weights),
+        Json::String(text) => source(&text, place, counts),
         entry => entry,
     };
     Some(entries.into_iter().map(read).collect())
 }
 
 /// What a name or an address says about a model or a set of texts.
-fn source(text: &str, place: &str, weights: usize) -> Json {
+fn source(text: &str, place: &str, counts: &Counts) -> Json {
     let mut parts = Vec::new();
     let is_address = ["http://", "https://", "ssh://"];
     let is_address = is_address.iter().any(|start| text.starts_with(start));
@@ -284,7 +290,7 @@ fn source(text: &str, place: &str, weights: usize) -> Json {
         false => Some(text),
     };
     if let Some(id) = id {
-        let id = Id::new(id, weights);
+        let id = Id::new(id, counts);
         let mut add = |key: &str, text: Option<String>| {
             parts.extend(text.map(|text| (key.to_string(), Json::String(text))));
         };
@@ -371,9 +377,9 @@ enum Role {
 }
 
 impl Id {
-    /// Takes `id` apart, for a model with that many weights. A size in the name that is
-    /// far from that is the length of the context.
-    fn new(id: &str, weights: usize) -> Id {
+    /// Takes `id` apart, for a model with so many weights. A size in the name that is far
+    /// from that is the length of the context.
+    fn new(id: &str, counts: &Counts) -> Id {
         if id.contains(' ') {
             // A name for people.
             let name = Some(id.to_string());
@@ -391,7 +397,7 @@ impl Id {
             .split('-')
             .filter(|part| !part.is_empty())
             .enumerate()
-            .map(|(index, part)| role_of(part, index == 0, weights))
+            .map(|(index, part)| role_of(part, index == 0, counts))
             .collect();
 
         // A word such as `small` says nothing next to a number.
@@ -456,7 +462,7 @@ impl Id {
 }
 
 /// What a part of a name is, if it can be seen by itself, and how it is written.
-fn role_of(part: &str, is_first: bool, weights: usize) -> (String, Vec<Role>) {
+fn role_of(part: &str, is_first: bool, counts: &Counts) -> (String, Vec<Role>) {
     let small = part.to_ascii_lowercase();
     let number = small.strip_prefix("iter").or(small.strip_prefix('v'));
     if is_number(number.unwrap_or(&small)) {
@@ -467,6 +473,9 @@ fn role_of(part: &str, is_first: bool, weights: usize) -> (String, Vec<Role>) {
     }
     if is_first {
         return (part.to_string(), Vec::new());
+    }
+    if small == "lora" && counts.is_adapter {
+        return (part.to_string(), vec![Role::Type]);
     }
     if matches!(&small[..], "chat" | "instruct" | "vision" | "lora") {
         return (part.to_string(), vec![Role::Finetune]);
@@ -490,9 +499,14 @@ fn role_of(part: &str, is_first: bool, weights: usize) -> (String, Vec<Role>) {
         }
     };
     let thousands = "kmbt".find(letter).unwrap_or(0) as i32 + 1;
-    if let (Ok(number), true) = (size.parse::<f64>(), weights > 0) {
-        let apart = (number * 1000f64.powi(thousands) - weights as f64).abs();
-        if apart > (7 * weights / 8) as f64 {
+    if let (Ok(number), weights @ 1..) = (size.parse::<f64>(), counts.all) {
+        let size_of_name = number * 1000f64.powi(thousands);
+        let is_far = match counts.is_adapter {
+            // It may be for some of the layers only, so the model may be larger.
+            true => size_of_name < (weights / 8) as f64,
+            false => (size_of_name - weights as f64).abs() > (7 * weights / 8) as f64,
+        };
+        if is_far {
             // That is how long a text can be.
             return (format!("{size}{letter}"), vec![Role::Finetune]);
         }
@@ -551,7 +565,11 @@ mod tests {
 
     /// The parts of a name: basename, finetune, version and size.
     fn parts(name: &str, weights: usize) -> [Option<String>; 4] {
-        let id = Id::new(name, weights);
+        let counts = Counts {
+            all: weights,
+            ..Counts::default()
+        };
+        let id = Id::new(name, &counts);
         [id.basename, id.finetune, id.version, id.size]
     }
 
@@ -646,7 +664,7 @@ mod tests {
             let expected = expected.map(|text| (!text.is_empty()).then(|| text.to_string()));
             assert_eq!(parts(name, weights), expected, "{name}");
         }
-        let id = Id::new("./model", 0);
+        let id = Id::new("./model", &Counts::default());
         assert_eq!(
             (id.organization, id.name),
             (None, Some("model".to_string()))
@@ -673,6 +691,7 @@ mod tests {
                 shared: all / 2,
                 expert: all / 8,
                 experts,
+                is_adapter: false,
             };
             counts.label()
         };
@@ -685,7 +704,7 @@ mod tests {
 
     #[test]
     fn addresses_have_names() {
-        let read = |text: &str, place: &str| source(text, place, 0).to_text();
+        let read = |text: &str, place: &str| source(text, place, &Counts::default()).to_text();
         assert_eq!(
             read("Qwen/Qwen3-0.6B-Base", ""),
             r#"{"name":"Qwen3 0.6B Base","organization":"Qwen","repo_url":"https://huggingface.co/Qwen/Qwen3-0.6B-Base"}"#

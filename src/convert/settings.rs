@@ -56,28 +56,34 @@ const RERANK: &str = "<|im_start|>system\n\
 impl Settings {
     /// Reads the settings of the model in `folder`.
     pub fn read(folder: &Path) -> Result<Settings> {
-        let mut config = Config::read(folder)?;
-        let family = Family::of(&config)?;
-        config.complete(family.defaults());
-        let packed = config.get("quantization_config");
+        let mut settings = Settings::for_adapter(folder)?;
+        let packed = settings.config.get("quantization_config");
         let method = packed.and_then(|packed| packed.get("quant_method")?.as_str());
         // The experts of gpt-oss stay as they are.
-        let is_known = family.kind == Kind::GptOss && method == Some("mxfp4");
+        let is_known = settings.family.kind == Kind::GptOss && method == Some("mxfp4");
         if packed.is_some() && !is_known {
             return Err(Error::unsupported(
                 "converting a model whose weights are quantized already",
             ));
         }
+        if settings.name == "qwen3" && is_reranker(&settings.config, folder) {
+            settings.answers = Some(vocab::ids_of(folder, ["yes", "no"])?);
+        }
+        Ok(settings)
+    }
+
+    /// Reads those of a model that an adapter is for. Only its `config.json` has to be
+    /// there, and its weights may be quantized.
+    pub fn for_adapter(folder: &Path) -> Result<Settings> {
+        let mut config = Config::read(folder)?;
+        let family = Family::of(&config)?;
+        config.complete(family.defaults());
         // The later Nemotrons list what each layer is.
         let listed = config.get("layers_block_type").and_then(Json::as_array);
         if let Some(count) = listed.map(<[Json]>::len) {
             config.set("num_hidden_layers", Json::Whole(count as i128));
         }
         let layers = config.needed(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?;
-        let answers = match family.name == "qwen3" && is_reranker(&config, folder) {
-            true => Some(vocab::ids_of(folder, ["yes", "no"])?),
-            false => None,
-        };
         let mut settings = Settings {
             family,
             name: family.name,
@@ -85,7 +91,7 @@ impl Settings {
             config,
             layers,
             guessing: 0,
-            answers,
+            answers: None,
         };
         settings.complete()?;
         Ok(settings)

@@ -22,6 +22,7 @@
 //! | `apart.rs` | Those that are taken apart or turned. |
 //! | `packed.rs` | The experts of gpt-oss, whose weights have 4 bits already. |
 //! | `rows.rs` | Where the rows of a tensor are, and what is done to their values. |
+//! | `adapter.rs` | LoRA adapters, which only have what training changed. |
 //! | `vocab.rs` | The vocabulary: its tokens, and how text becomes tokens. |
 //! | `special.rs` | The tokens with a purpose, such as the one that ends a text. |
 //! | `pieces.rs` | Reads `tokenizer.model`. |
@@ -31,6 +32,7 @@
 //! | `facts.rs` | The metadata of the new file. |
 
 mod about;
+mod adapter;
 mod apart;
 mod checks;
 mod config;
@@ -58,7 +60,7 @@ mod samples;
 mod tests;
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::files;
@@ -68,6 +70,7 @@ use crate::quantize::{self, Mix, Plan, ReadRows, Rows};
 use crate::tensor::TensorType;
 use crate::threads::ThreadPool;
 use about::{About, Counts};
+use adapter::Adapter;
 use facts::{Fact, Facts};
 use family::Kind;
 use settings::Settings;
@@ -84,9 +87,12 @@ pub struct Options {
     /// How its vocabulary splits text into words, by the name that GGUF files have for
     /// it. It is only needed for a new one.
     pub splits_like: Option<String>,
+    /// For an adapter the folder of the model that it is for, if it is not where the adapter
+    /// says. The `config.json` in it is enough.
+    pub base: Option<PathBuf>,
 }
 
-/// A model that is to be converted.
+/// A model that is to be converted, or an adapter for one.
 pub struct Conversion {
     weights: Weights,
     parts: Vec<Part>,
@@ -100,6 +106,9 @@ impl Conversion {
     /// Reads all of the model in `folder` but its weights, and decides what becomes of
     /// each tensor. Nothing is written yet.
     pub fn new(folder: &Path, options: &Options) -> Result<Conversion> {
+        if Conversion::is_adapter(folder) {
+            return Conversion::of_adapter(folder, options);
+        }
         let mut settings = Settings::read(folder)?;
         let weights = Weights::open(folder)?;
         settings.look_at(&weights);
@@ -150,6 +159,33 @@ impl Conversion {
             about,
             mix,
             is_whole,
+        })
+    }
+
+    /// Whether there is a LoRA adapter in `folder`.
+    pub fn is_adapter(folder: &Path) -> bool {
+        adapter::is_in(folder)
+    }
+
+    fn of_adapter(folder: &Path, options: &Options) -> Result<Conversion> {
+        let adapter = Adapter::read(folder, options)?;
+        let about = About::read(folder, options.name.as_deref(), count(&adapter.parts));
+        let mut facts = Facts::default();
+        facts.set("general.architecture", adapter.architecture);
+        facts.set("general.type", "adapter");
+        facts.set("adapter.type", "lora");
+        about.tell(&mut facts);
+        facts.set("adapter.lora.alpha", adapter.alpha);
+        let tokens = &adapter.invocation[..];
+        facts.set("adapter.alora.invocation_tokens", tokens);
+        facts.set("general.quantization_version", quantize::FORMATS_VERSION);
+        Ok(Conversion {
+            weights: adapter.weights,
+            parts: adapter.parts,
+            facts,
+            about,
+            mix: adapter.mix,
+            is_whole: true,
         })
     }
 
@@ -274,8 +310,18 @@ fn check_vocabulary(facts: &Facts, parts: &[Part]) -> Result<()> {
 fn count(parts: &[Part]) -> Counts {
     let mut counts = Counts::default();
     let mut matrices = 0;
+    // The two matrices of an adapter count as the large one that they are for.
+    let mut cols = 0;
     for part in parts {
-        let size: usize = part.dims.iter().product();
+        let mut size: usize = part.dims.iter().product();
+        if part.name.ends_with(".lora_a") {
+            counts.is_adapter = true;
+            cols = part.dims[0];
+            continue;
+        }
+        if part.name.ends_with(".lora_b") {
+            size = size / part.dims[0].max(1) * cols;
+        }
         counts.all += size;
         // The last dimension is that of the experts.
         let is_of_experts = part.name.contains("_exps.");

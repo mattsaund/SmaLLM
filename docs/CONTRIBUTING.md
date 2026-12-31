@@ -114,6 +114,7 @@ SmaLLM/
 │   │   ├── apart.rs         tensors that are taken apart or turned
 │   │   ├── packed.rs        gpt-oss's experts, which have 4 bits already
 │   │   ├── rows.rs          the rows of a tensor, in a new order or changed
+│   │   ├── adapter.rs       LoRA adapters, whose matrices follow those rows
 │   │   ├── vocab.rs         the vocabulary, and how it splits text
 │   │   ├── special.rs       tokens with a purpose, and the chat template
 │   │   ├── pieces.rs        reads tokenizer.model

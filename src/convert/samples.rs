@@ -1738,9 +1738,8 @@ impl Model {
                 1 => "model.safetensors".to_string(),
                 files => format!("model-{:05}-of-{files:05}.safetensors", index + 1),
             };
-            let (mut entries, mut data) = (Vec::new(), Vec::new());
+            let mut tensors = Vec::new();
             for (tensor, shape) in some {
-                let start = data.len();
                 // Weights with 4 bits, and the numbers that they are multiplied with.
                 let is_packed = tensor.ends_with("_blocks") || tensor.ends_with("_scales");
                 let ty = if is_packed { "U8" } else { self.ty };
@@ -1749,30 +1748,11 @@ impl Model {
                     _ if is_packed => (110.0, 124.0),
                     _ => (-0.1, 0.1),
                 };
-                for value in rng.floats(shape.iter().product(), range.0, range.1) {
-                    match ty {
-                        "U8" => data.push(value as u8),
-                        "F32" => data.extend(value.to_le_bytes()),
-                        "F16" => data.extend(f32_to_f16(value).to_le_bytes()),
-                        _ => data.extend(((value.to_bits() >> 16) as u16).to_le_bytes()),
-                    }
-                }
-                entries.push(format!(
-                    "\"{tensor}\":{{\"dtype\":\"{}\",\"shape\":{shape:?},\
-                     \"data_offsets\":[{start},{}]}}",
-                    ty,
-                    data.len()
-                ));
+                let values = rng.floats(shape.iter().product(), range.0, range.1);
+                tensors.push((tensor.clone(), ty, shape.clone(), values));
                 places.push(format!("\"{tensor}\": \"{name}\""));
             }
-            let header = format!(
-                "{{\"__metadata__\":{{\"format\":\"pt\"}},{}}}",
-                entries.join(",")
-            );
-            let mut file = (header.len() as u64).to_le_bytes().to_vec();
-            file.extend(header.as_bytes());
-            file.extend(data);
-            std::fs::write(folder.join(name), file).unwrap();
+            std::fs::write(folder.join(name), safetensors(&tensors)).unwrap();
         }
         if self.files > 1 {
             let index = format!("{{\"weight_map\": {{{}}}}}", places.join(", "));
@@ -1780,6 +1760,107 @@ impl Model {
         }
     }
 }
+
+/// A tensor: its name, the type of its numbers, its shape and its values.
+pub type Tensor = (String, &'static str, Vec<usize>, Vec<f32>);
+
+/// A `safetensors` file with these tensors.
+pub fn safetensors(tensors: &[Tensor]) -> Vec<u8> {
+    let (mut entries, mut data) = (Vec::new(), Vec::new());
+    for (name, ty, shape, values) in tensors {
+        let start = data.len();
+        for value in values {
+            match *ty {
+                "U8" => data.push(*value as u8),
+                "F32" => data.extend(value.to_le_bytes()),
+                "F16" => data.extend(f32_to_f16(*value).to_le_bytes()),
+                _ => data.extend(((value.to_bits() >> 16) as u16).to_le_bytes()),
+            }
+        }
+        entries.push(format!(
+            "\"{name}\":{{\"dtype\":\"{ty}\",\"shape\":{shape:?},\"data_offsets\":[{start},{}]}}",
+            data.len()
+        ));
+    }
+    let header = format!(
+        "{{\"__metadata__\":{{\"format\":\"pt\"}},{}}}",
+        entries.join(",")
+    );
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend(header.as_bytes());
+    file.extend(data);
+    file
+}
+
+/// The rank of the adapters, and what their settings are.
+pub const RANK: usize = 4;
+const ADAPTER: &str = r#"{"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": 4, "lora_alpha": 6,
+    "base_model_name_or_path": "somebody/a-model", "use_rslora": false, "use_dora": false,
+    "alpha_pattern": {}, "rank_pattern": {}, "init_lora_weights": true, "bias": "none"}"#;
+
+impl Model {
+    /// Writes a LoRA adapter for the model into `folder`. It changes every matrix but the
+    /// tables of tokens and those with one of `without` in their names. With `with_table` it
+    /// changes the table that reads tokens as well, and has a norm.
+    pub fn write_adapter(&self, folder: &Path, without: &[&str], with_table: bool) {
+        let mut rng = Rng(0xada);
+        let mut tensors: Vec<Tensor> = Vec::new();
+        let mut put = |name: String, shape: [usize; 2]| {
+            let values = rng.floats(shape[0] * shape[1], -0.1, 0.1);
+            tensors.push((name, self.ty, shape.to_vec(), values));
+        };
+        for (name, shape) in self.tensors() {
+            let Some(module) = name.strip_suffix(".weight") else {
+                continue;
+            };
+            let module = format!("base_model.model.{module}");
+            let is_table = TABLES.iter().any(|table| module.ends_with(table));
+            let &[rows, cols] = &shape[..] else {
+                continue;
+            };
+            if is_table {
+                if with_table && !module.ends_with("lm_head") {
+                    put(format!("{module}.lora_embedding_A"), [RANK, rows]);
+                    put(format!("{module}.lora_embedding_B"), [cols, RANK]);
+                }
+                continue;
+            }
+            if without.iter().any(|part| module.contains(part)) {
+                continue;
+            }
+            // GPT-2 has a row for each input. StarCoder2 only has the names.
+            let is_turned = self.name == "gpt2-tiny" && module.contains(".c_");
+            let (outputs, inputs) = match is_turned {
+                true => (cols, rows),
+                false => (rows, cols),
+            };
+            put(format!("{module}.lora_A.weight"), [RANK, inputs]);
+            put(format!("{module}.lora_B.weight"), [outputs, RANK]);
+        }
+        if with_table {
+            let norm = "base_model.model.model.layers.0.input_layernorm.weight".to_string();
+            let values = rng.floats(16, -0.1, 0.1);
+            tensors.push((norm, self.ty, vec![16], values));
+        }
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("adapter_config.json"), ADAPTER).unwrap();
+        let file = safetensors(&tensors);
+        std::fs::write(folder.join("adapter_model.safetensors"), file).unwrap();
+    }
+}
+
+/// The names of the matrices that have a row for each token.
+const TABLES: [&str; 9] = [
+    "embed_tokens",
+    "embed_tokens_per_layer",
+    "embeddings",
+    "embed_in",
+    "wte",
+    "wpe",
+    "lm_head",
+    "embed_out",
+    "shared_head.head",
+];
 
 /// A `tokenizer.model` with the tokens of a purpose, one for each byte, and a few more.
 fn pieces() -> Vec<u8> {

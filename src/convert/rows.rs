@@ -64,6 +64,37 @@ impl Change {
     }
 }
 
+/// How the rows of a matrix lie in a tensor.
+#[derive(Clone, Copy)]
+pub struct Grid {
+    /// The number of the tensor.
+    pub index: usize,
+    /// How far a row is from the one before it, and a value from the one before it.
+    pub steps: [usize; 2],
+}
+
+impl Grid {
+    /// The same matrix with its columns for rows.
+    fn turned(self) -> Grid {
+        let [down, right] = self.steps;
+        Grid {
+            steps: [right, down],
+            ..self
+        }
+    }
+}
+
+/// A matrix that is in no file, but is the product of two that are.
+#[derive(Clone, Copy)]
+pub struct Product {
+    /// The first has the rows of the product, and the second its columns.
+    pub factors: [Grid; 2],
+    /// How many columns the first has, and rows the second.
+    pub rank: usize,
+    /// How many columns the product has.
+    pub cols: usize,
+}
+
 impl Rows {
     /// `each` rows with `cols` values from each of these tensors. They start at the row
     /// that is given with it.
@@ -110,6 +141,110 @@ impl Rows {
 
     pub fn changed(self, change: Change) -> Rows {
         Rows { change, ..self }
+    }
+
+    /// Multiplies the values with one more factor.
+    pub fn times(mut self, factor: f32) -> Rows {
+        if factor != 1.0 {
+            let one = (0..usize::MAX, factor);
+            match &mut self.change {
+                Change::Times(factors) => factors.push(one),
+                change => *change = Change::Times(vec![one]),
+            }
+        }
+        self
+    }
+
+    /// How many rows come from each tensor.
+    pub fn each(&self) -> usize {
+        self.each
+    }
+
+    /// The numbers of the tensors that they are in.
+    pub fn tensors(&self) -> impl Iterator<Item = usize> + '_ {
+        self.from.iter().map(|(index, _)| *index)
+    }
+
+    /// The same rows of the tensor with the number `index`.
+    pub fn of_tensor(mut self, index: usize) -> Rows {
+        self.from.iter_mut().for_each(|from| from.0 = index);
+        self
+    }
+
+    /// The columns of these rows, of which there are `count`, for rows of one tensor.
+    pub fn turned_around(self, count: usize) -> Rows {
+        let [down, right] = self.steps;
+        Rows {
+            each: count,
+            steps: [right, down],
+            ..self
+        }
+    }
+
+    /// Finds the two matrices whose product has these rows, where the tensors that they are
+    /// in are products themselves, which `of` knows. The first matrix has a row for each of
+    /// these, and the second a column for each of their values. With `is_stacked` there is
+    /// such a pair for each tensor, one after the other. Returns `None` if there are no two
+    /// matrices for all of them.
+    pub fn factors(
+        &self,
+        is_stacked: bool,
+        of: &dyn Fn(usize) -> Option<Product>,
+    ) -> Option<[Rows; 2]> {
+        let (mut lefts, mut rights) = (Vec::new(), Vec::new());
+        let mut shape = None;
+        for &(index, first) in &self.from {
+            let product = of(index)?;
+            let [mut left, mut right] = product.factors;
+            let (mut row, mut col) = (first / product.cols, first % product.cols);
+            let [mut down, across] = self.steps;
+            if across == 1 {
+                // Rows of the product.
+                if self.each > 1 && down % product.cols != 0 {
+                    return None;
+                }
+                down /= product.cols;
+            } else if across == product.cols {
+                // Its columns. They are the rows of the product of the two, turned and in
+                // the other order.
+                (left, right) = (right.turned(), left.turned());
+                (row, col) = (col, row);
+            } else {
+                return None;
+            }
+            let steps = [down * left.steps[0], left.steps[1]];
+            let own = (steps, right.steps, product.rank);
+            if *shape.get_or_insert(own) != own {
+                return None;
+            }
+            lefts.push((left.index, row * left.steps[0]));
+            rights.push((right.index, col * right.steps[1]));
+        }
+        if !is_stacked {
+            rights.dedup();
+        }
+        let (left_steps, right_steps, rank) = shape?;
+        let is_linear = matches!(self.change, Change::Nothing | Change::Times(_));
+        if !is_linear || (!is_stacked && rights.len() != 1) {
+            return None;
+        }
+        let left = Rows {
+            from: lefts,
+            each: self.each,
+            steps: left_steps,
+            heads: self.heads,
+            places: Vec::new(),
+            change: self.change.clone(),
+        };
+        let right = Rows {
+            from: rights,
+            each: rank,
+            steps: right_steps,
+            heads: 0,
+            places: self.places.clone(),
+            change: Change::Nothing,
+        };
+        Some([left, right])
     }
 
     /// These rows and then those of `other`, for two tensors whose values are not changed.

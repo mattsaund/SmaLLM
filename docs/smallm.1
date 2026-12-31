@@ -748,6 +748,8 @@ List every tensor with its format and shape
 Makes a GGUF file of a model as Hugging Face has them: a folder with config.json, the vocabulary and .safetensors files. It is the file that llama.cpp's convert_hf_to_gguf.py writes. Without a name for it it goes into the folder.
 .PP
 With a type such as Q4_K_M the model is quantized in the same step. 'smallm quantize' has all types and more options for that.
+.PP
+A folder with a LoRA adapter (adapter_config.json) becomes a file for \-\-lora, as convert_lora_to_gguf.py makes it.
 .TP
 \fB\-\-outfile\fR \fIvalue\fR
 The new file, as may be said after the folder
@@ -760,6 +762,9 @@ An importance matrix, a file of 'smallm imatrix' or llama\-imatrix, for types wi
 .TP
 \fB\-\-allow\-requantize\fR
 Round weights again that have few bits already, as in gpt\-oss. MXFP4_MOE keeps those
+.TP
+\fB\-\-base\fR \fIvalue\fR
+For a LoRA adapter, the folder of the model that it was trained for. Only config.json has to be in it
 .TP
 \fB\-\-model\-name\fR \fIvalue\fR
 What the model is called (default: what its files say, or the folder)

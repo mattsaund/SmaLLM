@@ -504,6 +504,21 @@ The part of a model that sees or hears is left out. A vocabulary that nobody has
 for is recognized by the expressions in its `tokenizer.json`, and `--pre` names its kind
 where that is not enough.
 
+A LoRA adapter as Hugging Face's PEFT library writes it, a folder with
+`adapter_config.json` and `adapter_model.safetensors`, becomes a file for `--lora`:
+
+```sh
+smallm convert my-adapter --base Qwen3-0.6B           # writes my-adapter/My-Adapter-F32-LoRA.gguf
+smallm run Qwen3-0.6B --lora my-adapter/My-Adapter-F32-LoRA.gguf
+```
+
+`--base` is the folder of the model that it was trained for, and `config.json` alone is
+enough there. The file is the one that llama.cpp's `convert_lora_to_gguf.py` writes, with
+one difference: strengths that are set by the root of the rank (`use_rslora`) or for single
+matrices (`alpha_pattern`) count here. Adapters are made for all of the families above,
+but not of matrices that a GGUF file joins into one, as in Qwen3.5's gated delta nets.
+Those with DoRA, or with tokens of their own, have to be merged into the model first.
+
 **Making a model smaller.** `smallm quantize` writes a model with fewer bits for
 each weight, from one with 16 or 32:
 
