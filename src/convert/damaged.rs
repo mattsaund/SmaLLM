@@ -105,7 +105,7 @@ fn damage(path: &Path, rng: &mut Rng) {
     let start = if is("safetensors") { 8 } else { 0 };
     let table = match start {
         0 => bytes.len(),
-        _ => usize::from_le_bytes(bytes[..8].try_into().unwrap()),
+        _ => u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize,
     };
     let text = std::str::from_utf8(&bytes[start..][..table]).ok();
     let json = text.and_then(|text| Json::parse(&without_infinities(text)).ok());

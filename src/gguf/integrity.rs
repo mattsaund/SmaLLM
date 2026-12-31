@@ -205,6 +205,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(any(target_os = "openbsd", target_vendor = "apple"), allow(dead_code))]
     fn open(model: &Model) -> Arc<Mapping> {
         Arc::new(Mapping::open(&model.0).unwrap())
     }
