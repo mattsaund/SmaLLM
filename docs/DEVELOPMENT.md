@@ -417,46 +417,117 @@ the board before.
 
 Raspberry Pi 5 with 8 GB: four Cortex-A76 cores at 2.4 GHz with the dot
 product extension but no i8mm, 512 KB of L2 cache each and 2 MB of L3,
-LPDDR4X memory, an SD card, and Debian 13 with Raspberry Pi's 6.18 kernel. Its
-fan runs at full speed all the time, so a run starts at about 45°C. Measured
-2026-12-08 with SmaLLM 0.7.3.
+LPDDR4X memory, an SD card that reads about 90 MB/s, and Debian 13 with
+Raspberry Pi's 6.18 kernel for every model, whose pages have 4 KB. Measured
+first on 2026-12-08 with SmaLLM 0.7.3, and again on 2026-12-30 with 0.8.4.
 
-Everything passes there: clippy, the check with Rust 1.85, the 610 tests of
-the workspace, and the golden tests of the 25 models that the desktop keeps.
+**It needs its 5 A supply.** On one that gives 3 A
+(`/proc/device-tree/chosen/power/max_current`), four threads pulled the 5 V input
+down to 4.76 V, and the board dropped off the network twice within ten minutes.
+On 5 A the input stays above 5.05 V, and hours of runs went through.
+
+**Four busy threads heat it to 80°C in about 70 seconds**, with its fan at full
+speed. The firmware begins to slow the cores there. A run for a table is
+short and starts below 60°C.
+
+Everything passes there: clippy, the check with Rust 1.85, the tests of the
+workspace, and the golden tests of the models that the desktop keeps.
 gpt-oss-20b (12.1 GB) and Inkling 2 Mini (9.1 GB) are larger than the board's
-memory and pass too, reading their pages again from the SD card at about 72
-MB/s, in 300 seconds for both. 14 of the 15 device tests pass on its GPU
-(below). The last, `the_gpu_computes_what_the_cpu_does`, runs for more than
-15 minutes there, and was cut off twice before it ended.
+memory and pass too, reading their pages again from the SD card, in 300 seconds
+for both.
 
 ### Against llama.cpp and Ollama
 
-SmaLLM 0.7.3's published static program, which the installer gives a Pi,
-against llama.cpp b12870's `ubuntu-arm64` release (its `armv8.2_2` CPU
-variant) and Ollama 0.40.18, with `tools/reference/speed.py`: a 128-token
+SmaLLM 0.8.4's published static program, which the installer gives a Pi,
+against llama.cpp b13642's `ubuntu-arm64` release (its `armv8.2_2` CPU
+variant) and Ollama 0.40.26, with `tools/reference/speed.py`: a 128-token
 prompt and 64 tokens generated after it, the engines in turns, each run
-started under 60°C, best of three. On all four cores with 4 threads, tokens
-per second, prompt / generation:
+started under 60°C, best of three. Tokens per second, prompt / generation, on
+all four cores:
 
 | Model | SmaLLM | llama.cpp | llama.cpp, tuned | Ollama |
 |---|---|---|---|---|
-| SmolLM2 135M | **902** / **100** | 277 / 92.9 | 277 / 92.9 | 300 / 92.5 |
-| Qwen3 0.6B | **229** / **27.5** | 153 / 25.0 | 153 / 25.3 | 182 / 25.0 |
-| Qwen3.5 0.8B | **176** / **18.8** | 111 / 15.9 | 111 / 16.0 | 126 / 15.5 |
-| Llama 3.2 1B | **126** / **14.6** | 76.6 / 14.0 | 76.6 / 13.9 | 101 / 14.1 |
+| SmolLM2 135M | **916** / **97.8** | 283 / 92.1 | 283 / 92.2 | 307 / 92.0 |
+| Gemma 3 270M | **883** / 43.8 | 318 / 44.5 | 318 / **44.7** | 337 / 43.7 |
+| LFM2.5 350M | **413** / **49.7** | 259 / 48.7 | 259 / 48.4 | Not measured |
+| Granite 4.0 H 350M | **305** / **36.4** | 212 / 29.9 | 212 / 29.9 | 232 / 30.6 |
+| Falcon-H1 0.5B | **186** / **26.7** | 129 / 21.3 | 128 / 21.4 | 142 / 21.2 |
+| Qwen3 0.6B | **239** / **27.4** | 154 / 25.4 | 155 / 25.2 | 183 / 24.6 |
+| Qwen3.5 0.8B | **175** / **18.3** | 112 / 15.7 | 112 / 15.6 | 126 / 15.6 |
+| Llama 3.2 1B | **129** / **14.2** | 76.9 / 13.6 | 77.1 / 13.6 | 98.9 / 13.7 |
 
-SmaLLM reads prompts 1.5 to 3.3 times as fast as llama.cpp and 1.2 to 3.0
-times as fast as Ollama. It generates 4 to 18 percent faster than llama.cpp
-and 3 to 21 percent faster than Ollama. Tuning llama.cpp's threads changes it
-by 1.2 percent at most here.
+And with two threads on two of the cores:
 
-The board's power supply cut the rest short. It negotiates 3 A
-(`/proc/device-tree/chosen/power/max_current`), where a Pi 5 asks for 5 A.
-Under four threads the 5 V input falls from 5.00 V to 4.76 V, and the board
-dropped off the network twice, about 10 and 5 minutes into four-thread runs,
-the second time while LFM2.5 350M ran. Its system log lives in memory, so
-nothing of either drop survived the restart. LFM2.5 350M and Granite 4.0 H
-350M on four threads, and the runs on two threads, are still to measure.
+| Model | SmaLLM | llama.cpp | llama.cpp, tuned | Ollama |
+|---|---|---|---|---|
+| SmolLM2 135M | **528** / **80.7** | 147 / 75.0 | 147 / 75.0 | 160 / 78.0 |
+| Gemma 3 270M | **545** / **43.3** | 170 / 43.2 | 170 / 43.2 | 183 / 42.8 |
+| LFM2.5 350M | **225** / **53.9** | 137 / 48.2 | 137 / 48.2 | Not measured |
+| Granite 4.0 H 350M | **176** / **40.1** | 117 / 36.7 | 118 / 36.4 | 138 / 32.2 |
+| Falcon-H1 0.5B | **107** / **29.8** | 70.5 / 26.6 | 70.3 / 26.6 | 84.6 / 23.5 |
+| Qwen3 0.6B | **132** / **28.9** | 82.1 / 24.4 | 82.1 / 24.2 | 105 / 25.2 |
+| Qwen3.5 0.8B | **100** / **20.1** | 63.5 / 17.1 | 63.5 / 17.2 | 72.4 / 18.5 |
+| Llama 3.2 1B | **68.9** / **15.6** | 41.2 / 14.0 | 41.3 / 14.0 | 54.4 / 14.6 |
+
+SmaLLM reads prompts 1.4 to 3.2 times as fast as llama.cpp on four threads, and
+1.5 to 3.6 times on two. It generates up to 25 percent faster, but for Gemma 3
+270M on four threads, where it is 2 percent behind. Ollama ended LFM2.5's answers
+before 64 tokens.
+
+### How many threads generate the fastest
+
+Six of the eight models above generate faster on two threads than on four, with
+SmaLLM. The memory gives 13 to 14 GB/s, whatever asks for it, and two cores ask for
+as much. More of them read in more places at once, between which the memory has to
+switch. Tokens per second by the number of threads, 64 tokens after a prompt of
+32:
+
+| Model | 1 | 2 | 3 | 4 | 3, small pieces | 4, small pieces |
+|---|---|---|---|---|---|---|
+| SmolLM2 135M | 52.1 | 82.7 | 99.2 | 99.2 | 98.7 | **104** |
+| Gemma 3 270M | 34.5 | 43.7 | 45.9 | 44.6 | 47.0 | **47.1** |
+| Llama 3.2 1B | 9.6 | **15.7** | 15.1 | 14.3 | 15.6 | 15.6 |
+| LFM2.5 350M | 32.0 | **54.2** | 52.6 | 50.4 | | |
+| Granite 4.0 H 350M | 28.7 | **40.3** | 37.0 | 36.0 | | |
+| Falcon-H1 0.5B | 21.3 | **30.0** | 28.0 | 26.8 | | |
+| Qwen3 0.6B | 18.3 | **30.4** | 29.3 | 28.0 | | |
+| Qwen3.5 0.8B | 13.2 | **20.1** | 19.3 | 18.4 | | |
+| Granite 3.1 1B A400M | 24.6 | **42.2** | 41.2 | 39.0 | | |
+
+A thread takes 1/32 of a matrix at a time. A small piece is 16 KB of it, so that
+threads read next to each other. Pieces of 8 KB are no faster and those of 4 KB
+slower, since handing them out costs time too. With two threads small pieces lose 3
+to 11 percent.
+
+So SmaLLM finds the way by itself since then (`src/model/pace.rs`). It times steps
+in turns, since the memory slows down by 4 percent within the first seconds, as it
+gets warm. Tokens per second with that, for 128 tokens after a prompt of 128, best
+of two, and the threads it was on in the end:
+
+| Model | 4 threads, as before | Finds its way | Threads |
+|---|---|---|---|
+| SmolLM2 135M | 97.1 | **100.6** | 4, small pieces |
+| Gemma 3 270M | 42.9 | **44.8** | 3 |
+| LFM2.5 350M | 49.0 | **52.6** | 2 |
+| Granite 4.0 H 350M | 35.5 | **39.2** | 2 |
+| Falcon-H1 0.5B | 26.1 | **28.2** | 2 |
+| Qwen3 0.6B | 26.4 | **28.5** | 3 |
+| Qwen3.5 0.8B | 17.8 | **19.3** | 2 |
+| Llama 3.2 1B | 14.1 | **15.2** | 2 |
+| Granite 3.1 1B A400M | 37.2 | **39.6** | 3 |
+
+Prompts are read as fast as before. A token costs less power too. These are the
+watts that the board's own regulators give, 3.1 to 3.3 of them when it is idle.
+What the power supply loses comes on top:
+
+| Model | 4 threads, as before | Finds its way |
+|---|---|---|
+| Llama 3.2 1B | 7.9 W, 0.55 J a token | 7.0 W, **0.44 J** |
+| Qwen3 0.6B | 7.7 W, 0.30 J | 7.5 W, **0.27 J** |
+| Falcon-H1 0.5B | 7.1 W, 0.28 J | 6.6 W, **0.24 J** |
+
+On the A733 the first guess, its two Cortex-A76 cores, is the right one. The search
+costs 2 percent there of the first 64 tokens of SmolLM2 135M, and 0.2 of 256.
 
 ### Cold starts from an SD card
 

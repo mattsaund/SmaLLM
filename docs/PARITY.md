@@ -7,10 +7,10 @@ move.
 
 State as of SmaLLM 0.8.4 (2026-12-24), against llama.cpp b12870 and Ollama
 0.40.18. The tables of speed and memory were measured for 0.7.8 (2026-12-09) on a quiet
-machine, but for the rows of files that were not kept (Llama 3.2 1B in the
-low-bit formats, and LFM3 in Q4_0 and Nemotron on the A733), which are 0.6.1's
-against b12858, the Raspberry Pi 5's table, which is 0.7.3's (the board was
-off), and Ollama on the M4, which is 0.7.0's. Features of llama.cpp are
+machine. Those of the two ARM boards are 0.8.4's, against b13642 and Ollama
+0.40.26. The rows of files that were not kept (Llama 3.2 1B in the low-bit
+formats, and LFM3 in Q4_0 and Nemotron on the A733) are 0.6.1's against b12858,
+and Ollama on the M4 is 0.7.0's. Features of llama.cpp are
 counted from its source (see "Keeping this page current" below). Ollama's were
 tried on 0.40.18 or read in its release notes where that was possible. The
 rest is what is known of it.
@@ -103,22 +103,24 @@ file shares them. [BENCHMARKS.md](BENCHMARKS.md#trade-offs) has the trade-offs.
 ## Measured on ARM
 
 Allwinner A733 (2 Cortex-A76 at 2.0 GHz and 6 Cortex-A55, dot product, no
-i8mm, 12 GB), on the two A76 cores with 2 threads. The same method, with
-llama.cpp b12858's ARM64 build and Ollama 0.40.18, a 128-token prompt, each run
-started below 62°C, best of three. llama.cpp is the same within 1 percent with
-its threads tuned.
+i8mm, 12 GB), on the two A76 cores with 2 threads. The same method, on
+2026-12-30: SmaLLM 0.8.4's published static program against llama.cpp b13642's
+ARM64 build and Ollama 0.40.26, a 128-token prompt, each run started below 62°C,
+best of three. llama.cpp is the same within 1 percent with its threads tuned.
+Ollama ended LFM2.5's answers before 64 tokens. The last six rows are older,
+SmaLLM 0.6.1 against llama.cpp b12858, since those models were not kept.
 [DEVELOPMENT.md](DEVELOPMENT.md) has the details.
 
 | Model | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|---|---|---|
-| SmolLM2 135M | **412** | 120 | 131 | **60.8** | 55.7 | 56.8 |
-| Gemma 3 270M | **432** | 139 | 148 | **31.9** | 31.8 | 31.7 |
-| LFM2.5 350M | **179** | 110 | 144 | **38.2** | 33.7 | 35.6 |
-| Granite 4.0 H 350M | **141** | 95.2 | 112 | **31.9** | 25.5 | 25.6 |
-| Falcon-H1 0.5B | **86.0** | 57.2 | 68.5 | **23.4** | 18.3 | 18.6 |
-| Qwen3 0.6B | **101** | 66.2 | 80.6 | **20.6** | 16.8 | 17.3 |
-| Qwen3.5 0.8B | **80.7** | 48.8 | 59.3 | **15.5** | 12.7 | 13.1 |
-| Llama 3.2 1B | **53.7** | 29.2 | 43.1 | **11.6** | 10.1 | 10.8 |
+| SmolLM2 135M | **416** | 121 | 131 | **59.6** | 54.6 | 55.5 |
+| Gemma 3 270M | **434** | 139 | 148 | **31.5** | **31.5** | 31.2 |
+| LFM2.5 350M | **178** | 111 | Not measured | **37.6** | 33.8 | Not measured |
+| Granite 4.0 H 350M | **142** | 95.8 | 111 | **31.1** | 25.1 | 25.4 |
+| Falcon-H1 0.5B | **87.1** | 57.4 | 68.6 | **22.9** | 18.3 | 18.7 |
+| Qwen3 0.6B | **107** | 66.6 | 85.5 | **20.3** | 16.6 | 17.3 |
+| Qwen3.5 0.8B | **80.5** | 49.3 | 58.2 | **15.3** | 12.7 | 13.6 |
+| Llama 3.2 1B | **54.7** | 29.5 | 42.6 | **11.4** | 10.1 | 10.6 |
 | LFM3 1.7B (Q4_0) | 41.5 | **44.5** | 42.6 | **8.9** | 8.5 | 8.6 |
 | Nemotron 3.5 Bolt E4B | **19.5** | 8.4 | Not measured | **2.9** | 2.6 | Not measured |
 | Llama 3.2 1B (Q2_K) | **49.5** | 13.4 | Not measured | **10.7** | 8.6 | Not measured |
@@ -141,19 +143,24 @@ llama.cpp's 1,370 MB after one request. The board restarted three times under
 full load during these runs (power or heat), and each run was done again.
 
 Raspberry Pi 5 (4 Cortex-A76 at 2.4 GHz, dot product, no i8mm, 8 GB), on all
-four cores with 4 threads. SmaLLM 0.7.3's published static program against
-llama.cpp b12870 and Ollama 0.40.18, the same method, each run started below
-60°C, best of three. llama.cpp is the same within 1.2 percent with its threads
-tuned. The board dropped off twice under four threads on its 3 A power
-supply, so two models and the runs on two threads are still to come
-([DEVELOPMENT.md](DEVELOPMENT.md)).
+four cores with 4 threads. The same versions and method on the same day, each run
+started below 60°C. llama.cpp is the same within 1 percent with its threads tuned.
 
 | Model | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|---|---|---|
-| SmolLM2 135M | **902** | 277 | 300 | **100** | 92.9 | 92.5 |
-| Qwen3 0.6B | **229** | 153 | 182 | **27.5** | 25.0 | 25.0 |
-| Qwen3.5 0.8B | **176** | 111 | 126 | **18.8** | 15.9 | 15.5 |
-| Llama 3.2 1B | **126** | 76.6 | 101 | **14.6** | 14.0 | 14.1 |
+| SmolLM2 135M | **916** | 283 | 307 | **97.8** | 92.2 | 92.0 |
+| Gemma 3 270M | **883** | 318 | 337 | 43.8 | **44.7** | 43.7 |
+| LFM2.5 350M | **413** | 259 | Not measured | **49.7** | 48.7 | Not measured |
+| Granite 4.0 H 350M | **305** | 212 | 232 | **36.4** | 29.9 | 30.6 |
+| Falcon-H1 0.5B | **186** | 129 | 142 | **26.7** | 21.4 | 21.2 |
+| Qwen3 0.6B | **239** | 155 | 183 | **27.4** | 25.4 | 24.6 |
+| Qwen3.5 0.8B | **175** | 112 | 126 | **18.3** | 15.7 | 15.6 |
+| Llama 3.2 1B | **129** | 77.1 | 98.9 | **14.2** | 13.6 | 13.7 |
+
+All but the first two generate faster on two threads with SmaLLM. The version
+after 0.8.4 finds that by itself, and generates 4 to 10 percent faster than here.
+[DEVELOPMENT.md](DEVELOPMENT.md) has the runs on two threads, and what a token
+costs in power.
 
 ## Measured on GPUs
 
@@ -347,13 +354,13 @@ seconds (llama.cpp 1.3 and 2.3).
 **Ahead:** memory (7 to 156 times less of a process's own on CPUs, 2 to 9
 times on GPUs), size (about 60 percent of llama.cpp's CPU libraries, less
 than a fifth with its server), and prompts. Those are 1.5 to 1.6 times as fast on average on
-x86, and 1.5 to 7 times on ARM's Q4_K_M and low-bit files. On GPUs they are ahead
+x86, and 1.4 to 7 times on ARM's Q4_K_M and low-bit files. On GPUs they are ahead
 of the best llama.cpp build on 14 of 16 measurements of plain models, on 8 of
 11 mixtures of experts and hybrids on NVIDIA's cards and on all 6 on the M4,
 and of Ollama on all 12 it was measured on.
 Generation is ahead of llama.cpp's release on 28 of 29 models and formats on
-x86, on all 14 on the A733 and on all 4 on the Raspberry Pi 5, and with four
-clients. Encoders of images and sounds are ahead on all 16 measured on x86,
+x86, on 13 of 14 on the A733 and level on one, on 7 of 8 on the Raspberry Pi 5,
+and with four clients. Encoders of images and sounds are ahead on all 16 measured on x86,
 1.46 times as fast on average. On NVIDIA's cards it is ahead of the best
 llama.cpp build on all 12 measurements of plain models, by 3 to 29 percent, and
 of Ollama on all 8, and on 8 of 11 mixtures of experts and hybrids, by up to 38
@@ -363,7 +370,7 @@ six hybrids and mixtures.
 
 **At parity:** generation against Ollama and a tuned llama.cpp on x86 (1.05 and
 1.04 times as fast on average, ahead of Ollama on 21 of 29 there and level on
-one, and on 13 of 13 on ARM). Architectures (all 191 names, and all 104 kinds
+one, and on 15 of 15 on ARM). Architectures (all 191 names, and all 104 kinds
 of encoder files that one of them stands for), every common weight format, tokenizers, chat templates, tools, grammars and JSON schemas,
 samplers, speculative decoding, LoRA and control vectors, the OpenAI, Anthropic
 and Ollama APIs, requests at the same time, several models in one server,

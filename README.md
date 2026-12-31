@@ -24,7 +24,8 @@ Website: https://msaunders.dev/smallm/
 **Speed, Llama 3.2 1B Q4_K_M, prompt and generation in tokens per second:**\
 1,251 and 53.3 on 8 cores of an Intel Core i7-14700K\
 27,316 and 372 on an NVIDIA RTX 5060 Ti\
-53.7 and 11.6 on the two Cortex-A76 cores of an Allwinner A733
+129 and 14.2 on a Raspberry Pi 5\
+54.7 and 11.4 on the two Cortex-A76 cores of an Allwinner A733
 
 Comparisons with llama.cpp and Ollama on the same hardware, the details of
 each test and how the memory stays small are in

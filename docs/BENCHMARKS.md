@@ -15,14 +15,15 @@ Llama 3.2 1B, Q4_K_M, in tokens per second:
 | 2 | **356** | 201 | 206 | **43.2** | 40.6 | 42.4 |
 | 4 | **688** | 392 | 402 | **50.4** | 47.3 | 48.6 |
 | 8 | **1,251** | 745 | 743 | **53.3** | 50.0 | 51.5 |
-| 2, ARM board | **53.7** | 29.2 | 43.1 | **11.6** | 10.1 | 10.8 |
+| 4, Raspberry Pi 5 | **129** | 76.9 | 98.9 | **14.2** | 13.6 | 13.7 |
+| 2, Allwinner A733 | **54.7** | 29.5 | 42.6 | **11.4** | 10.1 | 10.6 |
 
-Intel Core i7-14700K under Linux, every engine on the fast cores, and an
-Allwinner A733's two Cortex-A76 cores. Release builds of llama.cpp b12870
-(b12858 on the board) and Ollama 0.40.18 on the CPU, a 256-token prompt (128
-on the board) and 64 tokens generated after it, the best of five runs (three),
-the engines taking turns. With its threads tuned, llama.cpp reaches 747 and
-51.4 on 8 threads.
+Intel Core i7-14700K under Linux, every engine on the fast cores, a Raspberry Pi
+5's four Cortex-A76 cores and an Allwinner A733's two. Release builds of
+llama.cpp b12870 and Ollama 0.40.18 on the CPU (b13642 and 0.40.26 on the
+boards), a 256-token prompt (128 on the boards) and 64 tokens generated after it,
+the best of five runs (three), the engines taking turns. With its threads tuned,
+llama.cpp reaches 747 and 51.4 on 8 threads.
 [PARITY.md](PARITY.md) has 28 more models and formats.
 
 On GPUs, a 512-token prompt (about 500 for Ollama) and 128 tokens generated:
