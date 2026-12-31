@@ -59,6 +59,18 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   rank-stabilized LoRA count. Adapters may also change what expands DeepSeek 2's latent
   keys and values, and what leads from one stream of Gemma 3n to another. Those were
   refused before.
+- **A server downloads models when a client asks for one**, with Ollama's `/api/pull`,
+  and copies and deletes them. Home assistants and web pages made for Ollama do that. It
+  takes the API key or a program on the same machine, or `--manage`. `smallm serve` also
+  starts without any model, and finds those that are downloaded while it runs.
+- **A server unloads a model that nobody uses**, after the time of `--unload-after` or of
+  a request's `keep_alive` in Ollama's API. That frees its contexts and its memory on a
+  GPU. The next request loads it again.
+- **Ollama's own command line program works with `smallm serve`.** Its lists of models
+  needed a digest, which was empty, and a request without a prompt now loads or unloads a
+  model, where it was answered with a text that nobody had asked for.
+- **A model is named by its mix**, such as Q4_K_M, where `smallm` tells what it has
+  loaded. It was the format that most weights have, which is Q5_0 in some of them.
 - **`smallm quantize` writes a model with fewer bits for each weight.** It has all 36
   types of llama.cpp's `llama-quantize`, takes the same options and an importance
   matrix, and writes the same files, to the byte. Weights go through in pieces, so a

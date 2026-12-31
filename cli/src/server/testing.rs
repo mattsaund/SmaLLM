@@ -1,6 +1,7 @@
-//! What the tests of the server's endpoints share: requests, and servers of
-//! real models from the folder in `SMALLM_TEST_MODELS`. Tests of those are
-//! skipped without them, as the golden tests are.
+//! What the tests of the server's endpoints share: requests, a small model whose
+//! answers have no meaning, and servers of real models from the folder in
+//! `SMALLM_TEST_MODELS`. Tests of those are skipped without them, as the golden
+//! tests are.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -24,6 +25,85 @@ pub fn post(path: &str, kind: &str, body: &[u8]) -> Request {
     let mut bytes = head.into_bytes();
     bytes.extend_from_slice(body);
     Request::read(&mut &bytes[..]).unwrap().unwrap()
+}
+
+/// The file of a model with one block and a token for each byte, which knows nothing.
+pub fn small_model() -> Vec<u8> {
+    const WIDTH: usize = 32;
+    let text = |text: &str| [&(text.len() as u64).to_le_bytes()[..], text.as_bytes()].concat();
+    // An entry has its key, the number of its type, and its value.
+    let entry =
+        |key: &str, ty: u32, value: &[u8]| [&text(key), &ty.to_le_bytes()[..], value].concat();
+    let number = |key: &str, value: u32| entry(key, 4, &value.to_le_bytes());
+    let string = |key: &str, value: &str| entry(key, 8, &text(value));
+    let bytes = (0..=255).map(|byte| format!("<0x{byte:02X}>"));
+    let tokens: Vec<String> = ["<unk>", "<s>", "</s>"]
+        .map(str::to_string)
+        .into_iter()
+        .chain(bytes)
+        .collect();
+    let mut list = [
+        &8u32.to_le_bytes()[..],
+        &(tokens.len() as u64).to_le_bytes(),
+    ]
+    .concat();
+    tokens.iter().for_each(|token| list.extend(text(token)));
+    let entries = [
+        string("general.architecture", "llama"),
+        string("general.name", "Small"),
+        number("general.file_type", 0),
+        number("llama.block_count", 1),
+        number("llama.context_length", 64),
+        number("llama.embedding_length", WIDTH as u32),
+        number("llama.feed_forward_length", WIDTH as u32),
+        number("llama.attention.head_count", 2),
+        entry(
+            "llama.attention.layer_norm_rms_epsilon",
+            6,
+            &1e-5f32.to_le_bytes(),
+        ),
+        string("tokenizer.ggml.model", "llama"),
+        entry("tokenizer.ggml.tokens", 9, &list),
+    ];
+    let matrices = [
+        "attn_q",
+        "attn_k",
+        "attn_v",
+        "attn_output",
+        "ffn_gate",
+        "ffn_up",
+        "ffn_down",
+    ];
+    let matrices = matrices.map(|name| (format!("blk.0.{name}.weight"), vec![WIDTH, WIDTH]));
+    let norms = ["blk.0.attn_norm", "blk.0.ffn_norm", "output_norm"];
+    let norms = norms.map(|name| (format!("{name}.weight"), vec![WIDTH]));
+    let mut tensors = vec![("token_embd.weight".to_string(), vec![WIDTH, tokens.len()])];
+    tensors.extend(matrices);
+    tensors.extend(norms);
+
+    let mut file = b"GGUF".to_vec();
+    file.extend(3u32.to_le_bytes());
+    file.extend(
+        [tensors.len() as u64, entries.len() as u64]
+            .map(u64::to_le_bytes)
+            .concat(),
+    );
+    file.extend(entries.concat());
+    let mut weights: Vec<u8> = Vec::new();
+    for (name, dims) in &tensors {
+        file.extend(text(name));
+        file.extend((dims.len() as u32).to_le_bytes());
+        dims.iter()
+            .for_each(|dim| file.extend((*dim as u64).to_le_bytes()));
+        file.extend(0u32.to_le_bytes());
+        file.extend((weights.len() as u64).to_le_bytes());
+        // Any numbers do. All rows have a multiple of 32 bytes.
+        let values = (0..dims.iter().product()).map(|at: usize| (at * 7919 % 101) as f32 / 101.0);
+        weights.extend(values.flat_map(|value| (value - 0.4).to_le_bytes()));
+    }
+    file.resize(file.len().next_multiple_of(32), 0);
+    file.extend(weights);
+    file
 }
 
 /// A model file from `SMALLM_TEST_MODELS`, if it is there.

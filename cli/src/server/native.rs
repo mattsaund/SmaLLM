@@ -285,8 +285,8 @@ impl Server {
     }
 
     /// What `GET /props` says of this model, with the fields of llama.cpp's
-    /// server that have a meaning here.
-    pub(super) fn props(&self) -> Json {
+    /// server that have a meaning here. One that `is_sleeping` is unloaded.
+    pub(super) fn props(&self, is_sleeping: bool) -> Json {
         let tokenizer = self.model.tokenizer();
         let text_of = |token: Option<u32>| {
             let text = token.map(|token| tokenizer.token_text(token));
@@ -319,6 +319,7 @@ impl Server {
                 "build_info",
                 Json::string(format!("smallm {}", smallm::VERSION)),
             ),
+            ("is_sleeping", Json::Bool(is_sleeping)),
         ];
         let voices = self.speaking.as_ref().map(Speaking::voices);
         if let Some(voices) = voices.filter(|voices| !voices.is_empty()) {

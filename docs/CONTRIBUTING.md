@@ -503,12 +503,15 @@ SmaLLM/
 │       │   ├── http.rs      reads HTTP requests and writes responses
 │       │   ├── websocket.rs WebSockets, for the realtime API
 │       │   ├── hub.rs       the models, loaded when a request wants them
+│       │   ├── idle.rs      how long one stays loaded that nobody uses
+│       │   ├── about.rs     what lists tell of a model
 │       │   ├── api.rs       the endpoints of a model
 │       │   ├── response.rs  the responses in OpenAI's form
 │       │   ├── responses.rs OpenAI's Responses API
 │       │   ├── native.rs    llama.cpp's own API: completions, infill, embeddings
 │       │   ├── anthropic.rs Anthropic's Messages API
 │       │   ├── ollama.rs    Ollama's API
+│       │   ├── library.rs   the part of it that downloads and deletes models
 │       │   ├── speech.rs    says texts: /v1/audio/speech and /tts
 │       │   ├── audio.rs     writes down sounds, and hears those of chats
 │       │   ├── realtime/    conversations over a WebSocket, /v1/realtime

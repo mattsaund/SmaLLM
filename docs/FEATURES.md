@@ -636,6 +636,13 @@ for `ollama run`, and `-hf user/name:quantization` is the same. It is downloaded
 first time. After that nothing is asked of the network. A token in `HF_TOKEN` opens
 your private repositories, and models whose terms you have accepted.
 
+Ollama's own command line program works with `smallm serve` too. It lists, downloads,
+copies and deletes models there, and chats with them:
+
+```sh
+OLLAMA_HOST=localhost:8080 ollama run hf.co/ggml-org/gemma-3-1b-it-GGUF
+```
+
 ## Serving
 
 Requests that come at the same time run together, four by default
@@ -645,6 +652,28 @@ comes at 41 (i7-14700K, 8 threads). What conversations begin with, such as the
 same instructions, is read once and is in memory once.
 `smallm serve a.gguf b.gguf` serves both models, loaded when a request wants
 them. Clients made for Anthropic's and Ollama's APIs work too.
+
+**Downloading over the network.** `smallm serve` without a model serves all that are
+downloaded, and also those that come while it runs. A client may ask for one, as with
+Ollama, and is told how far the download is:
+
+```sh
+curl localhost:8080/api/pull -d '{"model": "hf.co/ggml-org/gemma-3-1b-it-GGUF"}'
+curl localhost:8080/api/copy -d '{"source": "gemma-3-1b-it-Q4_K_M", "destination": "gemma"}'
+curl -X DELETE localhost:8080/api/delete -d '{"model": "gemma-3-1b-it-Q4_K_M"}'
+```
+
+Models come from Hugging Face, and their SHA-256 is checked. A download that breaks off
+goes on where it was. The model answers to the name that it was asked for by, and to that
+of its file. A copy shares its space on the drive with the original. Only programs on the
+same machine may do all this, or those that have the key of `--api-key`. With `--manage`
+everyone may, which a server in a container needs, since its clients come from outside.
+
+**Models that nobody uses.** A model stays loaded until another one takes its place. With
+`--unload-after 10m` it also goes when nobody has used it for ten minutes, and the next
+request loads it again. That frees its contexts, and all it has on a GPU. A request of
+Ollama's API may give its own model another time (`keep_alive`), and one without a prompt
+only loads the model, or unloads it with a time of 0.
 
 **OpenAI's Responses API.** `/v1/responses` takes a conversation as a list of
 items: messages, reasoning, calls of tools and what those gave. Coding agents and

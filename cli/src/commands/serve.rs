@@ -28,6 +28,7 @@ use crate::failure::{AGAIN, Failure};
 use crate::names;
 use crate::server::api::Server;
 use crate::server::hub::Hub;
+use crate::server::idle::Stay;
 use crate::server::pool::Pool;
 use crate::server::realtime::Listening;
 use crate::server::speech::{Speaking, Talker};
@@ -44,7 +45,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 20] = [
+const SPECS: [Spec; 22] = [
     value(
         "host",
         None,
@@ -60,6 +61,12 @@ const SPECS: [Spec; 20] = [
         "api-key-file",
         None,
         "Require one of the keys in this file, which has one on each line",
+    ),
+    switch(
+        "manage",
+        None,
+        "Let every client download and delete models, as Ollama does (default: programs on this \
+         machine, or those with the key)",
     ),
     value(
         "alias",
@@ -80,6 +87,12 @@ const SPECS: [Spec; 20] = [
         "models-max",
         None,
         "Models that stay loaded at once, when several are served (default: 2)",
+    ),
+    value(
+        "unload-after",
+        None,
+        "Unload a model that nobody has used for this long, in seconds or as in 10m. The next \
+         request loads it again (default: never)",
     ),
     value(
         "slot-save-path",
@@ -126,7 +139,8 @@ pub fn help() -> String {
          /v1/chat/completions, /v1/responses and /v1/models. With several\n\
          models, or with none for all that are downloaded, a request's\n\
          'model' says which. They are loaded when one is wanted. A model\n\
-         named as hf.co/user/name:quantization is downloaded the first time.\n\
+         named as hf.co/user/name:quantization is downloaded the first time,\n\
+         and programs on this machine may download others with /api/pull.\n\
          Options also have the names that llama-server has for them, and its\n\
          variables count too, such as LLAMA_ARG_CTX_SIZE.\n\
          Also /tokenize and /detokenize. An embedding model is served at\n\
@@ -163,6 +177,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let port: u16 = args.number("port")?.unwrap_or(8080);
     let api_keys = api_keys(&args)?;
     let most = args.number("models-max")?.unwrap_or(MODELS).max(1);
+    let stay = match args.get("unload-after") {
+        None => Stay::ForGood,
+        Some(time) => Stay::parse(time).ok_or_else(|| {
+            format!("--unload-after is a number of seconds, or a time such as 10m, not '{time}'")
+        })?,
+    };
 
     // Clients name the model in requests. The file name is what people know
     // it by.
@@ -171,20 +191,18 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         names.push(name.to_string());
     }
     let given = !names.is_empty();
-    if !given {
-        let dir = models::models_dir();
-        names.extend(models::list(&dir).into_iter().map(|model| model.name));
-    }
+    let folder = models::models_dir();
     let mut list = Vec::new();
+    if !given {
+        let here = models::list(&folder).into_iter();
+        list.extend(here.map(|model| (model.path.to_string_lossy().into_owned(), model.name)));
+    }
     for name in names {
         let path = models::resolve(&name)?;
         let id = id_of(&path);
         list.push((path.to_string_lossy().into_owned(), id));
     }
-    if list.is_empty() {
-        let message = "no models are downloaded. Usage: smallm serve <model>";
-        return Err(Failure::never(message.to_string()));
-    }
+    let mut is_for_one = false;
     for option in [
         "alias",
         "lora",
@@ -194,10 +212,13 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         "voice",
         "check-weights",
     ] {
-        if list.len() > 1 && args.given(option) {
-            let message = format!("--{option} is for one model, and there are several");
+        if list.len() != 1 && args.given(option) {
+            let number = if list.is_empty() { "none" } else { "several" };
+            let message = format!("--{option} is for one model, and there are {number}");
             return Err(Failure::never(message));
         }
+        // Then it is for that one, and others may not come.
+        is_for_one |= args.given(option);
     }
     if let Some(name) = alias(&args) {
         list[0].1 = name.to_string();
@@ -208,7 +229,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let address = listener
         .local_addr()
         .map_or_else(|_| format!("{host}:{port}"), |address| address.to_string());
-    let (first, count) = (list[0].1.clone(), list.len());
+    let first = list.first().map(|(_, id)| id.clone());
     let reachable_by_others = !matches!(host, "127.0.0.1" | "localhost" | "::1");
     if reachable_by_others && api_keys.is_empty() {
         eprintln!("smallm: warning: other machines can reach this server and no --api-key is set");
@@ -222,18 +243,28 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         }
         None => None,
     };
+    let managed_by_all = args.has("manage");
     let open = Box::new(move |name: &str| open(name, &args));
-    let hub = Hub::new(list, open, most, api_keys);
+    let hub = match given || is_for_one {
+        true => Hub::new(list, open, most, api_keys),
+        false => Hub::of_folder(folder, open, most, api_keys, managed_by_all),
+    };
+    let hub = hub.unloading_after(stay);
     // A model that was asked for is loaded now, so that a fault in it shows.
     if given || weights.is_some() {
-        hub.model(Some(&first))?;
+        hub.model(first.as_deref())?;
     }
     if let Some(weights) = weights {
         let _loading = checking();
         keep_whole(weights.watch(open_files())?);
     }
-    if count > 1 {
-        eprintln!("{count} models, loaded when a request wants them, {most} at a time");
+    match hub.count() {
+        0 => eprintln!(
+            "no models are downloaded yet. 'smallm pull user/name' gets one from Hugging Face, and \
+             so does a client with /api/pull"
+        ),
+        1 => {}
+        count => eprintln!("{count} models, loaded when a request wants them, {most} at a time"),
     }
     eprintln!("listening on http://{address}");
     WATCH.ready();

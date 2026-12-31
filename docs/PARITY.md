@@ -340,11 +340,11 @@ seconds (llama.cpp 1.3 and 2.3).
 | Other APIs | OpenAI Responses, embeddings, rerank, Anthropic Messages, Ollama, llama.cpp's own (`/completion`, `/infill` for code and others), transcription, conversations and live transcripts in real time (`/v1/realtime`), and speech at `/v1/audio/speech` and `/tts` with every model that speaks, streamed, in named and cloned voices | The same, without Ollama's | Its own, Anthropic Messages, OpenAI Responses, transcription, speech |
 | Parallel requests | Yes, in shared batches (`--parallel`, 4 by default), with answers that do not depend on what else runs | Yes (slots, continuous batching) | Yes |
 | Several answers to one request (`n`) | Yes | Yes | No |
-| Several models, loaded on demand | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded) | Yes | Yes |
+| Several models, loaded on demand, and unloaded when nobody uses them | Yes (`smallm serve a.gguf b.gguf`, or all that are downloaded, and `--unload-after`) | Yes | Yes |
 | Web UI, metrics | Metrics (`/metrics`) | Both | Desktop app |
 | Jobs from a file that go on after a crash or a power cut, with the same results | Yes (`smallm batch`) | No | No |
 | Tells a program that hangs from one that takes long | Yes (`/health`, systemd's messages, `--stall-limit`) | `/health` says that it runs | No |
-| Model download | Hugging Face, checksummed | Hugging Face | Own registry and Hugging Face |
+| Model download | Hugging Face, checksummed, also when a client asks for it (`/api/pull`) | Hugging Face | Own registry and Hugging Face |
 | Quantize | Yes, to all 36 types, and it measures the importance of weights. The files are the same as llama.cpp's | Yes | Quantize on create |
 | Convert from other formats | Hugging Face's, for 65 families of language models and LoRA adapters for them (`smallm convert`). The files are the same as llama.cpp's | Hugging Face's, for nearly every family that it runs, their encoders and LoRA adapters | Yes |
 | Perplexity and evaluation | Perplexity, KL divergence, HellaSwag, WinoGrande, multiple choice | The same | No |

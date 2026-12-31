@@ -32,6 +32,7 @@ use smallm::gpu::DeviceChoice;
 use smallm::grammar::Grammar;
 use smallm::json::Json;
 use smallm::model::CacheType;
+use smallm::quantize::Mix;
 use smallm::request;
 use smallm::sampler::Step;
 use smallm::tensor::type_name;
@@ -819,15 +820,24 @@ pub fn chat_template(args: &Args, model: &Model) -> Result<Option<Format>, Strin
 }
 
 /// The weight format that holds most of a model's parameters.
-pub fn main_weight_type(model: &Model) -> &'static str {
+pub fn main_weight_type(file: &Gguf) -> &'static str {
     let mut elements: HashMap<u32, u64> = HashMap::new();
-    for tensor in model.gguf().tensors() {
+    for tensor in file.tensors() {
         *elements.entry(tensor.type_id).or_default() += tensor.n_elements() as u64;
     }
     elements
         .into_iter()
         .max_by_key(|&(id, count)| (count, id))
         .map_or("unknown", |(id, _)| type_name(id))
+}
+
+/// How the weights are packed. The file says it with the number of a mix, such as Q4_K_M, in
+/// which most weights may well have another format than its name. Where it does not, it is
+/// the format that most of them have.
+pub fn packing(file: &Gguf) -> &'static str {
+    let number = file.get_u64("general.file_type");
+    let mix = number.and_then(|number| Mix::from_name(&number.to_string()));
+    mix.map_or_else(|| main_weight_type(file), Mix::name)
 }
 
 /// One line that names a model: name, size and format.
@@ -841,7 +851,7 @@ pub fn describe(model: &Model) -> String {
     format!(
         "{name} ({} parameters, {}, {})",
         human_count(model.n_params()),
-        main_weight_type(model),
+        packing(model.gguf()),
         models::human_bytes(model.file_size() as u64)
     )
 }

@@ -81,6 +81,66 @@ pub fn files(path: &Path) -> Vec<PathBuf> {
     parts(path).unwrap_or_else(|| vec![path.to_path_buf()])
 }
 
+/// The files of the model at `path`, and that of its encoders if it is beside it.
+pub fn all_files(path: &Path) -> Vec<PathBuf> {
+    let mut all = files(path);
+    all.extend(Some(encoders_beside(path)).filter(|file| file.is_file()));
+    all
+}
+
+/// Deletes the model at `path` with its encoders.
+pub fn delete(path: &Path) -> Result<(), String> {
+    for file in all_files(path) {
+        match std::fs::remove_file(&file) {
+            // A download that was cut off has fewer.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => {
+                result.map_err(|error| format!("could not remove {}: {error}", file.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Gives the model at `path` a second name in its folder, and its encoders with it. Both
+/// share the space on the drive where the file system can do that. Returns the new file.
+pub fn copy(path: &Path, name: &str) -> Result<PathBuf, String> {
+    let named = |file: &Path| {
+        let old = file.file_name().unwrap_or_default().to_string_lossy();
+        let new = match Part::parse(&old) {
+            Some(part) => format!("{name}{}", &old[part.name.len()..]),
+            None => format!("{name}.gguf"),
+        };
+        path.with_file_name(new)
+    };
+    let new = named(path);
+    let mut pairs: Vec<(PathBuf, PathBuf)> = files(path)
+        .into_iter()
+        .map(|file| (named(&file), file))
+        .collect();
+    let encoders = encoders_beside(path);
+    if encoders.is_file() {
+        pairs.push((encoders_beside(&new), encoders));
+    }
+    if list(path.parent().unwrap_or(Path::new(".")))
+        .iter()
+        .any(|model| model.name == name)
+    {
+        return Err(format!("there is a model named {name} already"));
+    }
+    for (at, (to, from)) in pairs.iter().enumerate() {
+        let linked = std::fs::hard_link(from, to);
+        if let Err(error) = linked.or_else(|_| std::fs::copy(from, to).map(drop)) {
+            // A model with a part of its files is none.
+            for (made, _) in &pairs[..=at] {
+                let _ = std::fs::remove_file(made);
+            }
+            return Err(format!("could not write {}: {error}", to.display()));
+        }
+    }
+    Ok(new)
+}
+
 /// The models in `dir`, sorted by name.
 pub fn list(dir: &Path) -> Vec<Entry> {
     let Ok(entries) = std::fs::read_dir(dir) else {

@@ -51,6 +51,14 @@ impl Screen {
         }
     }
 
+    /// One without a bar, for a program that does other things at the same time.
+    pub fn of_lines() -> Screen {
+        Screen {
+            live: false,
+            ..Screen::new()
+        }
+    }
+
     /// Prints one log line: a tag such as `Downloading` and the details.
     pub fn log(&mut self, tag: &str, text: &str) {
         self.line("1;32", tag, text);

@@ -295,7 +295,7 @@ Have a model that speaks as well as it writes, such as LFM3\-Omni, say its answe
 .SS smallm serve
 .B smallm serve [model...] [options]
 .PP
-Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/responses and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. A model named as hf.co/user/name:quantization is downloaded the first time. Options also have the names that llama\-server has for them, and its variables count too, such as LLAMA_ARG_CTX_SIZE. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. A model served with its encoders, an mmproj file found next to it or named with \-\-mmproj, sees the images of chats and hears sounds at /v1/audio/transcriptions and in chats, and a decision model with its own decides about both. A model whose mmproj file has a synthesizer speaks at /v1/audio/speech and /tts, as smallm speak does, and so does OuteTTS with its vocoder. Conversations in real time go over a WebSocket at /v1/realtime, and live transcripts at /v1/realtime?intent=transcription. The sampling options set the defaults for requests that do not give their own.
+Serves the model over HTTP, in the API that OpenAI clients speak: /v1/chat/completions, /v1/responses and /v1/models. With several models, or with none for all that are downloaded, a request's 'model' says which. They are loaded when one is wanted. A model named as hf.co/user/name:quantization is downloaded the first time, and programs on this machine may download others with /api/pull. Options also have the names that llama\-server has for them, and its variables count too, such as LLAMA_ARG_CTX_SIZE. Also /tokenize and /detokenize. An embedding model is served at /v1/embeddings, and so is any model with \-\-pooling. A reranking model is served at /v1/rerank, and a decision model at /v1/systemone. A model served with its encoders, an mmproj file found next to it or named with \-\-mmproj, sees the images of chats and hears sounds at /v1/audio/transcriptions and in chats, and a decision model with its own decides about both. A model whose mmproj file has a synthesizer speaks at /v1/audio/speech and /tts, as smallm speak does, and so does OuteTTS with its vocoder. Conversations in real time go over a WebSocket at /v1/realtime, and live transcripts at /v1/realtime?intent=transcription. The sampling options set the defaults for requests that do not give their own.
 .PP
 /health tells whether the work gets anywhere, with a count that moves several times a second meanwhile. The same goes to systemd, or whatever else has the socket in NOTIFY_SOCKET, once a second. The program ends with status 1 when it cannot work, and with 75 when it may help to start it again.
 .TP
@@ -311,6 +311,9 @@ Require this key as a bearer token, or one of several with commas between them
 \fB\-\-api\-key\-file\fR \fIvalue\fR
 Require one of the keys in this file, which has one on each line
 .TP
+\fB\-\-manage\fR
+Let every client download and delete models, as Ollama does (default: programs on this machine, or those with the key)
+.TP
 \fB\-a\fR, \fB\-\-alias\fR \fIvalue\fR
 The name that clients know the model by (default: that of its file)
 .TP
@@ -322,6 +325,9 @@ Requests answered at once, each in a context of its own (default: 4, and context
 .TP
 \fB\-\-models\-max\fR \fIvalue\fR
 Models that stay loaded at once, when several are served (default: 2)
+.TP
+\fB\-\-unload\-after\fR \fIvalue\fR
+Unload a model that nobody has used for this long, in seconds or as in 10m. The next request loads it again (default: never)
 .TP
 \fB\-\-slot\-save\-path\fR \fIvalue\fR
 Folder that clients may save the context to and load it from (default: none)

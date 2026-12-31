@@ -9,6 +9,11 @@
 //! | GET    | `/api/tags`       | The models. `hub.rs` has these three.    |
 //! | GET    | `/api/ps`         | The models that are loaded.              |
 //! | GET    | `/api/version`    | The version of the program.              |
+//! | POST   | `/api/pull`       | Downloads a model. `library.rs` has this one, `/api/copy` and `/api/delete`. |
+//!
+//! A request may say how long its model stays loaded (`keep_alive`). One that asks
+//! nothing only has the model loaded, or unloaded with a `keep_alive` of 0, and gets
+//! an answer without a word.
 //!
 //! Requests are rewritten in the form of OpenAI's API. Answers are lines of
 //! JSON, one for each piece, unless the request asks for a single one.
@@ -24,8 +29,10 @@ use smallm::media::Kind as MediaKind;
 use smallm::model::{Pooling, normalize};
 use smallm::request::{Job, Kind};
 
+use super::about::{About, details};
 use super::api::{Server, context, parse_body, run, send_json};
 use super::http::{self, Client, Request};
+use super::idle::Stay;
 
 /// A list of members under construction.
 type Members = Vec<(String, Json)>;
@@ -51,7 +58,7 @@ impl Server {
         });
         let ((pool, tokens), job) = match read {
             Ok(read) => read,
-            Err(message) => return refuse(out, &message),
+            Err(message) => return refuse(out, 400, &message),
         };
         let mut session = context(pool, &job, &tokens);
         let line = |text: &str, reasoning: &str, calls: &[ToolCall], end: Members| {
@@ -85,7 +92,7 @@ impl Server {
                 let error = Json::object([("error", Json::string(error.to_string()))]);
                 return http::send_line(out, &error.to_text());
             }
-            Err(error) => return refuse(out, &error.to_string()),
+            Err(error) => return refuse(out, 400, &error.to_string()),
         };
         self.log(&self.unique_id(), &stats);
         let last = line(&text, &reasoning, &calls, ending(&stats, start.elapsed()));
@@ -161,19 +168,19 @@ impl Server {
         let start = Instant::now();
         let body = match parse_body(request) {
             Ok(body) => body,
-            Err(message) => return refuse(out, &message),
+            Err(message) => return refuse(out, 400, &message),
         };
         let input = body.get(if one { "prompt" } else { "input" });
         let texts: Vec<&str> = match input {
             Some(Json::String(text)) => vec![text],
             Some(Json::Array(items)) => items.iter().filter_map(Json::as_str).collect(),
-            _ => return refuse(out, "there is no text to embed"),
+            _ => return refuse(out, 400, "there is no text to embed"),
         };
         let Some(mut embedder) = self.embedder(out)? else {
             return Ok(());
         };
         if embedder.pooling() == Pooling::Rank {
-            return refuse(out, "this is a reranking model");
+            return refuse(out, 400, "this is a reranking model");
         }
         let mut vectors = Vec::with_capacity(texts.len());
         let mut used = 0;
@@ -182,7 +189,7 @@ impl Server {
             used += tokens.len();
             let mut vector = match embedder.embed(&tokens) {
                 Ok(vector) => vector,
-                Err(error) => return refuse(out, &error.to_string()),
+                Err(error) => return refuse(out, 400, &error.to_string()),
             };
             if let Some(kept) = body.get("dimensions").and_then(Json::as_usize) {
                 vector.truncate(kept.max(1));
@@ -247,7 +254,7 @@ impl Server {
                 "template",
                 Json::string(model.chat_template().unwrap_or_default()),
             ),
-            ("details", details(arch)),
+            ("details", details(Some(file))),
             ("model_info", info),
             ("capabilities", Json::Array(capabilities)),
         ]);
@@ -255,33 +262,107 @@ impl Server {
     }
 }
 
-/// What is said of every model in lists.
-fn details(family: &str) -> Json {
-    Json::object([
-        ("format", Json::string("gguf")),
-        ("family", Json::string(family)),
-    ])
+/// A model of `/api/tags`, and with what is told of its `loaded` state one of
+/// `/api/ps`.
+pub(super) fn entry(id: &str, about: &About, loaded: Option<Loaded>) -> Json {
+    let changed = about.changed;
+    let changed = changed.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let bytes = about.bytes as f64;
+    let mut members = vec![
+        ("name".to_string(), Json::string(id)),
+        ("model".to_string(), Json::string(id)),
+        (
+            "modified_at".to_string(),
+            Json::String(timestamp(changed.unwrap_or_default())),
+        ),
+        ("size".to_string(), Json::Number(bytes)),
+        ("digest".to_string(), Json::string(&about.digest)),
+        ("details".to_string(), about.details.clone()),
+    ];
+    if let Some(loaded) = loaded {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let end = now.unwrap_or_default() + loaded.stays.min(LONG);
+        members.extend([
+            ("expires_at".to_string(), Json::String(timestamp(end))),
+            (
+                "size_vram".to_string(),
+                Json::Number((bytes * loaded.on_gpus).round()),
+            ),
+            (
+                "context_length".to_string(),
+                Json::Number(loaded.context as f64),
+            ),
+        ]);
+    }
+    Json::Object(members)
 }
 
-/// A model of `/api/tags` and `/api/ps`.
-pub(super) fn entry(id: &str, bytes: u64, modified: Option<SystemTime>) -> Json {
-    let modified = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    Json::object([
-        ("name", Json::string(id)),
-        ("model", Json::string(id)),
-        (
-            "modified_at",
-            Json::String(timestamp(modified.unwrap_or_default())),
-        ),
-        ("size", Json::Number(bytes as f64)),
-        ("digest", Json::string("")),
-        ("details", details("")),
-    ])
+/// What there is to tell of a model that is loaded.
+pub(super) struct Loaded {
+    /// How long it stays loaded if nobody uses it.
+    pub stays: Duration,
+    /// The share of it that is on GPUs.
+    pub on_gpus: f64,
+    /// The tokens that a context holds.
+    pub context: usize,
+}
+
+/// The time that stands for good. Ollama's program says "Forever" to more than 20 years.
+const LONG: Duration = Duration::from_secs(100 * 365 * 86_400);
+
+/// What a request says of its model: how long that stays loaded, and whether nothing is
+/// asked of it. An error is about a time that cannot be read.
+pub(super) fn wishes(path: &str, body: &Json) -> Result<(Option<Stay>, bool), String> {
+    let stay = match body.get("keep_alive") {
+        None | Some(Json::Null) => None,
+        Some(time) => {
+            let time_of = || format!("'keep_alive' is a time such as 10m, not {}", time.to_text());
+            Some(Stay::read(time).ok_or_else(time_of)?)
+        }
+    };
+    let is_none = |member: &&str| match body.get(member) {
+        None | Some(Json::Null) => true,
+        Some(Json::String(text)) => text.is_empty(),
+        Some(Json::Array(list)) => list.is_empty(),
+        Some(_) => false,
+    };
+    let is_empty = match path {
+        "/api/chat" => is_none(&"messages"),
+        "/api/generate" => ["prompt", "suffix", "images"].iter().all(is_none),
+        _ => false,
+    };
+    Ok((stay, is_empty))
+}
+
+/// Answers a request that asked nothing of `model`, which was loaded or unloaded for it.
+pub(super) fn answer_nothing(
+    out: &mut impl Client,
+    path: &str,
+    model: &str,
+    reason: &str,
+) -> std::io::Result<()> {
+    let nothing = Json::string("");
+    let said = match path {
+        "/api/chat" => {
+            let message = [("role", Json::string("assistant")), ("content", nothing)];
+            ("message", Json::object(message))
+        }
+        _ => ("response", nothing),
+    };
+    let answer = Json::object([
+        ("model", Json::string(model)),
+        ("created_at", Json::String(now())),
+        said,
+        ("done", Json::Bool(true)),
+        ("done_reason", Json::string(reason)),
+    ]);
+    send_json(out, 200, &answer)
 }
 
 /// Sends an error in Ollama's shape.
-fn refuse(out: &mut impl Client, message: &str) -> std::io::Result<()> {
-    send_json(out, 400, &Json::object([("error", Json::string(message))]))
+pub(super) fn refuse(out: &mut impl Client, status: u16, message: &str) -> std::io::Result<()> {
+    let error = Json::object([("error", Json::string(message))]);
+    send_json(out, status, &error)
 }
 
 fn nanoseconds(time: Duration) -> Json {
@@ -309,7 +390,7 @@ fn ending(stats: &Stats, total: Duration) -> Members {
 }
 
 /// The time, as RFC 3339 writes it.
-fn now() -> String {
+pub(super) fn now() -> String {
     timestamp(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -480,6 +561,60 @@ mod tests {
             assert_eq!(timestamp(Duration::from_secs(seconds)), expected);
         }
         assert!(timestamp(Duration::from_millis(1_005)).ends_with("01.005Z"));
+    }
+
+    #[test]
+    fn a_request_may_ask_nothing_of_its_model() {
+        let hour = Some(Stay::For(Duration::from_secs(3600)));
+        for (path, body, expected) in [
+            ("/api/generate", "{}", (None, true)),
+            (
+                "/api/generate",
+                r#"{"prompt": null, "keep_alive": null}"#,
+                (None, true),
+            ),
+            (
+                "/api/generate",
+                r#"{"prompt": "", "images": [], "keep_alive": 0}"#,
+                (Some(Stay::NOT), true),
+            ),
+            (
+                "/api/generate",
+                r#"{"prompt": "Hi", "keep_alive": "1h"}"#,
+                (hour, false),
+            ),
+            (
+                "/api/generate",
+                r#"{"prompt": "", "images": ["AAEC"]}"#,
+                (None, false),
+            ),
+            (
+                "/api/generate",
+                r#"{"prompt": "", "suffix": "end"}"#,
+                (None, false),
+            ),
+            (
+                "/api/chat",
+                r#"{"messages": [], "keep_alive": -1}"#,
+                (Some(Stay::ForGood), true),
+            ),
+            (
+                "/api/chat",
+                r#"{"messages": [{"role": "user"}]}"#,
+                (None, false),
+            ),
+            ("/api/embed", r#"{"keep_alive": 3600}"#, (hour, false)),
+        ] {
+            let body = Json::parse(body).unwrap();
+            assert_eq!(
+                wishes(path, &body),
+                Ok(expected),
+                "{path} {}",
+                body.to_text()
+            );
+        }
+        let odd = Json::parse(r#"{"keep_alive": "soon"}"#).unwrap();
+        assert!(wishes("/api/chat", &odd).unwrap_err().contains("\"soon\""));
     }
 
     fn translated(body: &str, kind: Kind, raw: bool) -> Result<String, String> {

@@ -196,7 +196,7 @@ impl Server {
                 self.speech(request, out, SpeechFormat::Pcm16)
             }
             ("POST", "/tts") => self.speech(request, out, SpeechFormat::Floats),
-            ("GET", "/props") => send_json(out, 200, &self.props()),
+            ("GET", "/props") => send_json(out, 200, &self.props(false)),
             ("POST", "/v1/audio/transcriptions" | "/audio/transcriptions") => {
                 self.transcription(request, out)
             }

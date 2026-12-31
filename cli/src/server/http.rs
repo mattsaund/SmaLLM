@@ -229,6 +229,11 @@ fn reason(status: u16) -> &'static str {
 pub trait Client: Write + Send {
     /// Whether nobody waits for it any more.
     fn gone(&self) -> bool;
+
+    /// Whether it is a program on this machine that waits for it.
+    fn is_here(&self) -> bool {
+        false
+    }
 }
 
 impl Client for TcpStream {
@@ -247,6 +252,12 @@ impl Client for TcpStream {
         };
         let _ = self.set_nonblocking(false);
         gone
+    }
+
+    fn is_here(&self) -> bool {
+        // An address of version 4 may come as one of version 6.
+        self.peer_addr()
+            .is_ok_and(|address| address.ip().to_canonical().is_loopback())
     }
 }
 

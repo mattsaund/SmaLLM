@@ -69,30 +69,62 @@ pub fn find_or_fetch(place: &str) -> Result<PathBuf, String> {
     if let Some((_, path)) = found.iter().find(|(other, _)| other == place) {
         return Ok(path.clone());
     }
-    let source = parse_source(place)?;
-    let dir = models::models_dir();
-    let here = match &source {
+    let path = get(
+        &models::models_dir(),
+        place,
+        &mut Screen::new(),
+        &mut |_| true,
+    )?;
+    found.push((place.to_string(), path.clone()));
+    Ok(path)
+}
+
+/// The same for `dir`. `tell` hears how far a download is, and ends it by returning
+/// false. The next one goes on from there.
+pub fn get(
+    dir: &Path,
+    place: &str,
+    screen: &mut Screen,
+    tell: &mut dyn FnMut(Step<'_>) -> bool,
+) -> Result<PathBuf, String> {
+    // Two that write to the same file would spoil it. The second finds it here.
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(path) = find(dir, place) {
+        return Ok(path);
+    }
+    let path = fetch(dir, parse_source(place)?, screen, tell)?;
+    note(dir, place, &path);
+    Ok(path)
+}
+
+/// The file in `dir` of a model that is named by where it comes from, if it is there.
+pub fn find(dir: &Path, place: &str) -> Option<PathBuf> {
+    match parse_source(place).ok()? {
         Source::Url(url) => {
-            let path = url.split(['?', '#']).next().unwrap_or(url);
+            let path = url.split(['?', '#']).next().unwrap_or(&url);
             let file = dir.join(base_name(path));
             file.is_file().then_some(file)
         }
         Source::Repo { repo, tag } => {
             let tag = tag.as_ref().map(|tag| [tag.as_str()]);
             let tags = tag.as_ref().map_or(&PREFERRED[..], |tag| &tag[..]);
-            came_from(&dir, place).or_else(|| models::of_repository(&dir, repo, tags))
+            came_from(dir, place).or_else(|| models::of_repository(dir, &repo, tags))
         }
-    };
-    let path = match here {
-        Some(path) => path,
-        None => {
-            let path = fetch(source)?;
-            note(&dir, place, &path);
-            path
-        }
-    };
-    found.push((place.to_string(), path.clone()));
-    Ok(path)
+    }
+}
+
+/// How a repository is written as a place, whatever way `name` has it. A client may
+/// not have a server fetch what it likes, so it is not for URLs.
+pub fn repository(name: &str) -> Option<String> {
+    match parse_source(name).ok()? {
+        Source::Repo { repo, tag: None } => Some(format!("hf.co/{repo}")),
+        Source::Repo {
+            repo,
+            tag: Some(tag),
+        } => Some(format!("hf.co/{repo}:{tag}")),
+        Source::Url(_) => None,
+    }
 }
 
 /// The file in the folder of the models that says which of them came from where, for
@@ -138,8 +170,10 @@ fn parse_source(arg: &str) -> Result<Source, String> {
         .strip_prefix("hf.co/")
         .or_else(|| arg.strip_prefix("huggingface.co/"))
         .unwrap_or(arg);
+    // Ollama's clients say `latest` where they mean the usual one.
     let (repo, tag) = match arg.split_once(':') {
-        Some((repo, tag)) => (repo, Some(tag.to_string()).filter(|tag| !tag.is_empty())),
+        Some((repo, "" | "latest")) => (repo, None),
+        Some((repo, tag)) => (repo, Some(tag.to_string())),
         None => (arg, None),
     };
     // Repository names are a user and a name, in a small alphabet.
@@ -424,12 +458,30 @@ struct Download<'a> {
     sha256: Option<&'a str>,
 }
 
+/// How far a download is, for a program that waits for it.
+pub enum Step<'a> {
+    /// This many bytes of a file are here, of `size` or of a number that nobody knows,
+    /// which is zero. Its SHA-256 is known if it has one.
+    Received {
+        sha256: Option<&'a str>,
+        size: u64,
+        here: u64,
+    },
+    /// All of the files are here.
+    Checking,
+}
+
 /// Downloads to `dest`, resuming a partial download when there is one.
 ///
 /// The bytes come through curl's output, so this function writes them,
 /// hashes them and reports progress itself. A download that is cut off
 /// stays as `<name>.gguf.part`, and running the command again resumes it.
-fn download(screen: &mut Screen, item: &Download<'_>, dest: &Path) -> Result<(), String> {
+fn download(
+    screen: &mut Screen,
+    item: &Download<'_>,
+    dest: &Path,
+    tell: &mut dyn FnMut(Step<'_>) -> bool,
+) -> Result<(), String> {
     let partial = dest.with_extension("gguf.part");
     let mut already = std::fs::metadata(&partial).map_or(0, |meta| meta.len());
     if item.size > 0 && already > item.size {
@@ -503,6 +555,19 @@ fn download(screen: &mut Screen, item: &Download<'_>, dest: &Path) -> Result<(),
         hasher.update(&buffer[..read]);
         received += read as u64;
         screen.advance(read as u64);
+        let is_wanted = tell(Step::Received {
+            sha256: item.sha256,
+            size: item.size,
+            here: received,
+        });
+        if !is_wanted {
+            let _ = child.kill();
+            let _ = child.wait();
+            let here = human_bytes(received);
+            return Err(format!(
+                "nobody waits for the download any more. {here} of it are here"
+            ));
+        }
         if item.size > 0 && received >= next_mark && received < item.size {
             screen.log(
                 "Received",
@@ -606,7 +671,9 @@ struct Fetch {
 
 pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &[])?;
-    let first = fetch(parse_source(args.positional(0).ok_or_else(pull_help)?)?)?;
+    let source = parse_source(args.positional(0).ok_or_else(pull_help)?)?;
+    let dir = models::models_dir();
+    let first = fetch(&dir, source, &mut Screen::new(), &mut |_| true)?;
     let file = first.file_name().unwrap_or_default().to_string_lossy();
     let name = match Part::parse(&file) {
         Some(part) => part.name.to_string(),
@@ -626,10 +693,14 @@ pub fn pull(raw: impl Iterator<Item = String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads a model and what goes with it, as far as it is not here. Returns
+/// Downloads a model and what goes with it to `dir`, as far as it is not here. Returns
 /// its file, the first one when it is in several.
-fn fetch(source: Source) -> Result<PathBuf, String> {
-    let mut screen = Screen::new();
+fn fetch(
+    dir: &Path,
+    source: Source,
+    screen: &mut Screen,
+    tell: &mut dyn FnMut(Step<'_>) -> bool,
+) -> Result<PathBuf, String> {
     // The encoder of images, fetched after the model and named for it.
     let mut encoder: Option<Fetch> = None;
     let mut fetches: Vec<Fetch> = match source {
@@ -706,8 +777,7 @@ fn fetch(source: Source) -> Result<PathBuf, String> {
         }
     };
 
-    let dir = models::models_dir();
-    std::fs::create_dir_all(&dir)
+    std::fs::create_dir_all(dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
     let first = dir.join(&fetches[0].name);
     let encoder_file = models::encoders_beside(&first);
@@ -756,10 +826,11 @@ fn fetch(source: Source) -> Result<PathBuf, String> {
             size,
             sha256: fetch.sha256.as_deref(),
         };
-        download(&mut screen, &item, &dest)?;
+        download(screen, &item, &dest, tell)?;
         fetched = true;
     }
 
+    tell(Step::Checking);
     if fetched {
         // Say whether this version of the engine can run what arrived.
         match smallm::Model::load(&first) {
@@ -839,12 +910,8 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
         .ok_or("which model? Usage: smallm rm <model>")?;
     // Only downloaded models are removed, never an arbitrary path.
     let path = models::resolve_in(&models::models_dir(), name)?;
-    let mut files = models::files(&path);
     // Its encoder of images goes with it.
-    let encoders = models::encoders_beside(&path);
-    if encoders.is_file() {
-        files.push(encoders);
-    }
+    let files = models::all_files(&path);
     // Ask first, as uninstall does. Without a terminal to ask on, only
     // --yes deletes.
     if !args.has("yes") {
@@ -870,15 +937,7 @@ pub fn remove(raw: impl Iterator<Item = String>) -> Result<(), String> {
             return Ok(());
         }
     }
-    for file in &files {
-        match std::fs::remove_file(file) {
-            // A download that was cut off has fewer.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            result => {
-                result.map_err(|error| format!("could not remove {}: {error}", file.display()))?;
-            }
-        }
-    }
+    models::delete(&path)?;
     println!(
         "removed {}",
         path.file_name()

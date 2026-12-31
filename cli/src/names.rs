@@ -278,6 +278,7 @@ const NAMES: &[(&[&str], Here)] = &[
     (&["--lora-scaled"], Value("lora", same)),
     (&["--control-vector-scaled"], Value("control-vector", same)),
     (&["-np"], Value("parallel", same)),
+    (&["--sleep-idle-seconds"], Value("unload-after", same)),
     (&["-mm"], Value("mmproj", same)),
     (&["--no-mmproj-auto"], Switch("no-mmproj")),
     // Guessing ahead.

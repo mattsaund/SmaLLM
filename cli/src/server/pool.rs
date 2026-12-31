@@ -44,6 +44,8 @@ pub struct Pool {
     freed: Condvar,
     n_ctx: usize,
     model: Arc<Model>,
+    /// The share of the model's layers that run on GPUs.
+    on_gpus: f64,
     /// How much of each of the model's LoRA adapters is added for requests
     /// that do not say.
     scales: Mutex<Scales>,
@@ -58,6 +60,12 @@ impl Pool {
     pub fn new(session: Session, count: usize, spread: bool) -> Pool {
         let n_ctx = session.n_ctx();
         let model = Arc::clone(session.model());
+        let placed: usize = session
+            .places()
+            .iter()
+            .map(|(_, layers)| layers.len())
+            .sum();
+        let layers = model.config().n_layer.max(1);
         let mut sessions: Vec<Session> = (1..count).map(|_| session.sibling()).collect();
         sessions.insert(0, session);
         let slots = sessions.into_iter().map(|session| Slot {
@@ -70,6 +78,7 @@ impl Pool {
             slots: Mutex::new(slots.collect()),
             freed: Condvar::new(),
             n_ctx,
+            on_gpus: placed as f64 / layers as f64,
             scales: Mutex::new(Arc::clone(model.adapters().scales())),
             model,
             spread,
@@ -79,6 +88,11 @@ impl Pool {
     /// The size of every context in tokens.
     pub fn n_ctx(&self) -> usize {
         self.n_ctx
+    }
+
+    /// The share of the model's layers that run on GPUs.
+    pub fn on_gpus(&self) -> f64 {
+        self.on_gpus
     }
 
     /// The tokens of the longest answer to a request that sets no limit.

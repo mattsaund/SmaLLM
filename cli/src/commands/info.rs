@@ -5,7 +5,7 @@ use smallm::gguf::{Gguf, Value, ValueType};
 use smallm::model::{DeltaKind, LayerSpec, Mixer, Passes};
 use smallm::tokenizer::Kind;
 
-use super::{describe, human_count, load_model, main_weight_type};
+use super::{describe, human_count, load_model, main_weight_type, packing};
 use crate::args::{self, Args, Spec, switch};
 use crate::models::{self, human_bytes};
 
@@ -54,7 +54,14 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     row("architecture", config.arch.clone());
     row("parameters", human_count(model.n_params()));
     row("file size", human_bytes(model.file_size() as u64));
-    row("weights", main_weight_type(model).to_string());
+    let (packing, most) = (packing(model.gguf()), main_weight_type(model.gguf()));
+    row(
+        "weights",
+        match packing == most {
+            true => most.to_string(),
+            false => format!("{packing}, most of them {most}"),
+        },
+    );
     row("layers", config.n_layer.to_string());
     if let Some(cross) = &model.weights().extras.cross {
         let encoder = match &cross.encoder {

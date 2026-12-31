@@ -656,9 +656,13 @@ Gaps the measurements in PARITY.md and DEVELOPMENT.md show.
       Those that learned to transcribe are asked in the words they learned.
 - [x] The Realtime API, over a WebSocket. Its other way to connect, WebRTC, needs encryption and Opus.
 - [x] Several models, loaded and unloaded on demand: `smallm serve a.gguf b.gguf`, or `smallm serve` for every one that
-      is downloaded. A request's `model` says which, `--models-max` stay loaded, and one loads in about 20 ms.
-- [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version. Not for
-      downloading or making models.
+      is downloaded. A request's `model` says which, `--models-max` stay loaded, and one loads in about 20 ms. One that
+      nobody uses goes after the time of `--unload-after`, or of a request's `keep_alive` in Ollama's API.
+- [x] The Ollama API next to the OpenAI one: chat, generate, embeddings, tags, show, ps and version.
+- [x] Models that a client downloads, copies and deletes, in Ollama's API (`/api/pull`, `/api/copy`, `/api/delete`). That
+      takes the API key, a program on the same machine, or `--manage`.
+- [ ] Models that a client makes (`/api/create`): from another one with instructions and settings of its own, or from a
+      file that it sends (`/api/blobs`). Names from Ollama's own registry are not downloaded.
 - [x] Sampling options on `serve`, as defaults for requests.
 - [x] Metrics for Prometheus (`/metrics`).
 - [x] Fewer threads when a program gets fewer cores while it runs, or when `threads::limit` says so, with the same
