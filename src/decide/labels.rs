@@ -59,10 +59,10 @@ pub fn letters(tokenizer: &Tokenizer) -> Result<Vec<Label>> {
     texts.map(|text| required(tokenizer, text)).collect()
 }
 
-/// The labels that a file of H2O Lightning lists.
+/// The labels that a file of H2O Lightning or Nemotron Decision lists.
 pub fn listed(tokenizer: &Tokenizer, texts: Vec<String>) -> Result<Vec<Label>> {
-    let texts = texts.into_iter().take(MOST_OPTIONS);
     let labels: Vec<Label> = texts
+        .into_iter()
         .map(|text| required(tokenizer, text))
         .collect::<Result<_>>()?;
     let twice = |at: usize| {
@@ -82,6 +82,24 @@ fn required(tokenizer: &Tokenizer, text: String) -> Result<Label> {
     let missing = || Error::format(format!("the decision label {text:?} is not a single token"));
     let token = single(tokenizer, &text).ok_or_else(missing)?;
     Ok(Label::new(text, token))
+}
+
+/// The tokens that say each of `values` as a number, with a space before it
+/// too. `None` unless all of them are whole and a single token.
+pub fn numbers(tokenizer: &Tokenizer, values: impl Iterator<Item = f64>) -> Option<Vec<Vec<u32>>> {
+    let tokens = |value: f64| {
+        let whole = value.round_ties_even();
+        let close = (1e-9 * whole.abs().max(value.abs())).max(1e-6);
+        if !((whole - value).abs() <= close && whole.abs() <= 1e15) {
+            return None;
+        }
+        let text = (whole as i64).to_string();
+        let token = single(tokenizer, &text)?;
+        let spaced = single(tokenizer, &format!(" {text}"));
+        let spaced = spaced.filter(|&spaced| spaced != token);
+        Some([token].into_iter().chain(spaced).collect())
+    };
+    values.map(tokens).collect()
 }
 
 /// What D1 answers `question` with: yes or no in any spelling, the digit of a

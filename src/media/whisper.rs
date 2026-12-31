@@ -333,7 +333,7 @@ impl Projector {
     }
 
     /// The rate the file's encoder of sounds hears at.
-    fn sound_rate(&self) -> u32 {
+    pub fn sound_rate(&self) -> u32 {
         match self.sound_projector() {
             Some("muse-spark-audio") => spark::SAMPLE_RATE,
             Some("vibevoice_asr") => vibevoice::SAMPLE_RATE,

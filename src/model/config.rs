@@ -768,6 +768,8 @@ pub enum DecisionFamily {
     GraniteSwitch,
     /// The same, read both ways: every token of the prompt sees the others.
     VllmD3,
+    /// Read both ways too, and its answer is at a mask token.
+    Nemotron,
     /// Liquid AI's D1. A code may have several tokens.
     Lfm2D1,
     /// D1 on LFM3, which reads up to 16 questions after one state, both ways.
@@ -785,7 +787,7 @@ pub enum DecisionFamily {
 
 impl DecisionFamily {
     /// Every family, by the name that files have for it.
-    const NAMES: [(&'static str, DecisionFamily); 16] = [
+    const NAMES: [(&'static str, DecisionFamily); 17] = [
         ("clef", DecisionFamily::Clef),
         ("vllm-decision2", DecisionFamily::Decision2),
         ("openjev", DecisionFamily::OpenJev),
@@ -795,6 +797,7 @@ impl DecisionFamily {
         ("h2o-lightning", DecisionFamily::H2oLightning),
         ("granite-switch", DecisionFamily::GraniteSwitch),
         ("vllm-d3", DecisionFamily::VllmD3),
+        ("nvidia-nemotron-decision", DecisionFamily::Nemotron),
         ("lfm2-d1", DecisionFamily::Lfm2D1),
         ("lfm3-d1", DecisionFamily::Lfm3D1),
         ("lfm3-d1-omni", DecisionFamily::Lfm3D1Omni),
@@ -824,6 +827,12 @@ impl DecisionFamily {
     pub fn writes(self) -> bool {
         self == DecisionFamily::GraniteSwitch
     }
+
+    /// Whether its head has blocks, which a file counts as the last ones of
+    /// the model.
+    pub fn adds_blocks(self) -> bool {
+        matches!(self, DecisionFamily::Laya | DecisionFamily::Lfm2D1Omni)
+    }
 }
 
 /// The settings of a decision model. See `decide.rs`.
@@ -832,10 +841,11 @@ pub struct Decision {
     pub family: DecisionFamily,
     /// What the norms of its head add to the variance.
     pub eps: f32,
-    /// Clef's head: its attention heads, and its blocks of either kind.
+    /// The attention heads of its head, if that has any.
     pub heads: usize,
+    /// The blocks of its head, and those that come before them in Clef's.
+    pub blocks: usize,
     pub routing: usize,
-    pub joint: usize,
 }
 
 /// The settings of RWKV blocks.
@@ -1215,6 +1225,12 @@ pub struct Config {
     /// Tokens only attend to earlier ones. Not so in some embedding models,
     /// which read their whole input at once.
     pub causal: bool,
+    /// Layers with a window look back only, also in a model whose other
+    /// layers attend both ways (D1 on LFM3).
+    pub windows_look_back: bool,
+    /// The short convolutions read as many positions after a token as before
+    /// it (D1 Omni on LFM2).
+    pub centered_conv: bool,
     /// How an embedding or reranking model pools its output.
     pub pooling: Option<Pooling>,
     /// Attention and the feed-forward network run side by side, and both add
@@ -1366,6 +1382,8 @@ impl Config {
             embedding_skips: false,
             unit_heads: false,
             causal: true,
+            windows_look_back: false,
+            centered_conv: false,
             pooling: None,
             parallel: false,
             ungated: false,
@@ -1473,12 +1491,14 @@ impl Config {
         let n_ctx_train = meta.required("context_length")?;
         let n_embd = meta.required("embedding_length")?;
         // A file with multi-token prediction counts its extra blocks as
-        // layers. They come last, and are no part of the model itself.
+        // layers, and so do some decision models with those of their heads.
+        // They come last, and are no part of the model itself.
         let blocks = meta.required("block_count")?;
         let trained = blocks
             .checked_sub(meta.prediction_blocks(blocks))
+            .and_then(|own| own.checked_sub(meta.decision_blocks()))
             .filter(|&layers| layers > 0)
-            .ok_or_else(|| Error::format("more prediction blocks than blocks"))?;
+            .ok_or_else(|| Error::format("no blocks beside those for other things"))?;
         let n_layer = if with_predictors { blocks } else { trained };
         // Guard the sizes that later multiply into buffer lengths. Two of them
         // do in 32 bits.

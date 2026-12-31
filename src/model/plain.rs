@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use super::{
-    Asked, Embedder, Layout, Media, Model, Pooling, Prompt, QuestionKind, Session, SessionConfig,
+    Asked, Embedder, Layout, Marked, Media, Model, Pooling, Prompt, QuestionKind, Session,
+    SessionConfig,
 };
 use crate::gguf::testing::Builder;
 use crate::gguf::{Gguf, TensorInfo, Value, ValueType};
@@ -461,7 +462,7 @@ pub fn damaged_by(bytes: &[u8], try_to_run: &dyn Fn(Vec<u8>)) {
 /// Runs a model, whatever it is.
 fn run(model: Arc<Model>) {
     let tokens = [1, 2, 0, 0, 1, 0, 2, 2, 0];
-    if model.is_encoder() || !model.config().causal {
+    if model.is_encoder() || !model.config().causal && !model.is_decision() {
         if let Ok(mut embedder) = Embedder::with_pooling(model, 1, Pooling::Mean) {
             let _ = embedder.embed(&tokens);
         }
@@ -477,12 +478,22 @@ fn run(model: Arc<Model>) {
         return;
     };
     if model.is_decision() {
+        // Whichever of these its head is for.
+        let prompt = Prompt::from_tokens(tokens.to_vec());
+        let kind = QuestionKind::Choice;
         let asked = Asked {
-            kind: QuestionKind::Choice,
+            kind,
             text: 6..9,
             options: vec![1..2, 3..5],
         };
-        let _ = session.decide(&Prompt::from_tokens(tokens.to_vec()), &[asked]);
+        let marked = Marked {
+            prompt: prompt.clone(),
+            kind,
+            marks: vec![2, 5],
+        };
+        let _ = session.decide(&prompt, &[asked]);
+        let _ = session.decide_marked(&[marked]);
+        let _ = session.decide_class(&prompt);
         return;
     }
     if model.attends_to_media() {

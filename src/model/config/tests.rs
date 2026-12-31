@@ -95,7 +95,7 @@ fn clef_has_the_layers_of_other_models() {
         let (mut own, trunk) = (of(arch), of(trunk));
         assert!(trunk.decision.is_none());
         let head = own.decision.take().unwrap();
-        assert_eq!((head.heads, head.routing, head.joint), (6, 2, 3), "{arch}");
+        assert_eq!((head.heads, head.routing, head.blocks), (6, 2, 3), "{arch}");
         assert_eq!(head.eps, 1e-5);
         // Images are on a grid in all of them.
         assert!(own.places_media(), "{arch}");

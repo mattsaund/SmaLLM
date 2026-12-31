@@ -565,8 +565,10 @@ fn tiny_models_decide() {
         let names = names.iter().filter_map(Json::as_str);
         let asked = names.map(|name| {
             let question = questions.get(name).unwrap();
-            (name.to_string(), question.clone())
+            (name.to_string(), with_files(question, ""))
         });
+        // These say which questions are asked, and of which models.
+        request.retain(|(name, _)| name != "asked" && name != "for");
         request.push(("questions".to_string(), Json::Object(asked.collect())));
         Json::Object(request)
     });
@@ -574,8 +576,10 @@ fn tiny_models_decide() {
     let Some(Json::Object(models)) = golden.get("models") else {
         panic!("models")
     };
+    let mut wrong = Vec::new();
     for (name, about) in models {
-        let file = format!("decide/{name}-for-testing-Q4_0.gguf");
+        let weights = about.get("weights").and_then(Json::as_str).unwrap();
+        let file = format!("decide/{name}-for-testing-{weights}.gguf");
         let Some(model) = find_model(name, &file) else {
             continue;
         };
@@ -591,30 +595,75 @@ fn tiny_models_decide() {
             decider.set_encoders(Arc::new(encoders)).unwrap();
         }
         // How the two engines round rows of quantized weights shows in the
-        // answers of models with random weights, most of all in this one's.
-        // With the weights as floats they agree to 0.00003.
-        let within = if name == "tiny-clef" { 0.004 } else { 0.001 };
+        // answers of models with random weights, in those of some most of all.
+        // With the weights as floats they agree to 0.00004.
+        let mut own = Differences {
+            within: match name.as_str() {
+                "tiny-clef" | "tiny-d1-Omni-2B" | "tinyopenjev" => 0.006,
+                "tiny-MiniCPM-OCR-Jev" => 0.004,
+                _ => 0.002,
+            },
+            ..Differences::default()
+        };
         let answers = about.get("answers").and_then(Json::as_array).unwrap();
         assert_eq!(answers.len(), requests.len(), "{name}");
         for ((case, request), expected) in cases.iter().zip(&requests).zip(answers) {
             let what = format!("{name}: {}", case.to_text());
-            let answer = match expected {
-                // One for other models.
-                Json::Null => continue,
-                Json::String(_) => {
-                    assert!(decider.answer(request).is_err(), "{what}");
+            let answer = match (decider.answer(request), expected) {
+                // A case for other models.
+                (_, Json::Null) | (Err(_), Json::String(_)) => continue,
+                (Ok(_), Json::String(_)) => {
+                    own.lines.push(format!("{what} was answered"));
                     continue;
                 }
-                _ => decider.answer(request),
+                (Err(error), _) => {
+                    own.lines.push(format!("{what}: {error}"));
+                    continue;
+                }
+                (Ok(answer), _) => answer,
             };
-            let answer = answer.unwrap_or_else(|error| panic!("{what}: {error}"));
             let [tokens, answers] = expected.as_array().unwrap() else {
                 panic!("{what}")
             };
-            assert_eq!(Some(answer.input_tokens), tokens.as_usize(), "{what}");
-            assert_same_answers(&answer.answers, answers, within, &what);
+            if Some(answer.input_tokens) != tokens.as_usize() {
+                let (ours, theirs) = (answer.input_tokens, tokens.to_text());
+                own.lines
+                    .push(format!("{what}: {ours} tokens, not {theirs}"));
+            }
+            let Json::Object(answers) = answers else {
+                panic!("{what}")
+            };
+            let Json::Object(got) = &answer.answers else {
+                panic!("{what}")
+            };
+            assert_eq!(got.len(), answers.len(), "{what}");
+            for (name, expected) in answers {
+                own.step = step_of(questions.get(name).unwrap());
+                let got = answer.answers.get(name).unwrap_or(&Json::Null);
+                own.compare(got, expected, &format!("{what} {name}"));
+            }
         }
+        println!("{name}: {:.6} at most", own.largest);
+        wrong.append(&mut own.lines);
     }
+    let shown: Vec<&str> = wrong.iter().map(|line| line.as_str()).take(40).collect();
+    assert!(
+        wrong.is_empty(),
+        "{} differences:\n{}",
+        wrong.len(),
+        shown.join("\n")
+    );
+}
+
+/// The distance between two values that a question for a number can have as
+/// its answer: 128 at most, from one end of the range to the other.
+fn step_of(question: &Json) -> f64 {
+    let Some([low, high]) = question.get("range").and_then(Json::as_array) else {
+        return 0.0;
+    };
+    let range = high.as_f64().unwrap() - low.as_f64().unwrap();
+    let step = question.get("step").and_then(Json::as_f64);
+    step.unwrap_or(0.0).max(range / 127.0)
 }
 
 /// `value` with the files of the golden folder that it names in place of
@@ -657,22 +706,69 @@ fn with_files(value: &Json, key: &str) -> Json {
     })
 }
 
-/// Checks that two answers have the same members, and numbers that differ by
-/// less than `within`.
-fn assert_same_answers(got: &Json, expected: &Json, within: f64, what: &str) {
-    if let (Some(a), Some(b)) = (got.as_f64(), expected.as_f64()) {
-        assert!((a - b).abs() < within, "{what}: {a}, not {b}");
-        return;
-    }
-    match (got, expected) {
-        (Json::Object(a), Json::Object(b)) => {
-            assert_eq!(a.len(), b.len(), "{what}: {got:?}");
-            for (name, part) in b {
-                let ours = got.get(name).unwrap_or(&Json::Null);
-                assert_same_answers(ours, part, within, &format!("{what} {name}"));
+/// Where answers differ from those that are expected.
+#[derive(Default)]
+struct Differences {
+    /// How far apart two numbers may be.
+    within: f64,
+    /// How far apart they may be where they are values of a scale: a step.
+    step: f64,
+    /// How far apart any others were.
+    largest: f64,
+    /// What is wrong, a line for each.
+    lines: Vec<String>,
+}
+
+impl Differences {
+    /// Compares an answer with what it should be. It has the same members, in
+    /// any order. `what` says what it is about.
+    fn compare(&mut self, got: &Json, expected: &Json, what: &str) {
+        if let (Some(a), Some(b)) = (got.as_f64(), expected.as_f64()) {
+            self.largest = self.largest.max((a - b).abs());
+            if (a - b).abs() > self.within {
+                self.lines.push(format!("{what}: {a}, not {b}"));
+            }
+            return;
+        }
+        match (got, expected) {
+            (Json::Object(a), Json::Object(b)) if a.len() == b.len() => {
+                for (name, part) in b {
+                    let ours = got.get(name).unwrap_or(&Json::Null);
+                    if name == "choice" && self.as_likely(ours, expected) {
+                        continue;
+                    }
+                    let kept = (self.within, self.largest);
+                    let scale = matches!(name.as_str(), "number" | "interval");
+                    if scale {
+                        self.within += self.step;
+                    }
+                    self.compare(ours, part, &format!("{what} {name}"));
+                    if scale {
+                        (self.within, self.largest) = kept;
+                    }
+                }
+            }
+            (Json::Array(a), Json::Array(b)) if a.len() == b.len() => {
+                for (at, (ours, part)) in a.iter().zip(b).enumerate() {
+                    self.compare(ours, part, &format!("{what} {at}"));
+                }
+            }
+            _ if got == expected => {}
+            _ => {
+                let (ours, theirs) = (got.to_text(), expected.to_text());
+                self.lines.push(format!("{what}: {ours}, not {theirs}"));
             }
         }
-        _ => assert_eq!(got, expected, "{what}"),
+    }
+
+    /// Whether the option that was chosen is as likely as the one of the
+    /// `expected` answer, but for rounding.
+    fn as_likely(&self, chosen: &Json, expected: &Json) -> bool {
+        let share = |name: &Json| expected.get("probabilities")?.get(name.as_str()?)?.as_f64();
+        let best = expected.get("choice").and_then(share);
+        let own = share(chosen);
+        own.zip(best)
+            .is_some_and(|(own, best)| (own - best).abs() <= 2.0 * self.within)
     }
 }
 

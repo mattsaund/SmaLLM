@@ -112,7 +112,7 @@ fn load(blocks: Option<(usize, usize)>, ty: TensorType) -> Arc<Model> {
     Arc::new(Model::from_bytes(file(blocks, ty).build()).unwrap())
 }
 
-fn session(model: &Arc<Model>, threads: usize, batch: usize) -> Session {
+pub(super) fn session(model: &Arc<Model>, threads: usize, batch: usize) -> Session {
     let config = SessionConfig {
         threads,
         batch,
@@ -121,19 +121,19 @@ fn session(model: &Arc<Model>, threads: usize, batch: usize) -> Session {
     Session::unchecked(Arc::clone(model), config).unwrap()
 }
 
-fn tokens(n: usize, salt: usize) -> Vec<u32> {
+pub(super) fn tokens(n: usize, salt: usize) -> Vec<u32> {
     (0..n)
         .map(|i| ((i * 7 + i / 5 + salt) % VOCAB) as u32)
         .collect()
 }
 
 /// A prompt of text alone.
-fn text(tokens: &[u32]) -> Prompt {
+pub(super) fn text(tokens: &[u32]) -> Prompt {
     Prompt::from_tokens(tokens.to_vec())
 }
 
 /// What comes out of the blocks for every token.
-fn states(model: &Arc<Model>, tokens: &[u32]) -> Vec<Vec<f64>> {
+pub(super) fn states(model: &Arc<Model>, tokens: &[u32]) -> Vec<Vec<f64>> {
     let mut rows = Vec::new();
     session(model, 1, 32)
         .eval_hidden(Input::Tokens(tokens), |_, row| {
@@ -448,6 +448,201 @@ fn media_is_read_like_the_tokens_it_could_be() {
     let mut session = session(&model, 1, 32);
     assert!(session.decide(&prompt(0.0), &asked[..1]).is_err());
     assert!(session.decide(&text(&tokens), &asked[..1]).is_ok());
+}
+
+/// A model with one layer, which reads prompts both ways unless `causal` is
+/// true. With `window` positions of attention, it looks back in any case.
+fn both_ways(causal: bool, window: usize) -> Arc<Model> {
+    let mut file = crate::testing::TinyModel::new("llama", TensorType::F32);
+    file.n_layer = 1;
+    let mut model = Model::from_bytes(file.build()).unwrap();
+    model.config.causal = causal;
+    model.config.windows_look_back = true;
+    model.config.layers[0].window = window;
+    Arc::new(model)
+}
+
+/// What comes out for every row of `prompt` in one pass.
+pub(super) fn whole(
+    model: &Arc<Model>,
+    threads: usize,
+    prompt: &Prompt,
+    sight: Sight<'_>,
+) -> Vec<Vec<f32>> {
+    let mut rows = Vec::new();
+    let mut session = session(model, threads, 16);
+    let each = |place: usize, row: &[f32]| {
+        assert_eq!(place, rows.len());
+        rows.push(row.to_vec());
+    };
+    session.read_whole(prompt, sight, each).unwrap();
+    // Nothing of it is left for what comes next.
+    assert!(session.tokens().is_empty());
+    rows
+}
+
+/// In a model of one layer, a row depends on the tokens that it sees and on no
+/// others, to the last bit.
+#[test]
+fn rows_of_a_whole_prompt_depend_on_what_they_see() {
+    let model = both_ways(false, 0);
+    let vocab = model.config().n_vocab;
+    let own: Vec<u32> = (0..40)
+        .map(|at| (3 + at * 7 % (vocab - 3)) as u32)
+        .collect();
+    let ends = [17, 18, 40];
+    /// Whether a row sees a place.
+    type Sees<'a> = &'a dyn Fn(usize, usize) -> bool;
+    let all = |_: usize, _: usize| true;
+    let first = |row: usize, place: usize| row >= 12 || place < 12;
+    let groups = |row: usize, place: usize| {
+        let group = |row: usize| ends.iter().filter(|&&end| end <= row).count();
+        row < 10 || place < 10 || group(row) == group(place)
+    };
+    let sees: [(Sight<'_>, Sees<'_>); 3] = [
+        (Sight::All, &all),
+        (Sight::First(12), &first),
+        (Sight::Groups(10, &ends), &groups),
+    ];
+    for (sight, sees) in sees {
+        let before = whole(&model, 1, &text(&own), sight);
+        assert_eq!(before.len(), own.len());
+        assert_eq!(whole(&model, 3, &text(&own), sight), before);
+        for place in [0, 9, 10, 11, 12, 16, 17, 18, 30, 39] {
+            let mut other = own.clone();
+            other[place] = if own[place] == 5 { 6 } else { 5 };
+            let after = whole(&model, 2, &text(&other), sight);
+            for (row, (before, after)) in before.iter().zip(&after).enumerate() {
+                let same = before == after;
+                assert_eq!(
+                    same,
+                    !sees(row, place),
+                    "{sight:?}: row {row}, place {place}"
+                );
+            }
+        }
+    }
+}
+
+/// Layers with a window look back only, in a model whose others look both
+/// ways: they do what they do where all of them look back.
+#[test]
+fn windows_look_back_in_a_whole_prompt() {
+    let own = tokens(60, 0);
+    let own: Vec<u32> = own.iter().map(|token| 3 + token % 30).collect();
+    let mut expected = Vec::new();
+    session(&both_ways(true, 5), 2, 64)
+        .eval_hidden(Input::Tokens(&own), |_, row| expected.push(row.to_vec()))
+        .unwrap();
+    assert_eq!(
+        whole(&both_ways(false, 5), 2, &text(&own), Sight::All),
+        expected
+    );
+    assert_ne!(
+        whole(&both_ways(false, 0), 2, &text(&own), Sight::All),
+        expected
+    );
+}
+
+/// Rows of media are read among the text: those that are the embeddings of
+/// tokens give what the tokens do.
+#[test]
+fn media_in_a_whole_prompt_is_read_in_its_place() {
+    let model = both_ways(false, 0);
+    let own = tokens(30, 2);
+    let own: Vec<u32> = own.iter().map(|token| 3 + token % 30).collect();
+    let file = Plain(model.gguf());
+    let rows = |tokens: &[u32]| -> Arc<Media> {
+        let rows = tokens
+            .iter()
+            .flat_map(|&token| file.row("token_embd.weight", token as usize));
+        let rows: Vec<f32> = rows.map(|value| value as f32).collect();
+        Arc::new(Media::new(rows, model.config().n_embd, Layout::Line, 7).unwrap())
+    };
+    let mut mixed = Prompt::from_tokens(own[..4].to_vec());
+    mixed.push_media(rows(&own[4..11]));
+    mixed.push_tokens(&own[11..20]);
+    mixed.push_media(rows(&own[20..21]));
+    mixed.push_tokens(&own[21..]);
+    assert_eq!(mixed.len(), own.len());
+    for sight in [Sight::All, Sight::First(11), Sight::Groups(11, &[20, 30])] {
+        let expected = whole(&model, 2, &text(&own), sight);
+        assert_eq!(whole(&model, 2, &mixed, sight), expected, "{sight:?}");
+    }
+    // Longer than the context, and nothing at all.
+    let mut session = session(&model, 1, 16);
+    let long = text(&vec![5; session.n_ctx() + 1]);
+    for bad in [long, Prompt::default()] {
+        assert!(session.read_whole(&bad, Sight::All, |_, _| {}).is_err());
+    }
+}
+
+/// Questions that share a prompt get the logits of their labels where they
+/// are answered.
+#[test]
+fn questions_of_a_set_are_scored_where_they_are_answered() {
+    let model = both_ways(false, 0);
+    let own: Vec<u32> = tokens(30, 4).iter().map(|token| 3 + token % 30).collect();
+    let labels: [Arc<[Vec<u32>]>; 2] = [
+        vec![vec![3], vec![4, 9]].into(),
+        vec![vec![30, 3], vec![17], vec![5]].into(),
+    ];
+    let packed = Packed {
+        prompt: text(&own),
+        shared: 8,
+        ends: vec![15, 30],
+        places: vec![
+            (14, Arc::clone(&labels[0])),
+            (20, Arc::clone(&labels[1])),
+            (29, Arc::clone(&labels[0])),
+        ],
+    };
+    let mut held = session(&model, 2, 16);
+    let got = held.decide_packed(&packed).unwrap();
+    let states = whole(&model, 1, &packed.prompt, Sight::Groups(8, &[15, 30]));
+    let expected: Vec<Vec<f32>> = packed
+        .places
+        .iter()
+        .map(|(place, labels)| held.label_scores(&states[*place], labels).unwrap())
+        .collect();
+    assert_eq!(got, expected);
+    // Groups that do not follow each other, or not to the end, and a place
+    // that is not there.
+    for (ends, place) in [
+        (vec![15, 15, 30], 14),
+        (vec![15, 29], 14),
+        (vec![8, 30], 14),
+        (vec![], 14),
+        (vec![15, 30], 30),
+    ] {
+        let mut bad = packed.clone();
+        (bad.ends, bad.places[0].0) = (ends, place);
+        assert!(held.decide_packed(&bad).is_err());
+    }
+    assert!(
+        session(&both_ways(true, 0), 1, 16)
+            .decide_packed(&packed)
+            .is_err()
+    );
+
+    // A question alone is scored at the end of its prompt.
+    let asked = [(9, 0), (30, 1)].map(|(len, at): (usize, usize)| Labeled {
+        prompt: text(&own[..len]),
+        labels: labels[at].to_vec(),
+    });
+    let got = held.decide_by_labels(&asked).unwrap();
+    for (asked, got) in asked.iter().zip(&got) {
+        let states = whole(&model, 1, &asked.prompt, Sight::All);
+        let expected = held.label_scores(states.last().unwrap(), &asked.labels);
+        assert_eq!(*got, expected.unwrap());
+    }
+    assert!(
+        held.decide_by_labels(&[Labeled {
+            prompt: text(&[]),
+            labels: vec![]
+        }])
+        .is_err()
+    );
 }
 
 /// The scores of labels are the logits after the prompt, whatever a prompt has

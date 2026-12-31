@@ -1,8 +1,8 @@
 //! Reads a model's metadata, under its architecture's prefix.
 
 use super::{
-    Activation, Decay, DeltaKind, DeltaNet, Gating, Inkling, Loop, MAX_STREAMS, Metis, Mla,
-    Routing, Ssm, Switch, Yarn,
+    Activation, Decay, DecisionFamily, DeltaKind, DeltaNet, Gating, Inkling, Loop, MAX_STREAMS,
+    Metis, Mla, Routing, Ssm, Switch, Yarn,
 };
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
@@ -357,6 +357,17 @@ impl Meta<'_> {
         match optional && self.file.tensor(&projection).is_none() {
             true => 0,
             false => named,
+        }
+    }
+
+    /// How many of a file's blocks are those of a decision model's head. They
+    /// come after the model's own.
+    pub(super) fn decision_blocks(&self) -> usize {
+        let family = self.text("decision.type");
+        let family = family.and_then(DecisionFamily::from_name);
+        match family.is_some_and(DecisionFamily::adds_blocks) {
+            true => self.usize("decision.block_count").unwrap_or(0),
+            false => 0,
         }
     }
 

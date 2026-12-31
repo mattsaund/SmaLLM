@@ -428,25 +428,38 @@ fn decision(meta: &Meta) -> Result<Option<Decision>> {
         family,
         eps: 0.0,
         heads: 0,
+        blocks: 0,
         routing: 0,
-        joint: 0,
     };
+    let added = family.adds_blocks();
+    if !added && !matches!(family, DecisionFamily::Clef | DecisionFamily::Decision2) {
+        return Ok(Some(decision));
+    }
+    let eps = meta.f32("attention.layer_norm_epsilon");
+    decision.eps = eps.ok_or_else(|| Error::format("a decision head without an epsilon"))?;
+    if family == DecisionFamily::Decision2 {
+        return Ok(Some(decision));
+    }
     let blocks = |key: &str| {
         let blocks = meta.usize(key).filter(|&blocks| blocks <= 512);
         blocks.ok_or_else(|| Error::format(format!("missing or invalid {key}")))
     };
-    if matches!(family, DecisionFamily::Clef | DecisionFamily::Decision2) {
-        let eps = meta.f32("attention.layer_norm_epsilon");
-        let missing = || Error::format("a decision head without an epsilon");
-        decision.eps = eps.ok_or_else(missing)?;
-    }
-    if family == DecisionFamily::Clef {
-        decision.heads = Some(meta.required("decision.head_count")?)
-            .filter(|heads| (1..=1 << 12).contains(heads))
-            .ok_or_else(|| Error::format("a decision head without attention heads"))?;
-        decision.routing = blocks("decision.routing_block_count")?;
-        decision.joint = blocks("decision.block_count")?;
-    }
+    decision.blocks = blocks("decision.block_count")?;
+    let heads = match added {
+        // Its blocks are the last of the file, which has their heads in the
+        // list of all.
+        true => {
+            let all = meta.per_layer("attention.head_count", meta.required("block_count")?)?;
+            all.last().copied().unwrap_or(0)
+        }
+        false => {
+            decision.routing = blocks("decision.routing_block_count")?;
+            meta.required("decision.head_count")?
+        }
+    };
+    decision.heads = Some(heads)
+        .filter(|heads| (1..=1 << 12).contains(heads))
+        .ok_or_else(|| Error::format("a decision head without attention heads"))?;
     Ok(Some(decision))
 }
 
@@ -2157,10 +2170,21 @@ pub(super) fn apply(config: &mut Config, settings: &Settings) -> Result<()> {
                 }
             }
             if arch == "lfm3" {
+                config.windows_look_back = true;
                 for (layer, local) in settings.windows(config, 0) {
                     if local && layer.mixer == Mixer::Attention {
                         settings.make_local(layer);
                     }
+                }
+            } else if config
+                .decision
+                .is_some_and(|own| own.family == DecisionFamily::Lfm2D1Omni)
+            {
+                config.centered_conv = true;
+                if config.conv_kernel % 2 == 0 {
+                    return Err(Error::unsupported(
+                        "centered convolutions of an even length",
+                    ));
                 }
             } else if window > 0 {
                 // LFM2 can window every attention layer.

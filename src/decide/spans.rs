@@ -3,7 +3,7 @@
 //! of the prompt, which say what a piece is.
 
 use crate::error::{Error, Result};
-use crate::jinja::Value;
+use crate::jinja::{Text, Value};
 use crate::json::Json;
 use crate::media::Attachment;
 use crate::model::{Asked, Prompt};
@@ -25,6 +25,17 @@ pub fn prepared(value: &Json) -> Json {
     let mut value = sorted(value);
     change(&mut value, false, &|text| replaced(text, MARKER, "<<clef "));
     value
+}
+
+/// The pieces of what a template wrote, between its `separator`s.
+pub fn pieces(written: &Text, separator: &str) -> Vec<Text> {
+    let mut start = 0;
+    let pieces = written.as_str().split(separator).map(|piece| {
+        let own = start..start + piece.len();
+        start = own.end + separator.len();
+        written.slice(own)
+    });
+    pieces.collect()
 }
 
 impl Decider {
@@ -75,16 +86,12 @@ impl Decider {
         if !joint {
             asked.extend(questions.first().map(|question| ask(question, 0..0)));
         }
-        let mut text = written.as_str();
-        let mut start = 0;
-        loop {
-            let len = text.find(SEPARATOR).unwrap_or(text.len());
-            let piece = &text[..len];
+        for piece in pieces(&written, SEPARATOR) {
+            let text = piece.as_str();
             let mark = [MARK_QUESTION, MARK_OPTION]
                 .into_iter()
-                .find(|mark| piece.starts_with(mark));
-            let skipped = mark.map_or(0, str::len);
-            let piece = written.slice(start + skipped..start + len);
+                .find(|mark| text.starts_with(mark));
+            let piece = piece.slice(mark.map_or(0, str::len)..text.len());
             let first = prompt.len();
             prompt.append(&self.encode(&piece, attachments));
             let span = first..prompt.len();
@@ -97,11 +104,6 @@ impl Decider {
                 Some(_) => asked.last_mut().ok_or_else(layout)?.options.push(span),
                 None => {}
             }
-            match text.get(len + SEPARATOR.len()..) {
-                Some(rest) if len < text.len() => text = rest,
-                _ => break,
-            }
-            start += len + SEPARATOR.len();
         }
         let counts = asked.iter().map(|asked| asked.options.len());
         if !counts.eq(questions.iter().map(|question| question.options.len())) {

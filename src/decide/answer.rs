@@ -6,9 +6,10 @@ use crate::gguf::Gguf;
 use crate::json::Json;
 use crate::model::{DecisionFamily as Family, QuestionKind};
 
+use super::d1::is_something;
 use super::family::{MOST_OPTIONS, RATINGS};
-use super::request::Question;
-use super::texts::{dumped, sorted};
+use super::request::{Question, Reading, Readout};
+use super::texts::{self, dumped, sorted};
 
 /// How a model's scores become shares, which its file says.
 #[derive(Default)]
@@ -18,15 +19,16 @@ pub struct Calibration {
     temperatures: Vec<(String, f32)>,
     /// What is added to the scores of the levels, when there are so many.
     score_bias: Vec<(usize, Vec<f32>)>,
+    /// How often a model was right that was as sure as this, for each kind of
+    /// typed answer: pairs of what it says and of what is so.
+    tables: Vec<(String, Vec<(f64, f64)>)>,
 }
 
 impl Calibration {
     /// Reads what `file`, a model of the architecture `arch`, says of it.
     pub fn of(file: &Gguf, arch: &str) -> Result<Calibration> {
-        let (heat, bias) = (
-            format!("{arch}.decision.temperature."),
-            format!("{arch}.decision.score_bias."),
-        );
+        let own = |name: &str| format!("{arch}.decision.{name}.");
+        let (heat, bias, table) = (own("temperature"), own("score_bias"), own("calibration"));
         let mut own = Calibration::default();
         for (key, _) in file.entries() {
             let number = || {
@@ -58,9 +60,35 @@ impl Calibration {
                     own.score_bias.len() - 1
                 });
                 own.score_bias[place].1[level] = number()?;
+            } else if let Some(name) = key.strip_prefix(&table) {
+                let values = file.get_array(key).filter(|values| values.len() % 2 == 0);
+                let pairs = values.and_then(|values| {
+                    let pair = |at: usize| Some((values.number(at)?, values.number(at + 1)?));
+                    (0..values.len()).step_by(2).map(pair).collect()
+                });
+                let wrong = || Error::format(format!("{key} is no list of pairs of numbers"));
+                own.tables
+                    .push((name.to_string(), pairs.ok_or_else(wrong)?));
             }
         }
         Ok(own)
+    }
+
+    /// What is so where a model says `value`, by the table with this name.
+    /// Without one it is what it says.
+    pub fn through(&self, name: &str, value: f64) -> f64 {
+        between(self.table(name).iter().copied(), value)
+    }
+
+    /// What a model says where `value` is so.
+    pub fn back(&self, name: &str, value: f64) -> f64 {
+        let pairs = self.table(name).iter();
+        between(pairs.map(|&(said, so)| (so, said)), value)
+    }
+
+    fn table(&self, name: &str) -> &[(f64, f64)] {
+        let table = self.tables.iter().find(|(known, _)| known == name);
+        table.map_or(&[], |(_, pairs)| pairs)
     }
 
     /// What the scores of a question with `n` options are divided by.
@@ -99,18 +127,58 @@ impl Calibration {
                 *logit += f64::from(*bias);
             }
         }
-        let top = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let shares = logits.iter();
-        let shares = shares.map(|logit| ((logit - top) / f64::from(temperature)).exp());
-        let mut shares: Vec<f64> = shares.collect();
-        let sum: f64 = shares.iter().sum();
-        shares.iter_mut().for_each(|share| *share /= sum);
-        Ok(shares)
+        Ok(shares_of(&logits, temperature))
     }
 }
 
+/// The softmax of scores that are divided by `temperature`.
+pub fn shares_of(scores: &[f64], temperature: f32) -> Vec<f64> {
+    let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let shares = scores.iter();
+    let shares = shares.map(|score| ((score - top) / f64::from(temperature)).exp());
+    let mut shares: Vec<f64> = shares.collect();
+    let sum: f64 = shares.iter().sum();
+    shares.iter_mut().for_each(|share| *share /= sum);
+    shares
+}
+
+/// Where `value` falls on the line through these points, which rise. Outside
+/// of them the line is flat, and without any it is the value itself.
+fn between(points: impl Iterator<Item = (f64, f64)>, value: f64) -> f64 {
+    let mut before: Option<(f64, f64)> = None;
+    for (x, y) in points {
+        if value <= x {
+            let on = before.map(|(from, low)| low + (value - from) * (y - low) / (x - from));
+            return on.unwrap_or(y);
+        }
+        before = Some((x, y));
+    }
+    before.map_or(value, |(_, last)| last)
+}
+
+/// The option that says that the answer is not known, if there is one.
+fn unknown(question: &Question) -> Option<usize> {
+    let says = |(key, about): &(String, Json)| {
+        let text = match is_something(about) {
+            true => super::d1::python(about),
+            false => key.clone(),
+        };
+        let text = text.trim_matches(texts::is_space).to_ascii_lowercase();
+        let text = text.replace('\u{2019}', "'");
+        let text = text.trim_end_matches(['.', '!']);
+        let text = text.strip_suffix(" the answer").unwrap_or(text);
+        matches!(text, "i don't know" | "i do not know")
+    };
+    question.options.iter().position(says)
+}
+
 /// The answer to a question whose outputs have these shares.
-pub fn format(family: Family, question: &Question, shares: &[f64]) -> Result<Json> {
+pub fn format(
+    family: Family,
+    question: &Question,
+    shares: &[f64],
+    reading: &Reading,
+) -> Result<Json> {
     let kind = ("type", Json::string(name(question.kind)));
     let keys = || question.options.iter().map(|(key, _)| key);
     if question.kind == QuestionKind::Noul {
@@ -127,16 +195,35 @@ pub fn format(family: Family, question: &Question, shares: &[f64]) -> Result<Jso
     let each = keys().zip(shares);
     let each = each.map(|(key, &share)| (key.clone(), Json::Number(share)));
     let probabilities = ("probabilities", Json::Object(each.collect()));
-    let sure = confidence(family, question.kind, shares);
-    let sure = ("confidence", Json::Number(sure));
+    let mut sure = confidence(family, question.kind, shares);
     if question.kind == QuestionKind::Choice {
-        let choice = keys().nth(first_best(shares)).cloned().unwrap_or_default();
+        let mut best = first_best(shares);
+        let unknown = reading
+            .abstain_below
+            .and_then(|least| Some((least, unknown(question)?)));
+        if let Some((least, unknown)) = unknown {
+            // Whether one of the others has enough of what they have together.
+            let others = shares.iter().enumerate().filter(|(at, _)| *at != unknown);
+            let (mut all, mut most) = (0.0, 0.0f64);
+            for (_, &share) in others {
+                all += share;
+                most = most.max(share);
+            }
+            if all <= 0.0 || most < least * all {
+                best = unknown;
+            }
+            sure = shares[best];
+        }
+        let choice = keys().nth(best).cloned().unwrap_or_default();
         let choice = ("choice", Json::String(choice));
+        let sure = ("confidence", Json::Number(sure));
         return Ok(Json::object([kind, choice, probabilities, sure]));
     }
-    let score = match family.is_lfm3() {
-        true => median(shares) as f64,
-        false => mean(shares),
+    let sure = ("confidence", Json::Number(sure));
+    let score = match reading.score {
+        Readout::Mean => mean(shares),
+        Readout::Median => median(shares) as f64,
+        Readout::Likeliest => first_best(shares) as f64,
     };
     let mut legend = Vec::with_capacity(shares.len());
     for (key, about) in &question.options {

@@ -19,6 +19,51 @@ use crate::model::distance::{Distances, take_slope};
 use crate::model::kv::KvCache;
 use crate::model::matmul::{Engine, SharedOutput, TILE_BATCH};
 
+/// Which rows see which in a prompt that a model reads both ways, whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Sight<'a> {
+    /// Each sees all of them.
+    #[default]
+    All,
+    /// The first rows, so many, see each other only. The others see all.
+    First(usize),
+    /// The first rows, so many, see all. After them come groups, which see
+    /// the first rows and themselves. They end at these places.
+    Groups(usize, &'a [usize]),
+}
+
+/// The positions that a row attends to: a stretch of them, and for a few rows
+/// a second one behind it, which is empty for all others.
+type Stretches = [Range<usize>; 2];
+
+impl Sight<'_> {
+    /// Where the stretch of rows ends that the row at `position` of `total` is
+    /// in and sees.
+    pub(super) fn end(&self, position: usize, total: usize) -> usize {
+        let [first, second] = self.of(position, total);
+        match second.is_empty() {
+            true => first.end,
+            false => second.end,
+        }
+    }
+
+    /// What the row at `position` sees of a prompt of `total` rows.
+    fn of(&self, position: usize, total: usize) -> Stretches {
+        match *self {
+            Sight::First(count) if position < count => [0..count, 0..0],
+            Sight::Groups(first, ends) if position >= first => {
+                let group = ends.partition_point(|&end| end <= position);
+                let end = ends.get(group).map_or(total, |&end| end);
+                match group.checked_sub(1) {
+                    Some(before) => [0..first, ends[before]..end],
+                    None => [0..end, 0..0],
+                }
+            }
+            _ => [0..total, 0..0],
+        }
+    }
+}
+
 /// The queries of one attention call.
 pub(super) struct Query<'a> {
     /// One row per token, all heads side by side.
@@ -98,7 +143,7 @@ pub(super) struct RelBias<'a> {
 impl Query<'_> {
     /// The positions that row `row` of the batch attends to, which is one of
     /// `part`'s, and the cache that holds them.
-    fn seen<'p>(&self, part: &'p Part<'_>, row: usize) -> (&'p KvCache, Range<usize>) {
+    fn seen<'p>(&self, part: &'p Part<'_>, row: usize) -> (&'p KvCache, Stretches) {
         let position = part.position(row);
         let total = part.first_position + part.rows.len();
         // Rows that attend to each other both ways see the rest of their part.
@@ -108,6 +153,7 @@ impl Query<'_> {
         };
         let seen = match self.window {
             0 if self.causal => 0..last,
+            0 if !self.encoded => return (&part.context.kv, part.sight.of(position, total)),
             0 => 0..total,
             window if self.chunked => position / window * window..last,
             window if self.causal => (position + 1).saturating_sub(window)..last,
@@ -120,8 +166,8 @@ impl Query<'_> {
         };
         // Or all that the encoder read, or what of it is in the window.
         match &part.context.encoded {
-            Some(encoded) if self.encoded => (&encoded.kv, seen.start..encoded.kv.len()),
-            _ => (&part.context.kv, seen),
+            Some(encoded) if self.encoded => (&encoded.kv, [seen.start..encoded.kv.len(), 0..0]),
+            _ => (&part.context.kv, [seen, 0..0]),
         }
     }
 
@@ -231,11 +277,10 @@ fn token_by_token(
         let row = query.first_row + token;
         let part = part_of(parts, row);
         let (kv, all) = query.seen(part, row);
-        let first = all.start;
-        let all = all.start as u32..all.end as u32;
+        let all = all.map(|some| some.start as u32..some.end as u32);
         let seen = match query.selection {
             Some(selection) => selection.of(row, kv_head),
-            None => std::slice::from_ref(&all),
+            None => &all[..1 + usize::from(!all[1].is_empty())],
         };
         let visible = held(seen);
         // Each head's scores, with room for its sink at the end.
@@ -265,8 +310,12 @@ fn token_by_token(
         });
         for (head, head_scores) in scores.chunks_exact_mut(stride).enumerate() {
             let head = first_head + head;
-            let scores = &mut head_scores[..visible];
-            query.adjust(part, spec, (token, head), first, scores);
+            let mut scores = &mut head_scores[..visible];
+            for some in seen {
+                let (own, others) = scores.split_at_mut(some.len());
+                query.adjust(part, spec, (token, head), some.start as usize, own);
+                scores = others;
+            }
             // A sink joins the softmax as one more score. Its weight is
             // never used, so the others add up to less than one.
             if let Some(sinks) = query.sinks {
@@ -425,15 +474,29 @@ fn through_blocks(
     }
 
     let seen = |token: usize| query.seen(part, query.first_row + token);
-    // No token sees positions from before all that an earlier one sees, or
-    // fewer at the end.
-    let (kv, of_first) = seen(tokens.start);
-    let (mut first, to) = (of_first.start, seen(tokens.end - 1).1.end);
+    let kv = seen(tokens.start).0;
+    // From the first position that any of them sees to the last.
+    let (mut first, mut to) = (usize::MAX, 0);
+    for token in tokens.clone() {
+        for some in seen(token).1.iter().filter(|some| !some.is_empty()) {
+            (first, to) = (first.min(some.start), to.max(some.end));
+        }
+    }
     debug_assert!(first < to, "a token sees itself at least");
     let (mut turned, mut sums_turned) = (false, false);
     while first < to {
         let end = ((first / BLOCK + 1) * BLOCK).min(to);
         let n = end - first;
+        // Between a prompt's first rows and a group there are others.
+        let here = |some: &Range<usize>| some.start.max(first) < some.end.min(end);
+        if !tokens
+            .clone()
+            .rev()
+            .any(|token| seen(token).1.iter().any(here))
+        {
+            first = end;
+            continue;
+        }
         kv.for_each_run(layer, kv_head, first, end, |_, keys, values| {
             if keys.rotated() && !turned {
                 kernels.rotate(queries, head_dim);
@@ -459,24 +522,30 @@ fn through_blocks(
                 .zip(stats.chunks_exact_mut(2));
             for (index, ((scores, sums), stats)) in of_queries.enumerate() {
                 let (token, head) = (tokens.start + index / shared, heads.start + index % shared);
-                let (_, seen) = seen(token);
-                let own = seen.start.clamp(first, end)..seen.end.clamp(first, end);
-                let at = own.start - first..own.end.max(own.start) - first;
-                scores[..at.start].fill(0.0);
-                scores[at.end..].fill(0.0);
-                if at.is_empty() {
-                    continue;
+                // The scores before this one are weights by now.
+                let mut done = 0;
+                for some in seen(token).1 {
+                    let own = some.start.max(first)..some.end.min(end);
+                    if own.is_empty() {
+                        continue;
+                    }
+                    let at = own.start - first..own.end - first;
+                    scores[done..at.start].fill(0.0);
+                    let (before, rest) = scores.split_at_mut(at.start);
+                    let scores = &mut rest[..at.len()];
+                    query.adjust(part, spec, (token, head), own.start, scores);
+                    let (top, sum) = kernels.softmax_part(scores, stats[0]);
+                    if top > stats[0] {
+                        let fade = softmax_power(stats[0] - top);
+                        sums.iter_mut().for_each(|sum| *sum *= fade);
+                        before[..done].iter_mut().for_each(|share| *share *= fade);
+                        stats[0] = top;
+                        stats[1] *= fade;
+                    }
+                    stats[1] += sum;
+                    done = at.end;
                 }
-                let scores = &mut scores[at];
-                query.adjust(part, spec, (token, head), own.start, scores);
-                let (top, sum) = kernels.softmax_part(scores, stats[0]);
-                if top > stats[0] {
-                    let fade = softmax_power(stats[0] - top);
-                    sums.iter_mut().for_each(|sum| *sum *= fade);
-                    stats[0] = top;
-                    stats[1] *= fade;
-                }
-                stats[1] += sum;
+                scores[done..].fill(0.0);
             }
             kernels.widen_rows(values, value_dim, unpacked);
             sums_turned |= values.rotated();
@@ -660,6 +729,108 @@ mod tests {
                     let mut own = vec![1.0; 11 * spec.out_dim()];
                     block_by_block(&engine, &parts, 0, &spec, &few, &slots, &mut own);
                     assert_eq!(own, together[..own.len()], "{what}");
+                }
+            }
+        }
+    }
+
+    /// The same for prompts that are read whole, of whose rows some do not see
+    /// all, against the sums as they are defined.
+    #[test]
+    fn rows_see_what_they_may_of_a_whole_prompt() {
+        let model = Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap();
+        let mut spec = model.config().layers[0].clone();
+        (spec.n_head, spec.n_head_kv) = HEADS;
+        (spec.head_dim, spec.value_dim) = (KEY, VALUE);
+        let mut rng = Rng(43);
+        // Longer than a block and than a chunk of the cache.
+        let len = 330;
+        let tokens = vec![7u32; len];
+        let floats = |rng: &mut Rng, width: usize| rng.floats(len * width, -1.0, 1.0);
+        let q = floats(&mut rng, spec.q_dim());
+        let (keys, values) = (
+            floats(&mut rng, HEADS.1 * KEY),
+            floats(&mut rng, HEADS.1 * VALUE),
+        );
+        let sights = [
+            Sight::All,
+            Sight::First(1),
+            Sight::First(5),
+            Sight::First(300),
+            Sight::First(len),
+            // Groups of one row, of few, and longer than a block.
+            Sight::Groups(9, &[10, 13, 40, 300, len]),
+            Sight::Groups(280, &[290, 291, len]),
+            Sight::Groups(1, &[len]),
+            Sight::Groups(0, &[20, len]),
+        ];
+        // The rule once more, a row at a time.
+        let sees = |sight: Sight<'_>, row: usize, other: usize| match sight {
+            Sight::All => true,
+            Sight::First(count) => row >= count || other < count,
+            Sight::Groups(first, ends) => {
+                let group = |row: usize| ends.iter().filter(|&&end| end <= row).count();
+                row < first || other < first || group(row) == group(other)
+            }
+        };
+        let query = Query {
+            causal: false,
+            ..Query::plain(&q, 0)
+        };
+        let pool = ThreadPool::new(3);
+        let slots = Slots((0..3).map(|_| UnsafeCell::default()).collect());
+        for kernels in available() {
+            let engine = Engine {
+                kernels,
+                pool: &pool,
+                map: model.gguf().mapping(),
+                adapters: model.adapters(),
+                scales: &[],
+                tiles: true,
+            };
+            for sight in sights {
+                let mut context = Context::new(&model, CacheType::F32, 512, scalar(), None);
+                let mut kv = KvCache::new(&[(HEADS.1, KEY, VALUE)], CacheType::F32, scalar());
+                kv.reserve(len);
+                let rows = keys
+                    .chunks(HEADS.1 * KEY)
+                    .zip(values.chunks(HEADS.1 * VALUE));
+                for (position, (key, value)) in rows.enumerate() {
+                    kv.write(0, position, key, value);
+                }
+                kv.set_len(len);
+                context.kv = kv;
+                let mut parts = [Part::new(&mut context, &tokens).at(0).seeing(sight)];
+                parts[0].rows = 0..len;
+                let mut expected = vec![0.0f32; len * spec.out_dim()];
+                for (row, out) in expected.chunks_mut(spec.out_dim()).enumerate() {
+                    for (head, out) in out.chunks_mut(VALUE).enumerate() {
+                        let own = &q[row * spec.q_dim() + head * KEY..][..KEY];
+                        let shared = head / (HEADS.0 / HEADS.1);
+                        let seen = (0..len).filter(|&other| sees(sight, row, other));
+                        let weights: Vec<(usize, f64)> = seen
+                            .map(|other| {
+                                let key = &keys[(other * HEADS.1 + shared) * KEY..][..KEY];
+                                let score: f32 = own.iter().zip(key).map(|(a, b)| a * b).sum();
+                                (other, f64::from(score * spec.attention_scale).exp())
+                            })
+                            .collect();
+                        let total: f64 = weights.iter().map(|(_, weight)| weight).sum();
+                        for (other, weight) in weights {
+                            let value = &values[(other * HEADS.1 + shared) * VALUE..][..VALUE];
+                            for (out, value) in out.iter_mut().zip(value) {
+                                *out += (weight / total) as f32 * value;
+                            }
+                        }
+                    }
+                }
+                let mut alone = vec![0.0; expected.len()];
+                let mut together = vec![1.0; expected.len()];
+                token_by_token(&engine, &parts, 0, &spec, &query, &slots, &mut alone);
+                block_by_block(&engine, &parts, 0, &spec, &query, &slots, &mut together);
+                for (way, got) in [("tokens", &alone), ("blocks", &together)] {
+                    let error = largest_error(got, &expected);
+                    assert!(error < 1e-5, "{} {sight:?} {way}: {error}", kernels.name);
                 }
             }
         }

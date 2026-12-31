@@ -264,11 +264,13 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] Reverb: its voices, and the encoder of its speakers, `reverb_spkenc`.
 - [ ] Numbers, amounts and dates as words before Phonon, Pocket TTS and Reverb read them, as Phonon's own runtime
       does and Verbalis for Reverb.
-- [x] Decision models that answer with a label: OpenJev, Lev, Nimble, PPLX Decider, H2O Lightning, Granite Switch and
-      LFM2's D1.
-- [ ] The other 8 kinds of decision models that llama.cpp's server answers questions with: vLLM's D3, D1 and D1 Omni on
-      LFM3, D1 Omni on LFM2, Kev, Laya, Nemotron Decision and MiniCPM-OCR-Jev. Each has a prompt, a way to read the
-      options and a calibration of its own.
+- [x] Decision models that answer with a label: OpenJev, Lev, Nimble, PPLX Decider, H2O Lightning, Granite Switch,
+      vLLM's D3, Nemotron Decision, D1 on LFM2 and LFM3, and D1 Omni on LFM3.
+- [x] Decision models with a head of their own: Kev, Laya, MiniCPM-OCR-Jev and D1 Omni on LFM2.
+- [ ] Videos in the questions to decision models, which most kinds take in llama.cpp's server.
+- [ ] D3, Nemotron Decision, Laya and D1 on GPUs with prompts that are longer than a batch. They read a prompt both
+      ways, so all of it has to be in one. D1 on LFM3 also has layers that look back only, and D1 Omni on LFM2 has
+      convolutions that read what comes after a token. GPUs can do neither yet.
 - [x] Tokens that a file says are never to be written (`tokenizer.ggml.suppress_tokens`), as Gemma 4's and MiniMax's
       do.
 - [x] How words begin where a file says it (`tokenizer.ggml.metaspace.prepend_scheme`), and the tokenizer of the Carbon

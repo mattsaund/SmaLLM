@@ -177,10 +177,12 @@ SmaLLM/
 │   │   ├── draft/tests.rs   its tests
 │   │   ├── given.rs         the hidden states that one gives to its draft model
 │   │   ├── decide.rs        what the options of decision models score, and their heads
+│   │   ├── decide/joint.rs  the head of Clef, which answers all questions together
+│   │   ├── decide/marked.rs those of Kev, Laya and D1 Omni, with a token for each option
 │   │   ├── decide/tests.rs  its tests
 │   │   ├── encoder.rs       encoder models (BERT), and T5's encoder
 │   │   ├── encoder/pass.rs  the pass through an encoder's blocks
-│   │   ├── encoder/stack.rs blocks of one that another file keeps, for tiny-voca
+│   │   ├── encoder/stack.rs blocks of one that read rows: tiny-voca's, and heads of decision models
 │   │   ├── encoder/tests.rs its tests
 │   │   ├── distance.rs      attention scores that change with the distance
 │   │   ├── cross.rs         decoders that attend to what an encoder made: T5 with its own,
@@ -369,6 +371,11 @@ SmaLLM/
 │   │   ├── texts.rs         texts as the models were trained to read them
 │   │   ├── labels.rs        the labels of options, and their tokens
 │   │   ├── spans.rs         prompts with marks around questions and options
+│   │   ├── marks.rs         prompts of Kev, Laya and D1 Omni, with a token for each option
+│   │   ├── h2o.rs           what H2O Lightning's template is told
+│   │   ├── nemotron.rs      Nemotron Decision's prompts
+│   │   ├── d1.rs            prompts of D1 on LFM3, which several questions share
+│   │   ├── typed.rs         numbers, boxes and more that D1 on LFM3 can be asked
 │   │   ├── answer.rs        answers from scores
 │   │   └── tests.rs         its tests
 │   ├── evaluate.rs          measures of a model: how well it predicts a text

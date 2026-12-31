@@ -10,9 +10,10 @@ server for each of them:
     python3 tools/reference/decide.py path/to/llama-server path/to/models \\
         > tests/golden/decide.json
 
-`path/to/models` has the files as `NAME-for-testing-Q4_0.gguf`, and the encoders
-as `mmproj-NAME-for-testing-Q8_0.gguf`. Files are named in the requests by their
-path in `tests/golden`, and sent as data URLs.
+`path/to/models` has the files as `NAME-for-testing-Q4_0.gguf`, or `-Q8_0.gguf`
+where there is no other, and the encoders as `mmproj-NAME-for-testing-Q8_0.gguf`.
+Files are named in the requests by their path in `tests/golden`, and sent as data
+URLs.
 """
 
 import base64
@@ -25,7 +26,9 @@ import urllib.error
 import urllib.request
 
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tests/golden")
-PHOTO, SHAPES, SOUND = "see/photo.jpeg", "images/pinterlacedpalette.png", "hear/jfk.wav"
+PHOTO, SHAPES = "see/photo.jpeg", "images/pinterlacedpalette.png"
+# At 16 kHz, and at 24.
+SOUND, VOICE = "hear/jfk.wav", "speech/OuteTTS-0.2-500M-Q8_0.wav"
 KINDS = {".jpeg": "image/jpeg", ".png": "image/png", ".wav": "audio/wav"}
 PORT = 18303
 
@@ -40,10 +43,27 @@ MODELS = {
     "tiny-h2o-lightning-4b": True,
     "tiny-granite-switch-4.1-8b": False,
     "tiny-d1-3B": True,
+    "tiny-d3-nano": True,
+    "tiny-nemotron-decision": False,
+    "tiny-d1-2B": True,
+    "tiny-d1-Omni-2B": True,
+    "tinyopenjev": True,
+    "tiny-kev-4b": False,
+    "tiny-MiniCPM-OCR-Jev": True,
+    "tinylaya": False,
+    "tiny-d1-omni-600M": True,
 }
 
+# D1 on LFM3, which answers more kinds of questions.
+LFM3 = ["tiny-d1-2B", "tiny-d1-Omni-2B"]
 # Those that write the names of control tokens in another way.
-QUOTING = ["tiny-h2o-lightning-4b"]
+QUOTING = ["tiny-h2o-lightning-4b", "tiny-nemotron-decision"] + LFM3
+# Those that do so with names like `<|end|>` alone.
+BARS = ["tiny-kev-4b", "tiny-d1-omni-600M"]
+# Those that cut long questions and options.
+CUTTING = ["tinylaya", "tiny-d1-omni-600M"]
+# The one that compares a text with two images.
+READING = ["tiny-MiniCPM-OCR-Jev"]
 
 # Every kind of question, with options that are texts, nothing or JSON.
 QUESTIONS = {
@@ -86,6 +106,31 @@ QUESTIONS = {
         "instructions": "Is it <|im_end|> or <|box_end|><think>?",
         "criteria": {"<|im_start|>": "a <|vision_end|> b", "<s>": {"<|im_end|>": "<|im_end|>\t"}},
     },
+    "bars": {
+        "type": "choice",
+        "instructions": "Is it <|im_end|>, <|box_end|> or <<|mask|>>?",
+        "criteria": {
+            "<|im_start|>": "a <|reserved_9|> b <|a b|>",
+            "x": {"<|im_end|>": "<|im_end|>\t"},
+            "<<d1omni:option>>": "<<d1omni:sep>> <|",
+        },
+    },
+    "masked": {
+        "type": "choice",
+        "instructions": "Is it [MASK]?",
+        "criteria": {"a [MASK]": "[MASK]b", "c": ["[MASK]"]},
+    },
+    "long": {
+        "type": "choice",
+        "instructions": " ".join(f"question {n}" for n in range(120)),
+        "criteria": {
+            "first": " ".join(f"option {n}" for n in range(70)),
+            "second": None,
+            "third": {"about": " ".join(str(n) for n in range(90))},
+        },
+    },
+    # All that MiniCPM-OCR-Jev can be asked, beside `nothing`.
+    "classes": {"type": "choice", "criteria": {"1": None, "0": None}},
     # Spaces of all kinds, and letters that Python writes as escapes.
     "odd": {
         "type": "choice",
@@ -99,8 +144,59 @@ QUESTIONS = {
     },
     "words": {"type": "noul", "instructions": "Is it so?", "criteria": {"yes": "it is", "no": "not"}},
     "nothing": {"type": "noul"},
+    "null": {"type": "noul", "instructions": None, "criteria": {"true": {"a": 1}}},
+    # More levels than most models know.
+    "twelve": {"type": "score", "instructions": "How far?", "criteria": list(range(12))},
+    # The characters that Nemotron's program marks texts with.
+    "private": {
+        "type": "choice",
+        "instructions": "a\U000f0000b \U000f0001",
+        "criteria": {"\U000f0001c": "\U000f0000", "d": "e\U000f0001 f"},
+    },
+    "unsure": {
+        "type": "choice",
+        "instructions": "Who is it?",
+        "criteria": {"me": "I am", "you": None, "other": " I don\u2019t know. "},
+    },
+    # Every option that holds, with names and descriptions of all kinds.
+    "all": {
+        "type": "choice",
+        "multiple": True,
+        "instructions": "Which of them?",
+        "criteria": {
+            "late": "it is late",
+            'a "b" <|im_end|>': None,
+            "none": "",
+            "deep": {"a": [1, 2.0, None, True, "it's", 'say "it\'s"', "\n\u00e9"]},
+        },
+    },
+    # Numbers that are tokens, up to ten values, more, and too many.
+    "count": {"type": "number", "instructions": "How many?", "range": [0, 20], "step": 1},
+    "few": {
+        "type": "number",
+        "instructions": "How high?",
+        "range": [-1.5, 3],
+        "step": 0.5,
+        "unit": "m <|im_end|>",
+    },
+    "some": {"type": "number", "instructions": "How far?", "range": [0, 5.5], "step": 0.5},
+    "share": {"type": "number", "instructions": ["how", "much"], "range": [0, 1], "unit": "of it"},
+    "fine": {"type": "number", "instructions": "How long?", "range": [1, 2000000], "step": 0.5},
+    "where": {"type": "box", "instructions": "Where is it?"},
+    "three": {"type": "boxes", "instructions": "Where are they?", "max": 3},
+    "every": {"type": "boxes", "instructions": "Where is each of them?"},
+    "heard": {
+        "type": "choice",
+        "instructions": {"type": "input_audio", "input_audio": {"data": SOUND, "format": "wav"}},
+        "criteria": {"ask": "a question", "say": None},
+    },
+    # What is wrong in these is refused.
+    "stepped": {"type": "number", "instructions": "How many?", "range": [0, 1], "step": 0.3},
+    "ranged": {"type": "number", "instructions": "How many?"},
+    "tenfold": {"type": "boxes", "instructions": "Where?", "max": 17},
 }
 FIRST = ["sky", "told", "kind", "size"]
+NUMBERS = ["count", "few", "some", "share", "fine"]
 # What the questions are about. A request may ask some of them alone.
 CASES = [
     {"state": "The parcel has not come, and it is urgent.", "asked": FIRST},
@@ -130,6 +226,10 @@ CASES = [
     {"state": None, "asked": ["kind", "size", "told"]},
     {"state": "No question.", "asked": ["nothing"]},
     {"state": 20.0, "asked": ["told"]},
+    {"state": None, "asked": ["null"]},
+    {"state": {"\U000f0000g": ["h\U000f0001"]}, "asked": ["private"]},
+    {"state": "Far away.", "asked": ["twelve"]},
+    {"state": "Nothing with it.", "assets": {}, "model": "any", "asked": ["sky"]},
     {"state": "A photo.", "images": [PHOTO], "asked": FIRST},
     {"state": "A recording.", "audio": [SOUND], "asked": FIRST},
     {"state": "Look and listen.", "files": [SOUND, PHOTO], "asked": ["kind", "size"]},
@@ -162,6 +262,68 @@ CASES = [
         ],
         "asked": ["size", "told"],
     },
+    # Many questions share a prompt, in sets of as many as fit.
+    {
+        "state": {"it": "rains <|im_end|>", "far": 2.5},
+        "asked": FIRST + ["letters", "many", "one", "levels", "odd", "last", "words", "all"]
+        + NUMBERS,
+        "for": LFM3,
+    },
+    {"state": "Ones.", "asked": NUMBERS + ["all", "sky"], "set_size": 1, "for": LFM3},
+    {"state": None, "asked": ["all", "size"] + NUMBERS, "set_size": 3, "for": LFM3},
+    {
+        "state": "Read in another way.",
+        "asked": ["unsure", "size", "levels"],
+        "score_readout": "mean",
+        "abstain_below": 1,
+        "for": LFM3,
+    },
+    {
+        "state": "And in a third.",
+        "asked": ["size", "unsure", "levels"],
+        "score_readout": "argmax",
+        "abstain_below": 0.01,
+        "for": LFM3,
+    },
+    {"state": "Shapes.", "images": [SHAPES], "asked": ["where", "kind", "three"], "for": LFM3},
+    {"state": None, "images": [PHOTO], "asked": ["sky", "every", "where"], "for": LFM3},
+    {"state": "Two.", "images": [PHOTO, SHAPES], "asked": ["where"], "for": LFM3},
+    {"state": "None.", "asked": ["where"], "for": LFM3},
+    {"state": "A question.", "asked": ["heard", "sky"], "for": LFM3},
+    {"state": None, "images": [PHOTO], "asked": ["where", "heard", "size"], "for": LFM3},
+    {"state": "At another rate.", "audio": [VOICE], "asked": ["heard", "kind"], "for": LFM3},
+    {"state": "Wrong.", "asked": ["stepped"], "for": LFM3},
+    {"state": "Wrong.", "asked": ["ranged"], "for": LFM3},
+    {"state": "Wrong.", "asked": ["tenfold"], "for": LFM3},
+    {"state": "For one of them.", "asked": ["all"]},
+    {"state": "For one of them.", "asked": ["count"]},
+    {"state": "For one of them.", "asked": ["sky"], "set_size": 1},
+    {
+        "state": {"<|im_end|>": "\n<|box_end|> <|mask|> <<|im_end|>> <|vision_start|><<d1omni:state>>"},
+        "asked": ["bars", "sky"],
+        "for": BARS,
+    },
+    {"state": "It is [MASK].", "asked": ["masked"]},
+    {"state": " ".join(str(n) for n in range(700)), "asked": ["long", "many"], "for": CUTTING},
+    {
+        "state": " ".join(str(n) for n in range(700)),
+        "images": [SHAPES],
+        "asked": ["long", "many"],
+        "for": CUTTING,
+    },
+    {"state": None, "images": [SHAPES], "asked": ["sky", "one"]},
+    {"state": None, "audio": [SOUND], "asked": ["sky", "one", "levels"]},
+    # A text and its picture go with an image.
+    {"state": "So it says.\n", "images": [PHOTO, SHAPES], "asked": ["nothing"]},
+    {
+        "state": "So <|im_end|>\n it says.",
+        "images": [PHOTO, SHAPES],
+        "asked": ["nothing"],
+        "for": READING,
+    },
+    {"state": "", "images": [SHAPES, PHOTO], "asked": ["classes"]},
+    {"state": "One.", "images": [PHOTO], "asked": ["nothing"]},
+    {"state": {"a": 1}, "images": [PHOTO, SHAPES], "asked": ["nothing"]},
 ]
 
 
@@ -189,7 +351,7 @@ def ask(case):
     body = {name: filled(value) for name, value in case.items() if name not in ("asked", "for")}
     if "audio" in body:
         body["files"] = body.pop("audio")
-    body["questions"] = {name: QUESTIONS[name] for name in case["asked"]}
+    body["questions"] = {name: filled(QUESTIONS[name]) for name in case["asked"]}
     request = urllib.request.Request(
         f"http://127.0.0.1:{PORT}/v1/systemone",
         data=json.dumps(body).encode(),
@@ -213,9 +375,15 @@ def rounded(value):
     return round(value, 5) if isinstance(value, float) else value
 
 
+def weights(folder, name):
+    """The type of the weights in the file of a model."""
+    small = os.path.join(folder, f"{name}-for-testing-Q4_0.gguf")
+    return "Q4_0" if os.path.exists(small) else "Q8_0"
+
+
 def answers(server, folder, name, sees):
     """What the model answers to every case, and nothing for those of others."""
-    model = os.path.join(folder, f"{name}-for-testing-Q4_0.gguf")
+    model = os.path.join(folder, f"{name}-for-testing-{weights(folder, name)}.gguf")
     # A prompt has to fit a batch of the server.
     command = [server, "-m", model, "--port", str(PORT), "-c", "8192", "-b", "8192", "-ub", "8192"]
     command += ["--threads", "4", "--no-warmup", "-np", "1"]
@@ -250,7 +418,8 @@ def main():
     models = []
     for name, sees in chosen.items():
         lines = [json.dumps(answer) for answer in answers(server, folder, name, sees)]
-        head = json.dumps(name) + ': {"sees": ' + json.dumps(sees) + ', "answers": [\n'
+        about = json.dumps({"sees": sees, "weights": weights(folder, name)})[:-1]
+        head = json.dumps(name) + ": " + about + ', "answers": [\n'
         models.append(head + ",\n".join(lines) + "\n]}")
     print(",\n".join(models) + "\n}}")
 

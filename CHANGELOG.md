@@ -39,9 +39,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Long numbers in tool calls keep their digits.** An id like 1234567890123456789
   reached a tool as 1234567890123456800, and `20.0` came back into the prompt as
   `20`, so the context of the call was read again.
-- **Seven more kinds of decision models** answer questions at `/v1/systemone`:
-  OpenJev, Lev, Nimble, PPLX Decider, H2O Lightning, Granite Switch and LFM2's D1.
-  Granite Switch writes text as well, so one server chats and decides.
+- **Fifteen more kinds of decision models** answer questions at `/v1/systemone`:
+  OpenJev, Lev, Nimble, PPLX Decider, H2O Lightning, Granite Switch, vLLM's D3,
+  Nemotron Decision, Kev, Laya, MiniCPM-OCR-Jev, and D1 and D1 Omni on LFM2 and on
+  LFM3. Those are all that llama.cpp has. Granite Switch writes text as well, so
+  one server chats and decides. D1 on LFM3 also finds numbers, every option that
+  holds, and where things are in an image.
 - **Models read images and sounds on Vulkan GPUs.** The encoder still runs on the
   CPU, and the model where it would without an image. An RTX 4070 reads a photo and
   a question for Qwen3-VL 2B, 323 tokens, at 1,200 tokens/s, and four efficiency

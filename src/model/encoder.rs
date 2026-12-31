@@ -27,7 +27,8 @@
 //! that runs several times, and whose embeddings are narrower than that. The
 //! blocks of Tiny Voca normalize before as T5's do, and have a convolution
 //! over the positions around in front of their networks. Its synthesizer has
-//! more of them (`encoder/stack.rs`).
+//! more of them, and the heads of some decision models have blocks like them
+//! (`encoder/stack.rs`).
 
 mod pass;
 mod stack;
@@ -90,6 +91,8 @@ enum Places {
     Sloped(Vec<f32>),
     /// Scores move by what each block learned for the distance (T5).
     Distances,
+    /// Not at all (the heads of decision models).
+    Unknown,
 }
 
 /// What a block has after its attention.
@@ -368,7 +371,7 @@ impl Encoder {
                 }
                 _ => Network::Dense(Box::new(bert_network(file, &name("ffn"), d, sizes.n_ff)?)),
             };
-            layers.push(bert_layer(file, &name, voca, d, inner, network)?);
+            layers.push(bert_layer(file, &name, (voca, voca), d, inner, network)?);
         }
 
         let places = match arch {
@@ -558,17 +561,18 @@ fn rotation(file: &Gguf, arch: &str, head_dim: usize) -> Result<Places> {
 }
 
 /// Binds a block of BERT or a relative of it, whose tensors `name` names, and
-/// that has `network` after its attention. Tiny Voca's blocks normalize
-/// before their halves and convolve what their networks read.
+/// that has `network` after its attention. Tiny Voca's blocks have norms
+/// before their halves (`pre_norms`), and a convolution of what their networks
+/// read (`convolves`).
 fn bert_layer(
     file: &Gguf,
     name: &dyn Fn(&str) -> String,
-    voca: bool,
+    (pre_norms, convolves): (bool, bool),
     d: usize,
     inner: usize,
     network: Network,
 ) -> Result<EncoderLayer> {
-    let norms = match voca {
+    let norms = match pre_norms {
         true => ["attn_norm", "ffn_norm"],
         false => ["attn_output_norm", "layer_output_norm"],
     };
@@ -597,7 +601,7 @@ fn bert_layer(
         ffn_norm: norm(file, &name(norms[1]), d)?,
         attn_norm_2: optional_norm(file, &name("attn_norm_2"), d)?,
         distances: None,
-        conv: match voca {
+        conv: match convolves {
             true => Some((
                 taps_first(file, &name("ssm_conv1d.weight"), 7, d)?,
                 vector(file, &name("ssm_conv1d.bias"), d)?,

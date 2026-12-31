@@ -1,7 +1,7 @@
 //! Requests, prompts and answers. Where the scores come from is checked in
 //! `model/decide/tests.rs`.
 
-use super::request::{questions, without_files};
+use super::request::{Readout, questions, reading, without_files};
 use super::spans::prepared;
 use super::*;
 use crate::audio::wav;
@@ -12,7 +12,31 @@ use crate::testing::base64;
 
 /// Every character is a token here, so prompts are long. These are more.
 const WORDS: [&str; 3] = ["\u{2581}word", "\u{2581}A", "AB"];
-const VOCAB: usize = 3 + 256 + WORDS.len();
+
+/// What the vocabulary of a family has beside the characters.
+fn words(family: Family) -> Vec<String> {
+    let mut words = WORDS.map(String::from).to_vec();
+    // The tokens at which options are scored, and those that are looked for
+    // around them. They are control tokens.
+    match family {
+        Family::Kev => words.push("<|box_end|>".to_string()),
+        Family::Laya | Family::Lfm2D1Omni => {
+            words.extend(["<|mask|>", "<|sep|>"].map(String::from));
+        }
+        _ => {}
+    }
+    if family.is_lfm3() {
+        // Yes and no, and codes for the edges of boxes, up to `DX`.
+        words.extend(["\u{2581}", "ye", "yes", "no"].map(String::from));
+        let pairs = ('A'..='D').flat_map(|a| ('A'..='Z').map(move |b| format!("{a}{b}")));
+        words.extend(pairs.take(102).filter(|pair| pair != "AB"));
+    }
+    if family == Family::Lfm3D1Omni {
+        // A colon that takes the line break after it.
+        words.push(":\n".to_string());
+    }
+    words
+}
 
 /// Clef's template, and Decision 2's, with less text around the spans.
 const JOINT: &str = "{{ '<s>S' }}{% if images %}{{ sep }}{% for image in images %}{{ image }}\
@@ -27,8 +51,12 @@ const EACH: &str = "{% for q in questions %}{{ '<s>S' }}{{ state if state is str
     {% endfor %}{{ sep }}{{ mark_question }}{{ q.instructions }}{% endfor %}";
 
 /// A model without any sense, with one block. Clef and Decision 2 have a small
-/// head, and the other families are a Qwen3.
-fn decider(family: Family, template: Option<&str>, more: &[(&str, f32)]) -> Result<Decider> {
+/// head, and the other families are a Qwen3, some of them with a head too.
+pub(super) fn decider(
+    family: Family,
+    template: Option<&str>,
+    more: &[(&str, f32)],
+) -> Result<Decider> {
     let (joint, each) = (family == Family::Clef, family == Family::Decision2);
     let arch = match family {
         Family::Clef => "clef",
@@ -40,28 +68,42 @@ fn decider(family: Family, template: Option<&str>, more: &[(&str, f32)]) -> Resu
         builder
             .string("qwen3.decision.type", family.name())
             .strings("qwen3.decision.labels", &[b"1", b"2", b"b", b"a"])
-            .bool("tokenizer.ggml.add_space_prefix", false);
+            .bool("tokenizer.ggml.add_space_prefix", false)
+            .bool("qwen3.attention.causal", !family.reads_both_ways());
+    }
+    if family == Family::Nemotron {
+        // The state ends with `<unk>`, and the prompt with `</s>`.
+        builder
+            .u32("tokenizer.ggml.mask_token_id", 2)
+            .u32("qwen3.decision.state_end_token_id", 0);
     }
     let mut texts: Vec<String> = ["<unk>", "<s>", "</s>"].map(String::from).to_vec();
     texts.extend((0..256).map(|byte| format!("<0x{byte:02X}>")));
-    texts.extend(WORDS.map(String::from));
+    texts.extend(words(family));
+    if let Some(mask) = texts.iter().position(|text| text == "<|mask|>") {
+        builder
+            .u32("tokenizer.ggml.mask_token_id", mask as u32)
+            .u32("tokenizer.ggml.seperator_token_id", mask as u32 + 1);
+    }
     let texts: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
     let mut types = vec![2, 3, 3];
     types.extend([6; 256]);
-    types.extend([1; WORDS.len()]);
+    let words = texts[types.len()..].iter();
+    types.extend(words.map(|text| if text.starts_with(b"<|") { 3 } else { 1 }));
     builder
         .string("general.architecture", arch)
         .string("tokenizer.ggml.model", "llama")
         .strings("tokenizer.ggml.tokens", &texts)
-        .f32s("tokenizer.ggml.scores", &[0.0; VOCAB])
+        .f32s("tokenizer.ggml.scores", &vec![0.0; texts.len()])
         .i32s("tokenizer.ggml.token_type", &types);
     if let Some(template) = template {
         builder.string("tokenizer.chat_template.systemone", template);
     }
+    let added = u32::from(family.adds_blocks());
     for (key, value) in [
         ("context_length", 4096),
         ("embedding_length", 8),
-        ("block_count", 1),
+        ("block_count", 1 + added),
         ("feed_forward_length", 8),
         ("attention.head_count", 2),
         ("attention.head_count_kv", 2),
@@ -73,7 +115,8 @@ fn decider(family: Family, template: Option<&str>, more: &[(&str, f32)]) -> Resu
         ("ssm.group_count", 2),
         ("decision.head_count", 2),
         ("decision.routing_block_count", 1),
-        ("decision.block_count", 0),
+        ("decision.block_count", added),
+        ("decision.max_head_tokens", 192),
     ] {
         builder.u32(&format!("{arch}.{key}"), value);
     }
@@ -87,7 +130,7 @@ fn decider(family: Family, template: Option<&str>, more: &[(&str, f32)]) -> Resu
         let len = dims.iter().product::<u64>() as usize;
         builder.tensor_f32(name, dims, &rng.floats(len, -0.7, 0.7));
     };
-    let vocab = VOCAB as u64;
+    let vocab = texts.len() as u64;
     add("token_embd.weight", &[8, vocab]);
     add("output.weight", &[8, vocab]);
     add("output_norm.weight", &[8]);
@@ -122,6 +165,32 @@ fn decider(family: Family, template: Option<&str>, more: &[(&str, f32)]) -> Resu
     for name in names {
         add(&format!("decision.{name}.weight"), &[8]);
         add(&format!("decision.{name}.bias"), &[8]);
+    }
+    match family {
+        Family::Kev => {
+            add("cls.output.weight", &[8, 12]);
+            add("cls.output.bias", &[12]);
+        }
+        Family::MiniCpmOcrJev => add("cls.output.weight", &[8, 2]),
+        _ if family.adds_blocks() => {
+            add("token_types.weight", &[8, 3]);
+            for name in ["blk.1.attn_norm", "blk.1.ffn_norm", "cls.norm"] {
+                add(&format!("{name}.weight"), &[8]);
+                add(&format!("{name}.bias"), &[8]);
+            }
+            for (name, cols, rows) in [
+                ("blk.1.attn_qkv", 8, 24),
+                ("blk.1.attn_output", 8, 8),
+                ("blk.1.ffn_up", 8, 16),
+                ("blk.1.ffn_down", 16, 8),
+                ("cls", 8, 8),
+                ("cls.output", 8, 1),
+            ] {
+                add(&format!("{name}.weight"), &[cols, rows]);
+                add(&format!("{name}.bias"), &[rows]);
+            }
+        }
+        _ => {}
     }
     if each {
         for name in ["key", "query", "query_mlp", "option_mlp"] {
@@ -168,23 +237,24 @@ fn decider(family: Family, template: Option<&str>, more: &[(&str, f32)]) -> Resu
     Decider::new(model, config)
 }
 
-fn request(text: &str) -> Json {
+pub(super) fn request(text: &str) -> Json {
     Json::parse(text).unwrap()
 }
 
 /// The questions of a request, as `decider` reads them.
-fn asked(decider: &Decider, request: &Json) -> Result<Vec<Question>> {
-    questions(decider.family, decider.most_options(), request)
+pub(super) fn asked(decider: &Decider, request: &Json) -> Result<Vec<Question>> {
+    questions(decider.family, decider.most_options(), false, request)
 }
 
 /// The answer to a question whose options have these scores.
 fn answered(decider: &Decider, question: &Question, scores: &[f32]) -> Result<Json> {
     let shares = decider.shares(question, scores, false)?;
-    answer::format(decider.family, question, &shares)
+    let reading = reading(decider.family, &Json::Null)?;
+    answer::format(decider.family, question, &shares, &reading)
 }
 
 /// The text of a span of a prompt. Spaces are bytes in this vocabulary.
-fn text(decider: &Decider, tokens: &[u32]) -> String {
+pub(super) fn text(decider: &Decider, tokens: &[u32]) -> String {
     let text = decider.model().tokenizer().decode(tokens, true);
     text.replace('\u{2581}', " ").trim_start().to_string()
 }
@@ -307,9 +377,11 @@ const LABELED: &str = "{{ '<s>' }}{{ type }} {{ id }}: {{ state if state is stri
 /// labels.
 fn prompts(decider: &Decider, request: &Json) -> Vec<(String, Vec<Vec<u32>>)> {
     let questions = asked(decider, request).unwrap();
-    let state = decider
-        .state(request.get("state").unwrap().clone())
-        .unwrap();
+    let state = request.get("state").unwrap();
+    let state = match decider.family {
+        Family::H2oLightning => decider.h2o_state(state).unwrap(),
+        _ => state.clone(),
+    };
     let mut all = Vec::new();
     for question in &questions {
         for turned in decider.turns(question) {
@@ -467,15 +539,391 @@ fn h2o_reads_texts() {
     let long: String = (0..40_000)
         .map(|at| char::from(b'a' + (at % 23) as u8))
         .collect();
-    let Json::String(short) = h2o.state(Json::string(&long)).unwrap() else {
+    let Json::String(short) = h2o.h2o_state(&Json::string(&long)).unwrap() else {
         panic!("a text")
     };
     assert_eq!(
         short,
         format!("{}\n...\n{}", &long[..16_000], &long[24_000..])
     );
-    let whole = &long[..32_000];
-    assert_eq!(h2o.state(Json::string(whole)).unwrap(), Json::string(whole));
+    let whole = Json::string(&long[..32_000]);
+    assert_eq!(h2o.h2o_state(&whole).unwrap(), whole);
+}
+
+/// Nemotron Decision reads one JSON object, cut in two after the state. The
+/// names of special tokens in a request are text to it.
+#[test]
+fn nemotron_reads_an_object_in_two_parts() {
+    let template = "{% if decision_part == 'state' %}<s>{% endif %}{{ decision_part }}|\
+        {{ decision_content }}{% if decision_part != 'state' %}</s>{% endif %}";
+    let nemotron = decider(Family::Nemotron, Some(template), &[]).unwrap();
+    let request = request(
+        r#"{"state": {"b": 1.0, "a": "<s> </s> <unk> \u00e9"}, "questions": {
+            "one": {"type": "choice", "instructions": null, "criteria": {"z": null, "a": [1, true]}},
+            "two": {"type": "noul", "instructions": {"b": 1}, "criteria": {"true": "\udb80\udc00so"}},
+            "three": {"type": "score", "instructions": "", "criteria": ["none", 2, null]}}}"#,
+    );
+    let questions = asked(&nemotron, &request).unwrap();
+    let state = r#"<s>state|{"state": {"b": 1.0, "a": "<s> </s> <unk> é"}<unk>question|, "#;
+    let expected = [
+        r#""question": null, "options": [{"code": "1", "label": "z", "meaning": null}, {"code": "2", "label": "a", "meaning": [1, true]}]}</s>"#,
+        r#""question": {"b": 1}, "options": [{"code": "1", "label": "false", "meaning": "No, the condition does not hold."}, {"code": "2", "label": "true", "meaning": "so"}]}</s>"#,
+        r#""question": "", "options": [{"code": "1", "label": "0", "meaning": "none"}, {"code": "2", "label": "1", "meaning": 2}, {"code": "b", "label": "2", "meaning": null}]}</s>"#,
+    ];
+    for (question, expected) in questions.iter().zip(expected) {
+        let own = nemotron.labeled(request.get("state").unwrap(), &[], question, false, &[]);
+        let own = own.unwrap();
+        let tokens = own.prompt.tokens();
+        assert_eq!(text(&nemotron, tokens), state.to_string() + expected);
+        // Each of these is a token once, where the template or the program
+        // has put it.
+        for special in 0..3 {
+            let places = tokens.iter().filter(|&&token| token == special);
+            assert_eq!(places.count(), 1);
+        }
+        assert_eq!(tokens.last(), Some(&2));
+        assert_eq!(own.labels.len(), question.options.len());
+        assert_eq!(own.labels[0], [letter('1')]);
+    }
+    // Longer than what the model was made for, and a template that writes the
+    // last token twice, or not at all.
+    let long = Json::string("s".repeat(4096));
+    let ask = |of: &Decider, state: &Json| of.labeled(state, &[], &questions[0], false, &[]);
+    assert!(ask(&nemotron, &long).is_err());
+    for template in ["{{ decision_content }}</s>", "{{ decision_content }}"] {
+        let other = decider(Family::Nemotron, Some(template), &[]).unwrap();
+        assert!(ask(&other, &Json::Null).is_err());
+    }
+}
+
+/// D1's template, laid out as the real one is, with less text.
+const PACKED: &str = "<|startoftext|><|im_start|>user\n{% for image in images %}{{ image }}\
+    {% endfor %}{% if state is not none %}{{ state if state is string else state | tojson }}\
+    {{ '\n\n\nQUESTION:\n' }}{% endif %}{{ instructions }}{% for o in options %};{{ o.label }}/\
+    {{ o.key }}/{{ o.description }}{% endfor %}{{ '<|im_end|>\n<|im_start|>assistant\n' }}A";
+
+const TYPED: &str = r#"{"state": {"b": 1.0, "a": "<s>"}, "questions": {
+    "one": {"type": "choice", "instructions": {"x": [true, null, "it's"]},
+            "criteria": {"first": null, "k<s>": "", "m": {"y": 1, "x": 2.0}}},
+    "two": {"type": "noul", "instructions": "so </s>?", "criteria": {"true": ["</s>"]}},
+    "three": {"type": "score", "instructions": "how much", "criteria": ["none", 1.5, null]},
+    "all": {"type": "choice", "multiple": true, "instructions": "which",
+            "criteria": {"a b": null, "\"q\"": "why <s>"}},
+    "few": {"type": "number", "instructions": "n", "range": [0, 9], "step": 1, "unit": "<s>m"},
+    "many": {"type": "number", "instructions": "n", "range": [-1, 2.5], "step": 0.25}}}"#;
+
+/// The text of a question, and where it is answered: the line up to there, and
+/// how many answers there are.
+type Group = (String, Vec<(String, usize)>);
+
+/// The questions of a request to D1 on LFM3 as they stand in one prompt, after
+/// the text that all of them read.
+fn packed(decider: &Decider, request: &Json) -> (String, Vec<Group>) {
+    let questions = asked(decider, request).unwrap();
+    let state = request.get("state").unwrap();
+    let parts = questions.iter().map(|own| decider.d1_part(state, own, &[]));
+    let parts: Vec<d1::Part> = parts.collect::<Result<_>>().unwrap();
+    let shared = decider.d1_state(state, &questions[0], &parts[0], &[]);
+    let packed = decider.d1_packed(&shared.unwrap(), &parts).unwrap();
+    let tokens = packed.prompt.tokens();
+    let mut start = packed.shared;
+    let groups = packed.ends.iter().map(|&end| {
+        let own = packed
+            .places
+            .iter()
+            .filter(|(at, _)| (start..end).contains(at));
+        let places = own.map(|(at, labels)| {
+            let before = text(decider, &tokens[start..at + 1]);
+            let line = before.rsplit('\n').next().unwrap_or_default().to_string();
+            (line, labels.len())
+        });
+        let group = (text(decider, &tokens[start..end]), places.collect());
+        start = end;
+        group
+    });
+    let groups = groups.collect();
+    (text(decider, &tokens[..packed.shared]), groups)
+}
+
+/// The questions of a request to D1 on LFM3 follow one state. They are written
+/// as Python wrote them, and names of control tokens are broken in two.
+#[test]
+fn questions_of_d1_follow_one_state() {
+    let d1 = decider(Family::Lfm3D1, Some(PACKED), &[]).unwrap();
+    let (state, groups) = packed(&d1, &request(TYPED));
+    assert_eq!(
+        state,
+        "<|startoftext|><|im_start|>user\n{\"b\": 1.0, \"a\": \"<\u{200b}s>\"}\n\n\nQUESTION:\n"
+    );
+    let end = "<|im_end|>\n<|im_start|>assistant\nA";
+    let last = |count: usize| vec![("A".to_string(), count)];
+    let expected = [
+        (
+            "{'x': [True, None, \"it's\"]};A/first/None;B/k<\u{200b}s>/;C/m/{'y': 1, 'x': 2.0}"
+                .to_string()
+                + end,
+            last(3),
+        ),
+        (
+            "QUESTION:\nso <\u{200b}/s>?;true/true/['<\u{200b}/s>'];false/false/None".to_string()
+                + end,
+            last(2),
+        ),
+        (
+            "QUESTION:\nhow much;0/0/none;1/1/1.5;2/2/None".to_string() + end,
+            last(3),
+        ),
+        (
+            "QUESTION:\nwhich\n\nOptions:\n\"a b\": a b\n\"\\\"q\\\"\": why <\u{200b}s>\n\n\
+             Reply with yes or no for each option."
+                .to_string()
+                + end
+                + "\"a b\":\n\"\\\"q\\\"\":",
+            vec![
+                ("A\"a b\":".to_string(), 2),
+                ("\"\\\"q\\\"\":".to_string(), 2),
+            ],
+        ),
+        (
+            "QUESTION:\nn\n\nEstimate from 0 to 9 <\u{200b}s>m, in steps of 1. Reply with the \
+             number only."
+                .to_string()
+                + end,
+            last(10),
+        ),
+        (
+            "QUESTION:\nn\n\nEstimate from -1 to 2.5 on 15 equally spaced values, step 0.25: A \
+             is -1, O is 2.5. Reply with the code only."
+                .to_string()
+                + end,
+            last(15),
+        ),
+    ];
+    assert_eq!(groups.len(), expected.len());
+    for (got, expected) in groups.iter().zip(&expected) {
+        assert_eq!(got, expected);
+    }
+    // Without a state there is no header.
+    let plain = r#"{"state": null, "questions": {
+        "one": {"type": "noul", "instructions": "a"}, "two": {"type": "noul", "instructions": "b"}}}"#;
+    let (state, groups) = packed(&d1, &request(plain));
+    assert_eq!(state, "<|startoftext|><|im_start|>user\n");
+    let asks = |what: &str| format!("{what};true/true/None;false/false/None{end}");
+    let texts = groups.iter().map(|(text, _)| text.clone());
+    assert!(texts.eq([asks("a"), asks("b")]));
+}
+
+/// Boxes have a line for each of their outputs. The token of a colon may have
+/// the line break after it, and then the last one gets a line break too.
+#[test]
+fn boxes_are_answered_line_by_line() {
+    let ask = r#"{"state": "s", "questions": {
+        "one": {"type": "box", "instructions": "where"},
+        "two": {"type": "boxes", "instructions": "where", "max": 2},
+        "all": {"type": "boxes", "instructions": "where"}}}"#;
+    let end = "<|im_end|>\n<|im_start|>assistant\nA";
+    let legend = "Each edge is a code on a 128-value scale: A is 0 (top or left), DX is 1 \
+        (bottom or right). Values are equally spaced.";
+    let lines = |number: &str| {
+        let names = ["present", "top", "bottom", "left", "right"];
+        let lines = names.map(|name| format!("{name}{number}:"));
+        lines.join("\n")
+    };
+    for (family, more) in [(Family::Lfm3D1, ""), (Family::Lfm3D1Omni, "\n")] {
+        let d1 = decider(family, Some(PACKED), &[]).unwrap();
+        let (_, groups) = packed(&d1, &request(ask));
+        assert_eq!(
+            groups[0].0,
+            format!(
+                "where\n\nPresence is yes or no. {legend} Reply with yes or no at present, then \
+                 one code at top, bottom, left and right.{end}{}",
+                lines("")
+            )
+        );
+        assert_eq!(
+            groups[1].0,
+            format!(
+                "QUESTION:\nwhere\n\nEvery one of them, 16 at most, in reading order (left edge, \
+                 then top). Present k is yes when there are at least k. {legend} Reply with yes \
+                 or no at each present, then its top, bottom, left and right.{end}{}\n{}{more}",
+                lines(" 1"),
+                lines(" 2")
+            )
+        );
+        assert!(groups[2].0.ends_with(&format!("\n{}", lines(" 16"))));
+        for ((_, places), count) in groups.iter().zip([1, 2, 16]) {
+            let counts = places.iter().map(|(_, labels)| *labels);
+            let expected = (0..count).flat_map(|_| [2, 128, 128, 128, 128]);
+            assert!(counts.eq(expected));
+        }
+    }
+    // Where numbers up to 999 are tokens, edges are thousandths. Without
+    // enough codes either, there are no boxes.
+    let d1 = decider(Family::Lfm3D1, Some(PACKED), &[]).unwrap();
+    let numbers = |values: &[f64]| labels::numbers(d1.model().tokenizer(), values.iter().copied());
+    assert_eq!(
+        numbers(&[3.0, 7.0000001]),
+        Some(vec![vec![letter('3')], vec![letter('7')]])
+    );
+    for other in [10.0, -1.0, 0.5, 1e16, f64::NAN] {
+        assert_eq!(numbers(&[1.0, other]), None);
+    }
+}
+
+/// Up to sixteen questions of D1 share a prompt, fewer if they are read at
+/// many places or do not fit, and as many as a request says.
+#[test]
+fn sets_of_questions_have_a_size() {
+    let mut d1 = decider(Family::Lfm3D1, Some(PACKED), &[]).unwrap();
+    let ask = |count: usize, words: usize, more: &str| {
+        let words = "s".repeat(words);
+        let own = (0..count)
+            .map(|at| format!(r#""q{at:02}": {{"type": "noul", "instructions": "{words}"}}"#));
+        let own: Vec<String> = own.collect();
+        request(&format!(
+            r#"{{"state": "s", {more}"questions": {{{}}}}}"#,
+            own.join(", ")
+        ))
+    };
+    let alone = ask(1, 1, "");
+    let (state, groups) = packed(&d1, &ask(2, 1, ""));
+    let len = |text: &str| d1.model().tokenizer().encode(text, false, false).len();
+    let (state, first, later) = (len(&state), len(&groups[0].0), len(&groups[1].0));
+    assert_eq!(later, first + "QUESTION:\n".len());
+    let total = |sets: &[usize]| -> usize {
+        let sets = sets
+            .iter()
+            .map(|&count| state + first + (count - 1) * later);
+        sets.sum()
+    };
+    for (request, sets) in [
+        (alone, &[1][..]),
+        (ask(16, 1, ""), &[16]),
+        (ask(18, 1, ""), &[16, 2]),
+        (ask(5, 1, r#""set_size": 2, "#), &[2, 2, 1]),
+        (ask(5, 1, r#""set_size": 40, "#), &[5]),
+    ] {
+        let decisions = d1.answer(&request).unwrap();
+        assert_eq!(decisions.input_tokens, total(sets));
+        let Json::Object(answers) = decisions.answers else {
+            panic!("no answers");
+        };
+        for (_, answer) in answers {
+            let noul = answer.get("noul").and_then(Json::as_f64).unwrap();
+            assert!((0.0..=1.0).contains(&noul));
+        }
+    }
+    // Two that do not fit together, and one that does not fit.
+    let decisions = d1.answer(&ask(2, 2100, "")).unwrap();
+    assert_eq!(decisions.input_tokens, total(&[1, 1]) + 2 * 2099);
+    assert!(d1.answer(&ask(1, 4100, "")).is_err());
+    assert!(d1.answer(&ask(2, 2100, r#""set_size": 2, "#)).is_err());
+    // Three with a hundred places each.
+    let options: Vec<String> = (0..100).map(|key| format!("\"{key}\": null")).collect();
+    let several = |more: &str| {
+        let own = ["a", "b", "c"].map(|id| {
+            format!(
+                r#""{id}": {{"type": "choice", "multiple": true, "instructions": "i",
+                    "criteria": {{{}}}}}"#,
+                options.join(", ")
+            )
+        });
+        request(&format!(
+            r#"{{"state": "s", {more}"questions": {{{}}}}}"#,
+            own.join(", ")
+        ))
+    };
+    let decisions = d1.answer(&several("")).unwrap();
+    let choices = decisions
+        .answers
+        .get("c")
+        .and_then(|c| c.get("probabilities"));
+    assert!(matches!(choices, Some(Json::Object(shares)) if shares.len() == 100));
+    assert!(d1.answer(&several(r#""set_size": 3, "#)).is_err());
+    assert!(d1.answer(&several(r#""set_size": 2, "#)).is_ok());
+}
+
+/// D1 on LFM3 reads a score at the middle of its shares and says nothing about
+/// what it does not know, as a request wants it.
+#[test]
+fn a_request_says_how_d1_answers() {
+    let read = |text: &str| reading(Family::Lfm3D1, &request(text));
+    let own = read("{}").unwrap();
+    assert_eq!((own.score, own.abstain_below), (Readout::Median, None));
+    let own = read(r#"{"score_readout": "argmax", "abstain_below": 1, "set_size": 3}"#).unwrap();
+    assert_eq!(
+        (own.score, own.abstain_below),
+        (Readout::Likeliest, Some(1.0))
+    );
+    assert_eq!(own.set_size, Some(3));
+    for bad in [
+        r#"{"score_readout": "best"}"#,
+        r#"{"score_readout": 1}"#,
+        r#"{"abstain_below": 0}"#,
+        r#"{"abstain_below": 1.5}"#,
+        r#"{"abstain_below": "a"}"#,
+        r#"{"set_size": 0}"#,
+        r#"{"set_size": 1.5}"#,
+    ] {
+        assert!(read(bad).is_err(), "{bad}");
+        // The others have one way only.
+        assert!(reading(Family::Clef, &request(bad)).is_err(), "{bad}");
+    }
+    let none = request(r#"{"score_readout": null}"#);
+    assert_eq!(reading(Family::Clef, &none).unwrap().score, Readout::Mean);
+
+    let question = |kind, options: &[(&str, &str)]| Question {
+        kind,
+        options: options
+            .iter()
+            .map(|(key, about)| (key.to_string(), request(about)))
+            .collect(),
+        ..Question::default()
+    };
+    let score = question(
+        QuestionKind::Score,
+        &[("0", "1"), ("1", "1"), ("2", "1"), ("3", "1")],
+    );
+    let shares = [0.4, 0.05, 0.25, 0.3];
+    for (text, expected) in [("mean", 1.45), ("median", 2.0), ("argmax", 0.0)] {
+        let reading = read(&format!(r#"{{"score_readout": "{text}"}}"#)).unwrap();
+        let answer = answer::format(Family::Lfm3D1, &score, &shares, &reading).unwrap();
+        let got = answer.get("score").and_then(Json::as_f64).unwrap();
+        assert!((got - expected).abs() < 1e-12, "{text}: {got}");
+        // How sure it is, is the largest share.
+        assert_eq!(answer.get("confidence").and_then(Json::as_f64), Some(0.4));
+    }
+
+    // The option that says so, with its key or its description.
+    let answered = |options: &[(&str, &str)], shares: &[f64], least: f64| {
+        let question = question(QuestionKind::Choice, options);
+        let reading = read(&format!(r#"{{"abstain_below": {least}}}"#)).unwrap();
+        let answer = answer::format(Family::Lfm3D1, &question, shares, &reading).unwrap();
+        let sure = answer.get("confidence").and_then(Json::as_f64).unwrap();
+        let choice = answer
+            .get("choice")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_string();
+        (choice, sure)
+    };
+    let own = [
+        ("a", "null"),
+        ("b", "null"),
+        ("c", "\"\\n I don\\u2019t KNOW the answer!. \""),
+    ];
+    // One of the others has six tenths of what both have.
+    let shares = [0.45, 0.3, 0.25];
+    assert_eq!(answered(&own, &shares, 0.59), ("a".into(), 0.45));
+    assert_eq!(answered(&own, &shares, 0.61), ("c".into(), 0.25));
+    let own = [("I do not know", "\"\""), ("b", "null"), ("c", "\"i do\"")];
+    assert_eq!(
+        answered(&own, &[0.1, 0.4, 0.5], 0.9),
+        ("I do not know".into(), 0.1)
+    );
+    // Without such an option the likeliest is the answer.
+    let own = [("a", "null"), ("I don't know", "\"other\""), ("c", "null")];
+    assert_eq!(answered(&own, &[0.1, 0.4, 0.5], 0.9), ("c".into(), 0.5));
 }
 
 /// Answers that are read from labels, against the logits after each prompt.
@@ -713,6 +1161,7 @@ fn answers_follow_their_formulas() {
             .iter()
             .map(|key| (key.to_string(), Json::Array(vec![Json::Null])))
             .collect(),
+        ..Question::default()
     };
     let number = |answer: &Json, key: &str| answer.get(key).and_then(Json::as_f64).unwrap();
     let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} and {b}");

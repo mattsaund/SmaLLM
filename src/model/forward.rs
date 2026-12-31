@@ -83,6 +83,7 @@ use super::context::Context;
 use super::device::Devices;
 use super::distance::slopes;
 use super::draft::Smear;
+use super::encoder::Stack;
 use super::head_norm::HeadNorm;
 use super::matmul::{ActScratch, Engine, SharedOutput, TILE_BATCH, Target};
 use super::media::is_media;
@@ -95,6 +96,7 @@ use super::weights::{
     Matrix, MixerWeights, Norm, PerLayerInputs, PerLayerWeights, Values, Weights,
 };
 use altup::AltupScratch;
+pub(super) use attend::Sight;
 use attend::{Query, RelBias, attend};
 use cca::CcaScratch;
 pub(super) use cca::{CCA_ROWS, cca_kept};
@@ -192,6 +194,9 @@ pub(super) struct Part<'a> {
     /// Whether they attend to each other both ways, as the rows of Gemma 3's
     /// images do. They have to be in one batch.
     pub(super) together: bool,
+    /// Which of them see which, in a model that reads its prompts both ways.
+    /// Its one part is all of the prompt.
+    pub(super) sight: Sight<'a>,
     /// Whether the blocks read them with their visual experts (CogVLM's
     /// image). Such a part is evaluated alone.
     pub(super) experts: bool,
@@ -239,6 +244,7 @@ impl<'a> Part<'a> {
             embeddings: &[],
             rows: 0..0,
             together: false,
+            sight: Sight::All,
             experts: false,
             start: Start::Embeddings,
         }
@@ -259,9 +265,24 @@ impl<'a> Part<'a> {
         }
     }
 
-    /// The same with `embeddings`, a row for each token, or none.
+    /// The same with `embeddings`, a row for each token that stands for one
+    /// ([`is_media`]), or none.
     pub fn with(self, embeddings: &'a [f32]) -> Part<'a> {
         Part { embeddings, ..self }
+    }
+
+    /// How many of its tokens stand for a row of floats, which it may have
+    /// been given.
+    fn given_rows(&self) -> usize {
+        match self.embeddings {
+            [] => 0,
+            _ => self.tokens.iter().filter(|token| is_media(**token)).count(),
+        }
+    }
+
+    /// The same as all of a prompt whose rows see each other like this.
+    pub fn seeing(self, sight: Sight<'a>) -> Part<'a> {
+        Part { sight, ..self }
     }
 
     /// The same with rows of media: their rotary positions, and whether they
@@ -938,6 +959,13 @@ impl Worker {
         out
     }
 
+    /// What the blocks of `stack`, which are in the file of the model, make of
+    /// `rows`.
+    pub fn read_stack(&mut self, stack: &Stack, rows: &[f32]) -> Vec<f32> {
+        let pool = self.batch_pool.as_ref().unwrap_or(&self.pool);
+        stack.read(self.kernels, pool, self.model.gguf().mapping(), rows)
+    }
+
     /// What multiplies `rows` rows by weights of `model`. A few rows are
     /// arithmetic and get every core. One waits on memory and gets the fast
     /// ones, as in the forward pass.
@@ -1104,12 +1132,15 @@ impl Worker {
         let start = parts[0].start;
         let mut rows = x.chunks_exact_mut(d);
         for part in parts.iter().take_while(|_| embeds) {
-            // A row of media may hold more than the embedding, after it.
-            let width = part.embeddings.len() / part.tokens.len().max(1);
+            // The rows of floats are those of the tokens that stand for one. A
+            // prompt that is read whole has text among its media. A row of
+            // media may hold more than the embedding, after it.
+            let width = part.embeddings.len() / part.given_rows().max(1);
             let mut embeddings = part.embeddings.chunks_exact(width.max(1));
             for (&token, row) in part.tokens.iter().zip(&mut rows) {
                 let mut scale = config.embedding_scale;
-                if let Some(embedding) = embeddings.next() {
+                let given = is_media(token).then(|| embeddings.next()).flatten();
+                if let Some(embedding) = given {
                     row.copy_from_slice(&embedding[..d]);
                     scale = if config.scales_tokens { 1.0 } else { scale };
                 } else {
@@ -1788,12 +1819,16 @@ impl Pass<'_, '_> {
         let end = first + x.len() / d;
         let added = stream * d..(stream + 1) * d;
         for part in self.parts.iter() {
-            if part.embeddings.len() != part.tokens.len() * width {
+            let given = part.given_rows();
+            if given == 0 || part.embeddings.len() != given * width {
                 continue;
             }
-            for (index, row) in part.rows.clone().enumerate() {
+            let mut embeddings = part.embeddings.chunks_exact(width);
+            for (&token, row) in part.tokens.iter().zip(part.rows.clone()) {
+                let Some(embedding) = is_media(token).then(|| embeddings.next()).flatten() else {
+                    continue;
+                };
                 if (first..end).contains(&row) {
-                    let embedding = &part.embeddings[index * width..(index + 1) * width];
                     let out = &mut x[(row - first) * d..(row - first + 1) * d];
                     for (value, add) in out.iter_mut().zip(&embedding[added.clone()]) {
                         *value += add;
@@ -2052,7 +2087,7 @@ impl Pass<'_, '_> {
         let query = Query {
             q,
             first_row: run.active.start,
-            causal: config.causal,
+            causal: config.causal || spec.window > 0 && config.windows_look_back,
             window: spec.window,
             chunked: config.chunked,
             softcap: config.attention_softcap,
@@ -2138,6 +2173,14 @@ impl Pass<'_, '_> {
         // the positions before the batch, then one row per token. A later
         // conversation's state takes the place of the last rows of the one
         // before it, which is done with them by then.
+        //
+        // One that is centered on its token reads half of its positions after
+        // it. Such a model reads a prompt whole, so there are none before the
+        // batch, and past the end of what a token sees there are zeros.
+        let ahead = match self.config.centered_conv {
+            true => rows / 2,
+            false => 0,
+        };
         let sum = &mut s.sum[..d];
         for part in self.parts.iter_mut() {
             let tokens = part.rows.clone();
@@ -2157,8 +2200,13 @@ impl Pass<'_, '_> {
                 let at = token - run.active.start;
                 let gate = &mut c[at * d..(at + 1) * d];
                 sum.fill(0.0);
+                let own = token - tokens.start;
+                let seen = part.sight.end(own, tokens.len());
                 for (tap, weights) in w.kernel.chunks_exact(d).enumerate() {
-                    let from = token - tokens.start + tap;
+                    let from = own + tap + ahead;
+                    if from >= rows + seen {
+                        break;
+                    }
                     let input = &history[from * d..(from + 1) * d];
                     for ((total, weight), value) in sum.iter_mut().zip(weights).zip(input) {
                         *total += weight * value;

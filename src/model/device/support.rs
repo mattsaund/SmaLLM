@@ -116,6 +116,8 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         parallel: _,
         norm_residual: _,
         // What they do not.
+        windows_look_back,
+        centered_conv,
         inner_eps,
         residual_group,
         draft,
@@ -181,6 +183,14 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         (draft.is_some(), "draft models"),
         (output.rows < *n_vocab, "scores of some tokens"),
         (inner_eps.is_some(), "its norms inside of attention"),
+        (
+            *windows_look_back && !config.causal,
+            "windows that look back where other layers look both ways",
+        ),
+        (
+            *centered_conv,
+            "convolutions that read what comes after a token",
+        ),
         (*embedding_skips, "embeddings that join every block"),
         (*unit_heads, "norms of what heads put out"),
         (*post_gain_first, "gains before norms"),

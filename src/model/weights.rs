@@ -1138,6 +1138,7 @@ pub struct AltupLayer {
 }
 
 /// What an embedding or reranking model applies to its pooled output.
+#[derive(Default)]
 pub struct Head {
     /// Projections, one after the other (EmbeddingGemma).
     pub dense: Vec<Linear>,
@@ -1150,6 +1151,11 @@ pub struct Head {
 
 impl Head {
     fn bind(file: &Gguf, config: &Config) -> Result<Head> {
+        // The head of a decision model can have the same names, and is bound
+        // in `decide.rs`.
+        if config.decision.is_some() {
+            return Ok(Head::default());
+        }
         let d = config.n_embd;
         // The widths come from the tensors.
         let mut width = d;

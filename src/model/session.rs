@@ -15,10 +15,11 @@ use super::context::{Context, Lean, Whole};
 use super::cost::Cost;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
-use super::forward::{Each, Part, Rotary, Start as RowStart, TOP_TOKENS, Want, Worker};
+use super::encoder::Stack;
+use super::forward::{Each, Part, Rotary, Sight, Start as RowStart, TOP_TOKENS, Want, Worker};
 use super::kept::Kept;
 use super::kv::{CHUNK_POSITIONS, CacheType, KvCache};
-use super::media::{Layout, Media, Prompt, Span, is_media};
+use super::media::{Layout, Media, Prompt, Span, axes, is_media};
 use super::profile::Profile;
 use super::recurrent;
 use super::shared::{Batch, Shared, Step};
@@ -474,6 +475,59 @@ impl Session {
         };
         let tokens = vec![NO_TOKEN; count];
         self.run_placed(&tokens, rows, goal, false, place);
+        Ok(())
+    }
+
+    /// Reads all of `prompt` in one batch, as a model that attends both ways
+    /// needs it, and calls `each` with the final hidden state of every place,
+    /// as [`eval_hidden`](Self::eval_hidden) does. `sight` says which rows see
+    /// which. The session is empty before and after.
+    pub(crate) fn read_whole(
+        &mut self,
+        prompt: &Prompt,
+        sight: Sight<'_>,
+        mut each: impl FnMut(usize, &[f32]),
+    ) -> Result<()> {
+        debug_assert!(!self.model.config().causal);
+        self.clear();
+        self.admit_prompt(prompt, 0)?;
+        if !self
+            .shared
+            .alone(self.number, |worker| worker.fit(prompt.len()))
+        {
+            return Err(Error::unsupported(
+                "a prompt that is longer than a batch and read both ways, on a GPU",
+            ));
+        }
+        let grid = self.model.config().places_media();
+        let media = || prompt.media().iter().map(|placed| &placed.media);
+        let width = media().next().map_or(0, |media| media.width());
+        if media().any(|media| media.width() != width || grid && media.canvas().is_some()) {
+            return Err(Error::unsupported(
+                "media of these kinds in a prompt that is read both ways",
+            ));
+        }
+        let spans = prompt.media().iter().map(|placed| Span {
+            start: placed.start,
+            media: Arc::clone(&placed.media),
+            positions: placed.media.positions(grid),
+        });
+        let spans: Vec<Span> = spans.collect();
+        let places = match grid && !spans.is_empty() {
+            true => axes(&spans, 0..prompt.len()),
+            false => Vec::new(),
+        };
+        let rotary = (!places.is_empty()).then_some(Rotary::Axes(&places));
+        let rows: Vec<&[f32]> = media().map(|media| media.rows()).collect();
+        let rows = rows.concat();
+        let context = self.context.as_mut().expect(HERE);
+        context.media = spans;
+        self.shared.alone(self.number, |worker| {
+            let part = placed(context, prompt.tokens(), &rows, rotary, (false, false));
+            worker.forward(&mut [part.seeing(sight)], Want::Hidden(&mut each));
+        });
+        pulse::has_read(prompt.len());
+        self.clear();
         Ok(())
     }
 
@@ -1159,18 +1213,32 @@ impl Session {
     /// recurrent states are kept there, where the next prompt goes back to,
     /// and not before the last token.
     pub(super) fn read_to_end(&mut self, prompt: &Prompt, shared: usize) -> Result<Vec<f32>> {
-        let held = common(self.tokens(), prompt.tokens());
-        self.truncate(prompt.floor(held.min(prompt.len().saturating_sub(1))));
-        let mut from = self.tokens().len();
-        self.admit_prompt(prompt, from)?;
-        if from < shared {
-            self.run_prompt(&prompt.slice(0..shared), from, Goal::Start);
-            self.context_mut().save_recurrent();
-            from = shared;
-        }
+        let from = self.read_start(prompt, shared, prompt.len().saturating_sub(1))?;
         let mut state = vec![0.0; self.model.config().n_embd];
         self.run_prompt(prompt, from, Goal::End(&mut state));
         Ok(state)
+    }
+
+    /// The first part of that: goes back to where `prompt` differs from the
+    /// context, at place `last` at the latest, and reads what is missing of
+    /// the first `shared` places, which are not more than `last`. Returns how
+    /// many places of the prompt are read.
+    pub(super) fn read_start(
+        &mut self,
+        prompt: &Prompt,
+        shared: usize,
+        last: usize,
+    ) -> Result<usize> {
+        let held = common(self.tokens(), prompt.tokens());
+        self.truncate(prompt.floor(held.min(last)));
+        let from = self.tokens().len();
+        self.admit_prompt(prompt, from)?;
+        if from >= shared {
+            return Ok(from);
+        }
+        self.run_prompt(&prompt.slice(0..shared), from, Goal::Start);
+        self.context_mut().save_recurrent();
+        Ok(shared)
     }
 
     /// Whether places `from..` of `prompt` can be appended to the context.
@@ -1455,8 +1523,15 @@ impl Session {
         worker.apply(&self.model, scales, linear, x)
     }
 
-    /// The same with a map of another model, whose adapters have the scales
-    /// they were loaded with.
+    /// What the blocks of `stack`, which are in the file of the model, make of
+    /// `rows`.
+    pub(super) fn read_stack(&self, stack: &Stack, rows: &[f32]) -> Vec<f32> {
+        let work = |worker: &mut Worker| worker.read_stack(stack, rows);
+        self.shared.alone(self.number, work)
+    }
+
+    /// The same as [`apply`](Self::apply) with a map of another model, whose
+    /// adapters have the scales they were loaded with.
     pub(super) fn apply_of(&self, model: &Model, linear: &Linear, x: &[f32]) -> Vec<f32> {
         let adapters = model.adapters();
         let applied = adapters.over(&[], adapters.scales());

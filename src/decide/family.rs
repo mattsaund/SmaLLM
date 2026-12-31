@@ -36,22 +36,43 @@ impl Family {
         self == Family::Decision2
     }
 
+    /// Whether its models read a prompt both ways: every token sees those that
+    /// come after it too.
+    pub(super) fn reads_both_ways(self) -> bool {
+        use Family::*;
+        matches!(
+            self,
+            VllmD3 | Nemotron | Laya | Lfm2D1Omni | Lfm3D1 | Lfm3D1Omni
+        )
+    }
+
+    /// Whether every option is scored at a token of its own.
+    pub(super) fn marks_options(self) -> bool {
+        matches!(self, Family::Kev | Family::Laya | Family::Lfm2D1Omni)
+    }
+
     /// Whether the state may be null, to ask about images alone.
     pub(super) fn takes_no_state(self) -> bool {
         use Family::*;
-        matches!(self, VllmD3 | Lfm2D1 | Lfm2D1Omni | Lfm3D1 | Lfm3D1Omni)
+        matches!(
+            self,
+            VllmD3 | Nemotron | Lfm2D1 | Lfm2D1Omni | Lfm3D1 | Lfm3D1Omni
+        )
     }
 
-    /// Whether a question may leave its instructions out.
+    /// Whether the instructions of a question may be null.
     pub(super) fn takes_no_instructions(self) -> bool {
         use Family::*;
-        matches!(self, VllmD3 | H2oLightning | MiniCpmOcrJev)
+        matches!(self, VllmD3 | H2oLightning | MiniCpmOcrJev | Nemotron)
     }
 
     /// Whether the prompt has a place for images.
     pub(super) fn sees(self) -> bool {
         use Family::*;
-        !matches!(self, Decision2 | Lev | Nimble | GraniteSwitch | Kev | Laya)
+        !matches!(
+            self,
+            Decision2 | Lev | Nimble | GraniteSwitch | Kev | Laya | Nemotron
+        )
     }
 
     /// Whether options are told apart by the codes `A` to `ZZ`, which the

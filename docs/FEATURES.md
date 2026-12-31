@@ -30,8 +30,9 @@ encoders of images and sounds, and 23 that speech models need.
 - Ternary models: BitNet, and Prism ML's Bonsai 2 and 2.5, whose weights are
   stored times a Hadamard matrix.
 - Diffusion models (Dream, LLaDA).
-- Decision models: Clef, Clef 2, Clef Omni, vLLM's Decision 2, OpenJev, Lev,
-  Nimble, PPLX Decider, H2O Lightning, Granite Switch and LFM2's D1.
+- Decision models: Clef, Clef 2, Clef Omni, vLLM's Decision 2 and D3, OpenJev,
+  Lev, Nimble, PPLX Decider, H2O Lightning, Granite Switch, Nemotron Decision,
+  Kev, Laya, MiniCPM-OCR-Jev, and D1 and D1 Omni on LFM2 and on LFM3.
 - Draft models (EAGLE-3, DFlash, DFlash 2, DSpark, LiLiCorr, Gemma 4's
   assistant, and the blocks for multi-token prediction that Qwen3.5 to 3.8 and
   NemoChonk have in their own files or in one apart), and the text sides of
@@ -439,10 +440,27 @@ curl localhost:8080/v1/systemone -d '{"state": "The parcel has not come.",
              "criteria": {"billing": null, "shipping": "parcels and letters"}}}}'
 ```
 
-Most of them read images as well, and Clef Omni sounds too, through the encoders
-in their `mmproj` file. They come as data URLs in `images` and `audio`, or in
-the messages that the state is made of, eight at most. Granite Switch also
-writes text, so its server answers chats and questions.
+Most of them read images as well, and Clef Omni and D1 Omni sounds too, through
+the encoders in their `mmproj` file. They come as data URLs in `images` and
+`audio`, or in the messages that the state is made of, eight at most. Granite
+Switch also writes text, so its server answers chats and questions.
+MiniCPM-OCR-Jev has one question, whether a text says what an image shows. The
+text is the state, and the images are the original and a picture of the text.
+
+D1 on LFM3 can be asked more than that:
+
+| Question | Answer |
+|---|---|
+| A `choice` with `"multiple": true` | Every option that holds |
+| `number` with a `range`, and if you like a `step` and a `unit` | The number, and the interval that it is in eight times out of ten |
+| `box` | Where a thing is in an image, in shares of its height and width, if it is there |
+| `boxes`, with `max` from 1 to 16 | The same for several things |
+
+It reads the state once for up to 16 questions, or as many as `set_size` says.
+`score_readout` chooses between the `median`, the `mean` and the likeliest level
+(`argmax`). With `abstain_below` at 0.6, an option such as "I don't know" is the
+answer unless another one has six tenths of what all others have together. D1
+Omni takes questions by voice, with a sound in the place of the `instructions`.
 
 What a request says is read as text. The name of a control token in it, such as
 `<|im_end|>`, does not end a message.

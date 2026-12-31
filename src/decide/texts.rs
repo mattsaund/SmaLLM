@@ -79,6 +79,63 @@ pub fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
+/// A value as Kev reads it: lines of text, with the keys of objects as labels
+/// and a dash before the items of lists.
+pub fn outline(value: &Json) -> String {
+    fn at(value: &Json, indent: usize) -> String {
+        let pad = " ".repeat(2 * indent);
+        match value {
+            Json::Null => String::new(),
+            Json::String(text) => text.clone(),
+            Json::Array(items) => {
+                let items = items.iter().map(|item| {
+                    let text = at(item, indent + 1);
+                    format!(
+                        "{pad}- {}",
+                        text.trim_start_matches([' ', '\t', '\n', '\r'])
+                    )
+                });
+                items.collect::<Vec<_>>().join("\n")
+            }
+            Json::Object(members) => {
+                let members = members.iter().map(|(key, item)| match item {
+                    Json::Array(_) | Json::Object(_) => {
+                        format!("{pad}{key}:\n{}", at(item, indent + 1))
+                    }
+                    _ => format!("{pad}{key}: {}", at(item, 0)),
+                });
+                members.collect::<Vec<_>>().join("\n")
+            }
+            other => Value::from_json(other).print().as_str().to_string(),
+        }
+    }
+    at(value, 0)
+}
+
+/// `text` with the bars of what looks like a special token, as in `<|end|>`,
+/// broken in two. Models were trained with these in the place of the names of
+/// their tokens. `None` if there are none.
+pub fn broken_bars(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut found = false;
+    let mut rest = text;
+    while let Some(at) = rest.find("<|") {
+        let name = &rest[at + 2..];
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let length = name.find(|c| !word(c)).unwrap_or(name.len());
+        if length > 0 && name[length..].starts_with("|>") {
+            out.push_str(&rest[..at]);
+            out.push_str(&format!("<\u{a6}{}\u{a6}>", &name[..length]));
+            rest = &name[length + 2..];
+            found = true;
+        } else {
+            out.push_str(&rest[..at + 1]);
+            rest = &rest[at + 1..];
+        }
+    }
+    found.then(|| out + rest)
+}
+
 /// The names of special tokens that a request must not have as they are.
 pub struct Spellings {
     /// The longest first, which is the one that counts where several fit.
@@ -136,5 +193,25 @@ impl Spellings {
         self.rewritten(text, |name, out| {
             out.push_str(&name.replace('<', "\\u003c").replace('>', "\\u003e"));
         })
+    }
+
+    /// `text` with a space of no width after the first letter of these names,
+    /// which is how D1 on LFM3 reads them. A name that this makes is broken as
+    /// well.
+    pub fn broken(&self, text: &str) -> Option<String> {
+        let mut now = None;
+        loop {
+            let text = now.as_deref().unwrap_or(text);
+            let next = self.rewritten(text, |name, out| {
+                let first = name.chars().next().map_or(0, char::len_utf8);
+                out.push_str(&name[..first]);
+                out.push('\u{200b}');
+                out.push_str(&name[first..]);
+            });
+            match next {
+                Some(next) => now = Some(next),
+                None => return now,
+            }
+        }
     }
 }

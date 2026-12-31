@@ -28,6 +28,7 @@ use crate::gpu::{self, Backend, DeviceInfo, DeviceKind, Feature};
 use crate::model::Model;
 use crate::model::config::Config;
 use crate::model::forward::Each;
+use crate::model::media::is_media;
 use crate::model::rope::RopeTables;
 use crate::model::weights::Weights;
 
@@ -794,9 +795,8 @@ impl Runner {
     /// are wider than the embedding then.
     fn deepens(&self, part: &Rows<'_>) -> bool {
         let config = &self.model.config;
-        config.deepstack > 0
-            && !part.tokens.is_empty()
-            && part.embeddings.len() == part.tokens.len() * config.media_width()
+        let given = part.tokens.iter().filter(|token| is_media(**token)).count();
+        config.deepstack > 0 && given > 0 && part.embeddings.len() == given * config.media_width()
     }
 
     /// Writes what the rows of `parts` bring to the output of deepstack blocks,
@@ -811,8 +811,9 @@ impl Runner {
             for part in parts {
                 let mut wide = part.embeddings.chunks_exact(width);
                 let deepens = self.deepens(part);
-                for _ in part.tokens {
-                    let brought = wide.next().filter(|_| deepens).map(|row| &row[at..at + d]);
+                for &token in part.tokens {
+                    let own = (deepens && is_media(token)).then(|| wide.next()).flatten();
+                    let brought = own.map(|row| &row[at..at + d]);
                     // SAFETY: the buffer has room for a batch of padded rows for
                     // every deepstack block, and the device is idle.
                     unsafe {
