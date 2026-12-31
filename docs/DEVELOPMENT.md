@@ -34,7 +34,9 @@ engine matches llama.cpp on real models there.
 
 The desktop's numbers against llama.cpp are in the README.
 
-0.6.1 was measured on the A733 (see "0.6.1" below), and 0.8.4 on both boards.
+0.6.1 was measured on the A733 (see "0.6.1" below), and 0.8.4 on both boards. All
+tests passed on the A733 on 2026-12-31, and the tests against real models on the
+Raspberry Pi 5, but for the two largest models.
 
 ## Measure first
 
@@ -394,6 +396,24 @@ turns, each run started below 62 °C: 0.8.1 reads 55.1 tokens a second and
 generates 11.7, 0.8.0 52.9 and 11.6, 0.7.8 55.6 and 11.7. The encoders and
 speech that 0.8.0 and 0.8.1 add leave text where it was. 0.8.0 had not run on
 the board before.
+
+### 0.8.1 to 0.8.4, and what came after
+
+The published ARM64 programs and the one of 2026-12-31, on the two A76 cores, a
+128-token prompt and 64 tokens generated, tokens a second, best of three rounds in
+which the programs took turns:
+
+| Program | Llama 3.2 1B, reads / generates | Qwen3 0.6B | Gemma 3 270M |
+|---|---|---|---|
+| 0.8.1 | 54.4 / 11.2 | 102.9 / 20.1 | 434.2 / 31.1 |
+| 0.8.2 | 54.3 / 11.2 | 103.1 / 20.1 | 433.0 / 31.0 |
+| 0.8.3 | 54.8 / 11.2 | 103.3 / 20.5 | 432.1 / 31.1 |
+| 0.8.4 | 54.6 / 11.2 | 107.0 / 20.1 | 435.9 / 31.2 |
+| 2026-12-31 | 54.8 / 11.2 | 106.5 / 20.3 | 439.8 / 31.9 |
+
+All three models are Q4_K_M. No version got slower on this board. What came after
+0.8.4 helps other work: encoders, models in 16-bit floats and long contexts (see the
+parts on them under "Raspberry Pi 5" below).
 
 ## Second board: Raspberry Pi 5
 
