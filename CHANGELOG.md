@@ -41,6 +41,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a question for Qwen3-VL 2B, 323 tokens, at 1,200 tokens/s, and four efficiency
   cores of an i7-14700K at 116. Twelve models were tried there with real images and
   sounds. CogVLM, DeepSeek V4 and models on Apple's GPUs keep to the CPU for that.
+- **Another question about an image no longer encodes it again** on the server and
+  through the C API's requests. A client sends the whole conversation each time, and
+  a photo for Qwen3-VL 2B took ten seconds more with every question on four
+  efficiency cores of an i7-14700K. Requests that come with the same image at the
+  same time encode it once.
 - **Qwen3-VL's text models run on GPUs.** Their files were refused there, with or
   without an image.
 - **The first answers on a Vulkan GPU come faster.** A driver compiles shaders when

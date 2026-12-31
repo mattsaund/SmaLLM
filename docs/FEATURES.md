@@ -406,9 +406,10 @@ found next to it, or named with `--mmproj`. `smallm run Qwen3-VL-2B --image
 photo.jpg "What is in it?"` answers about a PNG or JPEG file, and in a chat
 `/image photo.jpg` shows one with the next message. `smallm serve` sees the
 images of chats: OpenAI's `image_url` parts as data URLs, and Ollama's
-`images`. Images on the web are not fetched. Encoders keep their rows as
-floats against quantized weights, where llama.cpp rounds them to 8 bits and
-loses some rows of most encoders that way.
+`images`. Images on the web are not fetched. The next question about an image
+does not encode it again, as long as its conversation is in one of the server's
+contexts. Encoders keep their rows as floats against quantized weights, where
+llama.cpp rounds them to 8 bits and loses some rows of most encoders that way.
 
 The encoders of images and sounds run on the CPU. The model that reads what
 they make runs where it would without them, on a graphics card through Vulkan

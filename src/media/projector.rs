@@ -17,6 +17,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use super::seen::Seen;
 use super::vision::Vision;
 use super::{Attachment, Piece};
 use crate::error::{Error, Result};
@@ -94,6 +95,8 @@ pub struct Projector {
     /// Why the file's encoder of images is not read, in a file whose
     /// encoder of sounds is.
     unseen: Option<String>,
+    /// The files that it encoded, for those that come again.
+    pub(super) seen: Seen,
 }
 
 impl Projector {
@@ -152,6 +155,7 @@ impl Projector {
             adapters: Adapters::default(),
             vision: None,
             unseen: None,
+            seen: Seen::default(),
         };
         if projector.image.is_some() {
             match Vision::bind(&projector) {
@@ -709,6 +713,54 @@ pub(crate) mod tests {
         let other = other.media().next().unwrap();
         assert_ne!(other.id(), media.id());
         assert_ne!(other.rows(), media.rows());
+    }
+
+    #[test]
+    fn a_context_has_its_images_for_the_next_question() {
+        use crate::media::{File, prompt_of};
+        use crate::model::{Model, Session, SessionConfig};
+        use crate::tensor::TensorType;
+        use crate::testing::TinyModel;
+        use std::sync::Arc;
+
+        let projector = file(vision).unwrap();
+        let mut spec = TinyModel::new("gemma3", TensorType::F32);
+        // As wide as the encoder's rows.
+        (spec.n_embd, spec.n_head, spec.n_head_kv, spec.key_length) = (12, 2, 2, 6);
+        let model = Arc::new(Model::from_bytes(spec.build()).unwrap());
+        let image = include_bytes!("../../tests/golden/see/text.png");
+        let image = File::Image(image.to_vec());
+        let ask = |session: &mut Session, question: &str| {
+            let attached = [projector.attach_file(&image, &model).unwrap()];
+            let text = format!("w3{}w4{question}", attached[0].marker());
+            let prompt = prompt_of(model.tokenizer(), &[(&text, false)], &attached, true);
+            let shared = session.tokens().iter().zip(prompt.tokens());
+            let shared = shared.take_while(|(have, want)| have == want).count();
+            assert_eq!(shared > 5, !session.tokens().is_empty());
+            session.truncate(shared);
+            session.eval_prompt(&prompt, shared).unwrap();
+        };
+        // Whether the image would not have to be encoded again.
+        let is_there = || {
+            let encode = || Err(Error::invalid("gone"));
+            projector.seen.pieces_of(&image, encode).is_ok()
+        };
+        let new = || Session::new(Arc::clone(&model), SessionConfig::default()).unwrap();
+        let mut session = new();
+        assert!(!is_there());
+        ask(&mut session, "w5");
+        assert!(is_there());
+        ask(&mut session, "w5w6");
+        assert!(is_there());
+        // A context from a file has another copy, until the next question.
+        let mut saved = Vec::new();
+        session.save(&mut saved, b"").unwrap();
+        session.restore(&mut &saved[..]).unwrap();
+        assert!(!is_there());
+        ask(&mut session, "w5w7");
+        assert!(is_there());
+        session.clear();
+        assert!(!is_there());
     }
 
     #[test]

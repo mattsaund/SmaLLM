@@ -16,6 +16,7 @@
 //! | File           | Role                                                 |
 //! |----------------|------------------------------------------------------|
 //! | `files.rs`     | The images and sounds of a request, and their rows.  |
+//! | `seen.rs`      | Files that come again, whose rows are still there.   |
 //! | `projector.rs` | The files of encoders, and what each kind expects.   |
 //! | `vision.rs`    | The encoders of images, by the kind of projector.    |
 //! | `qwen.rs`      | Qwen VL's, GLM-4V's, EXAONE's, Ling's, Youtu-VL's.   |
@@ -105,6 +106,7 @@ mod qwen;
 mod qwen3a;
 mod resize;
 mod scribe;
+mod seen;
 mod sensenova;
 mod spark;
 mod step3;

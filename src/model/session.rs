@@ -1175,6 +1175,7 @@ impl Session {
         self.check_room(tokens.len())?;
         let needed = self.tokens().len() + tokens.len();
         self.context_mut().kv.reserve_devices(needed)?;
+        self.context_mut().share_media(prompt);
         self.run_prompt(prompt, from, goal);
         Ok(())
     }

@@ -68,13 +68,14 @@ impl Projector {
         files.iter().map(attach).collect()
     }
 
-    /// What `model` reads in the place of one file.
+    /// What `model` reads in the place of one file. A file that comes again is not
+    /// encoded again while its rows are in a context, or anywhere else.
     pub fn attach_file(&self, file: &File, model: &Model) -> Result<Attachment> {
-        let attachment = match file {
-            File::Image(bytes) => self.attach_image(&image::decode(bytes)?)?,
-            File::Sound(sound) => self.attach_sound(sound)?,
-        };
-        suits(attachment, model)
+        let pieces = self.seen.pieces_of(file, || match file {
+            File::Image(bytes) => self.image_pieces(&image::decode(bytes)?),
+            File::Sound(sound) => self.hear(sound),
+        })?;
+        suits(Attachment::new(pieces), model)
     }
 
     /// What the language model reads in the place of `sound`: its rows, and the

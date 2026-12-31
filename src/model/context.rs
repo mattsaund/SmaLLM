@@ -13,7 +13,7 @@ use super::device::Devices;
 use super::forward::{CCA_ROWS, cca_kept};
 use super::given::Given;
 use super::kv::{CacheType, KvCache};
-use super::media::{Prompt, Span, axes};
+use super::media::{Placed, Prompt, Span, axes};
 use super::recurrent::{self, RecurrentState};
 use super::rope::{RopeTables, rotate};
 use super::state::{Reader, Writer};
@@ -548,6 +548,20 @@ impl Context {
             }
         }
         None
+    }
+
+    /// Keeps the media of `prompt` in the place of its own where that is the same.
+    /// One that came from a file is another copy, and whoever made the prompt's
+    /// finds it for as long as somebody has it.
+    pub fn share_media(&mut self, prompt: &Prompt) {
+        for span in &mut self.media {
+            let is_same = |placed: &&Placed| {
+                placed.start == span.start && placed.media.id() == span.media.id()
+            };
+            if let Some(placed) = prompt.media().iter().find(is_same) {
+                span.media = Arc::clone(&placed.media);
+            }
+        }
     }
 
     /// Empties the context without reading anything again, whatever state it
