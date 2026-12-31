@@ -113,7 +113,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   say so when one does nothing here. `-hf user/name:quantization` takes a model from
   Hugging Face and downloads it the first time, and so does
   `smallm run hf.co/user/name:quantization`, as with Ollama. A token in `HF_TOKEN`
-  opens gated models.
+  opens gated models. The server reads llama.cpp's variables too, such as
+  `LLAMA_ARG_CTX_SIZE`.
 - `smallm serve` has a name for its model (`--alias`), several keys (`--api-key a,b` and
   `--api-key-file`), a limit for answers to requests without one (`--max-tokens`) and
   `--no-mmproj`. `-c 0` is all of the context that a model was trained with.

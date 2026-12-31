@@ -600,6 +600,8 @@ how llama.cpp works, such as `--no-mmap` or `--cache-reuse`, is taken too, and a
 line says that it does nothing here. Every other option is an error, so none is
 left out in silence. A letter that means something here keeps its meaning: `-s`
 is the system message of `smallm run`, and the seed for `smallm serve`.
+`smallm serve` also reads the variables of `llama-server`, such as
+`LLAMA_ARG_CTX_SIZE` and `LLAMA_API_KEY`. The command line goes before them.
 
 `hf.co/user/name:quantization` in the place of a model is one on Hugging Face, as
 for `ollama run`, and `-hf user/name:quantization` is the same. It is downloaded the

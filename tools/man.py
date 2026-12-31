@@ -181,6 +181,13 @@ def main():
             "A token of Hugging Face, for downloads of private models and of those whose "
             "terms its owner has accepted."
         ),
+        ".TP",
+        "\\fBLLAMA_API_KEY\\fR, \\fBLLAMA_ARG_*\\fR",
+        roff(
+            "What llama-server reads in place of options, for smallm serve. LLAMA_ARG_PORT "
+            "stands for --port, for example. An option on the command line goes before them, "
+            "and they go before the settings file."
+        ),
         ".SH EXAMPLES",
         ".nf",
         roff("smallm pull bartowski/SmolLM2-135M-Instruct-GGUF"),

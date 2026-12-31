@@ -80,6 +80,80 @@ pub fn here(name: &str) -> Option<Here> {
     entry.map(|(_, here)| *here)
 }
 
+/// A variable of the environment that stands for an option of `llama-server`, as it is
+/// used where a container is described rather than a command line.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Variable {
+    pub name: String,
+    /// The option's name in llama.cpp, with its dashes.
+    pub option: String,
+    pub value: String,
+}
+
+/// Those of `all` that do, in the order of their names. The file of the model is the last
+/// one: with a place on Hugging Face beside it, it only says where llama.cpp keeps it. One
+/// that is empty counts as not set, but for the key. Without that the server is open.
+pub fn variables(all: impl Iterator<Item = (String, String)>) -> Vec<Variable> {
+    let read = |(name, value): (String, String)| {
+        let option = option_of(&name)?;
+        (!value.is_empty() || option == "--api-key").then_some(Variable {
+            name,
+            option,
+            value,
+        })
+    };
+    let mut found: Vec<Variable> = all.filter_map(read).collect();
+    found.sort_by_key(|variable| (variable.option == "--model", variable.name.clone()));
+    found
+}
+
+/// The option that the variable `name` stands for. Most have the option's name in capitals.
+fn option_of(name: &str) -> Option<String> {
+    let option = match name {
+        "LLAMA_API_KEY" => "--api-key",
+        "LLAMA_ARG_BATCH" => "--batch-size",
+        "LLAMA_ARG_UBATCH" => "--ubatch-size",
+        "LLAMA_ARG_N_PARALLEL" => "--parallel",
+        "LLAMA_ARG_ENDPOINT_METRICS" => "--metrics",
+        "LLAMA_ARG_ENDPOINT_PROPS" => "--props",
+        "LLAMA_ARG_ENDPOINT_SLOTS" => "--slots",
+        "LLAMA_ARG_THINK" => "--reasoning-format",
+        "LLAMA_ARG_THINK_BUDGET" => "--reasoning-budget",
+        "LLAMA_ARG_SPEC_DRAFT_HF_REPO" => "--hf-repo-draft",
+        "LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT" => "--checkpoint-min-step",
+        _ => {
+            let name = name.strip_prefix("LLAMA_ARG_")?;
+            return Some(format!("--{}", name.to_lowercase().replace('_', "-")));
+        }
+    };
+    Some(option.to_string())
+}
+
+/// What a variable for the on/off option `option` puts on the command line.
+pub fn switched(option: &str, value: &str) -> Result<Vec<String>, String> {
+    // These have no name for the opposite, which is what happens without them.
+    const ALONE: [&str; 7] = [
+        "--metrics",
+        "--props",
+        "--embeddings",
+        "--reranking",
+        "--swa-full",
+        "--backend-sampling",
+        "--no-host",
+    ];
+    let is_opposite = option.starts_with("--no-") && !ALONE.contains(&option);
+    match value {
+        // The name says no, whatever the value is.
+        _ if is_opposite => Ok(vec![option.to_string()]),
+        "1" | "on" | "true" | "enabled" => Ok(vec![option.to_string()]),
+        "0" | "off" | "false" | "disabled" if ALONE.contains(&option) => Ok(Vec::new()),
+        "0" | "off" | "false" | "disabled" => Ok(vec![option.replacen("--", "--no-", 1)]),
+        // An option that is not known here may take a value there.
+        _ if here(option).is_none() => Err("there is no such option here".to_string()),
+        _ => Err(format!("this is 1 or 0, not '{value}'")),
+    }
+}
+
 /// Whether this is llama.cpp's name for the number of tokens that are evaluated together.
 pub fn is_micro_batch(name: &str) -> bool {
     matches!(name, "-ub" | "--ubatch-size")
@@ -205,6 +279,7 @@ const NAMES: &[(&[&str], Here)] = &[
     (&["--control-vector-scaled"], Value("control-vector", same)),
     (&["-np"], Value("parallel", same)),
     (&["-mm"], Value("mmproj", same)),
+    (&["--no-mmproj-auto"], Switch("no-mmproj")),
     // Guessing ahead.
     (&["-md", "--spec-draft-model"], Value("model-draft", same)),
     (
@@ -271,6 +346,7 @@ const NAMES: &[(&[&str], Here)] = &[
             "--no-warmup",
             "--no-perf",
             "--mmproj-auto",
+            "--no-mmproj-offload",
             "--spec-default",
             "--models-autoload",
         ],
@@ -291,6 +367,9 @@ const NAMES: &[(&[&str], Here)] = &[
             "-nr",
             "--no-repack",
             "--no-host",
+            "-nocb",
+            "--no-cont-batching",
+            "--mmproj-offload",
             "-kvo",
             "--kv-offload",
             "-kvu",

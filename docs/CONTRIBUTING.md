@@ -463,7 +463,8 @@ SmaLLM/
 │   └── src/
 │       ├── lib.rs           command dispatch and help
 │       ├── args.rs          option parsing
-│       ├── names.rs         the names that llama.cpp has for options, and what they are here
+│       ├── names.rs         the names and variables that llama.cpp has for options, and what
+│       │                    they are here
 │       ├── commands/        run, serve, batch, embed, speak, pull, info, bench, devices,
 │       │                    perplexity, convert, quantize, imatrix, config, uninstall,
 │       │                    diffuse, which run
@@ -644,8 +645,7 @@ engine and explains the design choices.
 | follow another JSON schema keyword | `Converter` in `text/src/grammar/schema.rs`, with a case in its `tests.rs` |
 | add a word splitting rule | add it to `LATER` in `tools/gen_pretok.py`, and run that on llama.cpp b12870. A rule that is common and slow can get a scanner in `tokenizer/pretok.rs` |
 | add a command | a file in `cli/src/commands/` and a line in `lib.rs`. Then run `tools/man.py`, which writes the manual page |
-| add an option | a `Spec` in the command's list, and what llama.cpp calls it in `cli/src/names.rs` if that is something else. Then run `tools/man.py` |
-| add or change an option | its `Spec` in the command's file. Then run `tools/man.py`: a test fails while the manual page lacks it |
+| add or change an option | its `Spec` in the command's file, and what llama.cpp calls it in `cli/src/names.rs` if that is something else. Then run `tools/man.py`: a test fails while the manual page lacks it |
 | add an API endpoint | `route` in `cli/src/server/api.rs` |
 | add a C function | `capi/src/lib.rs` and `capi/include/smallm.h`, together |
 

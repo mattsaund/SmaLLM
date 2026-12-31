@@ -25,6 +25,7 @@ use super::{
 };
 use crate::args::{self, Args, Spec, switch, value};
 use crate::failure::{AGAIN, Failure};
+use crate::names;
 use crate::server::api::Server;
 use crate::server::hub::Hub;
 use crate::server::pool::Pool;
@@ -126,7 +127,8 @@ pub fn help() -> String {
          models, or with none for all that are downloaded, a request's\n\
          'model' says which. They are loaded when one is wanted. A model\n\
          named as hf.co/user/name:quantization is downloaded the first time.\n\
-         Options also have the names that llama-server has for them.\n\
+         Options also have the names that llama-server has for them, and its\n\
+         variables count too, such as LLAMA_ARG_CTX_SIZE.\n\
          Also /tokenize and /detokenize. An embedding model is served at\n\
          /v1/embeddings, and so is any model with --pooling. A reranking\n\
          model is served at /v1/rerank, and a decision model at\n\
@@ -151,7 +153,11 @@ pub fn help() -> String {
 }
 
 pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
-    let args = Args::parse(raw, &specs())?;
+    let variables = std::env::vars_os().filter_map(|(name, value)| {
+        let both = (name.into_string(), value.into_string());
+        Some((both.0.ok()?, both.1.ok()?))
+    });
+    let args = Args::parse_with(raw, &specs(), names::variables(variables))?;
     WATCH.start(stall_limit(&args)?, || term::leave(AGAIN));
     let host = args.get("host").unwrap_or("127.0.0.1");
     let port: u16 = args.number("port")?.unwrap_or(8080);
@@ -666,6 +672,10 @@ mod tests {
         assert_eq!(keys(&["--api-key", "a, b"]).unwrap(), ["a", "b"]);
         // A variable of the shell that is not set leaves this.
         assert!(keys(&["--api-key", ""]).is_err());
+        let empty = [("LLAMA_API_KEY".to_string(), String::new())];
+        let variables = names::variables(empty.into_iter());
+        let args = Args::parse_with(std::iter::empty(), &specs(), variables);
+        assert!(api_keys(&args.unwrap()).is_err());
         let path = std::env::temp_dir().join(format!("smallm-keys-{}", std::process::id()));
         let file = path.to_str().unwrap();
         std::fs::write(&path, "# Two people.\n\nfirst\r\nsecond\n").unwrap();

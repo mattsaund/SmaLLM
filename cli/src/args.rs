@@ -6,7 +6,7 @@
 
 use std::str::FromStr;
 
-use crate::names::{self, Here};
+use crate::names::{self, Here, Variable};
 
 /// One option a command accepts.
 pub struct Spec {
@@ -30,6 +30,17 @@ impl Spec {
                 letters.next() == self.short && letters.next().is_none()
             }
         }
+    }
+}
+
+/// What `name` means to a command with the options `specs`: one of them, or what llama.cpp
+/// has by that name.
+fn find(name: &str, specs: &[Spec]) -> Option<Here> {
+    let is_ours = |long: &str| specs.iter().any(|spec| spec.long == long);
+    match specs.iter().find(|spec| spec.is_called(name)) {
+        Some(spec) if spec.takes_value => Some(Here::Value(spec.long, names::same)),
+        Some(spec) => Some(Here::Switch(spec.long)),
+        None => names::here(name).filter(|here| here.option().is_none_or(is_ours)),
     }
 }
 
@@ -66,10 +77,70 @@ impl Args {
     /// Parses `raw` against the options in `specs`, which may also have the names that
     /// llama.cpp has for them.
     pub fn parse(raw: impl Iterator<Item = String>, specs: &[Spec]) -> Result<Args, String> {
+        Args::parse_with(raw, specs, Vec::new())
+    }
+
+    /// The same with the variables of the environment that llama.cpp's server reads. The
+    /// command line goes before them, and they go before the settings file.
+    pub fn parse_with(
+        raw: impl Iterator<Item = String>,
+        specs: &[Spec],
+        variables: Vec<Variable>,
+    ) -> Result<Args, String> {
+        let mut args = Args::default();
+        let mut idle = Vec::new();
+        for Variable {
+            name,
+            option,
+            value,
+        } in variables
+        {
+            let words = match find(&option, specs) {
+                Some(here) if here.takes_value(Some(&value)) => vec![option, value],
+                _ => {
+                    names::switched(&option, &value).map_err(|error| format!("{name}: {error}"))?
+                }
+            };
+            let said = Args::read(words.into_iter(), specs, &mut idle);
+            let said = said.map_err(|error| format!("{name}: {error}"))?;
+            args.options.extend(said.options);
+            if args.positional.is_empty() {
+                args.positional = said.positional;
+            }
+        }
+        let given = Args::read(raw, specs, &mut idle)?;
+        args.options.extend(given.options);
+        if !given.positional.is_empty() {
+            args.positional = given.positional;
+        }
+        if !idle.is_empty() {
+            eprintln!(
+                "smallm: options of llama.cpp that do nothing here: {}",
+                idle.join(", ")
+            );
+        }
+        // Settings from the settings file fill in options not given here.
+        if let Some(settings) = crate::config::get() {
+            for spec in specs.iter().filter(|spec| spec.takes_value) {
+                if let (false, Some(value)) = (args.has(spec.long), settings.value(spec.long)) {
+                    args.options.push((spec.long, Some(value.to_string())));
+                    args.from_settings.push(spec.long);
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    /// Reads the words of a command line, or of a part of one. The options that do nothing
+    /// here go to `idle`.
+    fn read(
+        raw: impl Iterator<Item = String>,
+        specs: &[Spec],
+        idle: &mut Vec<String>,
+    ) -> Result<Args, String> {
         let mut args = Args::default();
         let mut raw = raw.peekable();
         let mut options_ended = false;
-        let mut idle = Vec::new();
         // What `-ub` says goes before what `-b` says, whichever comes first.
         let mut together = None;
         while let Some(arg) = raw.next() {
@@ -86,13 +157,7 @@ impl Args {
                 Some((name, value)) if arg.starts_with("--") => (name, Some(value.to_string())),
                 _ => (arg.as_str(), None),
             };
-            let is_ours = |long: &str| specs.iter().any(|spec| spec.long == long);
-            let here = match specs.iter().find(|spec| spec.is_called(name)) {
-                Some(spec) if spec.takes_value => Some(Here::Value(spec.long, names::same)),
-                Some(spec) => Some(Here::Switch(spec.long)),
-                None => names::here(name).filter(|here| here.option().is_none_or(is_ours)),
-            };
-            let here = here.ok_or_else(|| format!("unknown option '{name}'"))?;
+            let here = find(name, specs).ok_or_else(|| format!("unknown option '{name}'"))?;
             let value = match (here.takes_value(raw.peek().map(String::as_str)), inline) {
                 (true, Some(value)) => value,
                 (true, None) => raw
@@ -127,21 +192,6 @@ impl Args {
         }
         if let Some(value) = together {
             args.options.push(("batch", Some(value)));
-        }
-        if !idle.is_empty() {
-            eprintln!(
-                "smallm: options of llama.cpp that do nothing here: {}",
-                idle.join(", ")
-            );
-        }
-        // Settings from the settings file fill in options not given here.
-        if let Some(settings) = crate::config::get() {
-            for spec in specs.iter().filter(|spec| spec.takes_value) {
-                if let (false, Some(value)) = (args.has(spec.long), settings.value(spec.long)) {
-                    args.options.push((spec.long, Some(value.to_string())));
-                    args.from_settings.push(spec.long);
-                }
-            }
         }
         Ok(args)
     }
@@ -352,6 +402,55 @@ mod tests {
         // The model comes first, wherever it is named.
         let run = Args::parse(["hello", "-m", "a"].map(str::to_string).into_iter(), &[]).unwrap();
         assert_eq!(run.rest(0), ["a", "hello"]);
+    }
+
+    #[test]
+    fn variables_of_llama_server_go_behind_the_command_line() {
+        let serve = |command: &str, variables: &[(&str, &str)]| {
+            let words = command.split_whitespace().map(str::to_string);
+            let variables = variables
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()));
+            Args::parse_with(words, &SERVE, names::variables(variables))
+        };
+        // The example of llama.cpp's own documentation, and a few more.
+        let variables = [
+            ("PATH", "/bin"),
+            ("LLAMA_ARG_MODEL", "/models/a.gguf"),
+            ("LLAMA_ARG_CTX_SIZE", "4096"),
+            ("LLAMA_ARG_N_PARALLEL", "2"),
+            ("LLAMA_ARG_ENDPOINT_METRICS", "1"),
+            ("LLAMA_ARG_PORT", "8000"),
+            ("LLAMA_ARG_UBATCH", "128"),
+            ("LLAMA_ARG_BATCH", "2048"),
+            ("LLAMA_ARG_CONTEXT_SHIFT", "off"),
+            ("LLAMA_ARG_NO_MMAP", "1"),
+            ("LLAMA_ARG_FLASH_ATTN", "auto"),
+        ];
+        let args = serve("", &variables).unwrap();
+        assert_eq!(args.rest(0), ["/models/a.gguf"]);
+        assert_eq!(args.get("ctx"), Some("4096"));
+        assert_eq!(args.get("parallel"), Some("2"));
+        assert_eq!(args.get("port"), Some("8000"));
+        assert_eq!(args.get("batch"), Some("128"));
+        assert_eq!(args.get("overflow"), Some("stop"));
+        let args = serve("b.gguf -c 512", &variables).unwrap();
+        assert_eq!(args.rest(0), ["b.gguf"]);
+        assert_eq!(args.get("ctx"), Some("512"));
+        let place = [("LLAMA_ARG_MODEL", "/a.gguf"), ("LLAMA_ARG_HF_REPO", "a/b")];
+        assert_eq!(serve("", &place).unwrap().rest(0), ["hf.co/a/b"]);
+        // A switch that is off, and mistakes, which name the variable.
+        let one = |name: &str, value: &str| serve("a.gguf", &[(name, value)]);
+        assert!(one("LLAMA_ARG_ENDPOINT_METRICS", "0").is_ok());
+        assert!(one("LLAMA_ARG_ENDPOINT_METRICS", "maybe").is_err());
+        assert!(one("LLAMA_ARG_CONTEXT_SHIFT", "2").is_err());
+        assert!(!one("LLAMA_ARG_CONTEXT_SHIFT", "").unwrap().has("overflow"));
+        let error = one("LLAMA_ARG_ROPE_SCALING_TYPE", "yarn").unwrap_err();
+        assert!(error.contains("LLAMA_ARG_ROPE_SCALING_TYPE"), "{error}");
+        // These would change what the server does.
+        assert!(one("LLAMA_ARG_CACHE_PROMPT", "0").is_err());
+        assert!(one("LLAMA_ARG_CACHE_PROMPT", "1").is_ok());
+        assert!(one("LLAMA_ARG_SSL_KEY_FILE", "key.pem").is_err());
     }
 
     #[test]
