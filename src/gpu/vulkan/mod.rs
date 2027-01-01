@@ -1171,6 +1171,10 @@ impl Backend for Vulkan {
         true
     }
 
+    fn shares_queries(&self) -> bool {
+        true
+    }
+
     fn batches_vectors(&self) -> bool {
         true
     }

@@ -252,8 +252,12 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] A 4-bit key/value cache on GPUs: a program that packs a page once it is full, as the CPU does.
 - [x] Attention of a single row at long contexts on GPUs: several workgroups share out the context. After 16,000 tokens
       an RTX 4070 generates 1.4 to 2 times as fast as before. Through Vulkan only so far.
-- [ ] Prompts at long contexts on GPUs. After 8,000 to 16,000 tokens llama.cpp's CUDA build reads them 8 to 22 percent
-      faster than SmaLLM on an RTX 4070. Up to 4,096 tokens SmaLLM is faster.
+- [x] Prompts at long contexts on GPUs: more rows share what is loaded of the cache, and sums are half floats where
+      those are exact enough. An RTX 4070 reads 16,000 tokens 10 to 40 percent faster than before. Through Vulkan only so
+      far.
+- [ ] A cache of 8-bit integers loses much with Pythia 160M, on the CPU as on a card (a KL divergence of 0.30, where half
+      floats have 0.03). Large parts of its keys are the same for all tokens. The 4-bit cache takes the mean out of a
+      chunk once it is full. Rows that are still written to could have that of the chunk before taken out.
 - [ ] Guessing ahead that pays on GPUs. A batch of guesses takes about as long there as its tokens one by one: Llama 3.2
       1B copies a list at 358 tokens a second on an RTX 5060 Ti with 376 of 420 guesses right, and at 365 without.
       The logits of every guessed row are read back whole, where a single row gives its best 128. And a few rows cost

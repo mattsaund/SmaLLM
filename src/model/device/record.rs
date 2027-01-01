@@ -756,6 +756,9 @@ pub struct Recorder<'a> {
     /// Whether Gate and Mix add the biases of experts, as the backend's
     /// `adds_expert_biases` says.
     pub adds_expert_biases: bool,
+    /// Whether attention of many rows keeps their queries in shared memory,
+    /// as the backend's `shares_queries` says.
+    pub shares_queries: bool,
     /// Bytes of shared memory that a workgroup may have, and the device's
     /// cores.
     pub shared_memory: usize,
@@ -926,17 +929,36 @@ mod flag {
     pub const SMALL: u32 = 1048576;
 }
 
-/// The tiles of a key that attention of many rows unpacks at a time from a cache of 8-bit
-/// integers: as many as shared memory has room for, beside what `attend_many.comp` keeps there
-/// for each of `rows` rows.
-fn slab(head_dim: usize, rows: usize, shared_memory: usize) -> u32 {
-    let sums = head_dim.next_multiple_of(16) + 4;
-    let floats = rows * (sums.max(64 + 4) + 16 + 4);
-    let bytes = |tiles: usize| 4 * floats + 64 * 8 * (4 * tiles + 2);
-    match head_dim > 64 && bytes(8) <= shared_memory {
-        true => 8,
-        false => 4,
-    }
+/// The rows of a head that a workgroup of `attend_many.comp` does, and the tiles of a key that it
+/// unpacks at a time where the cache keeps 8-bit integers (`unpacks`). Both are as many as
+/// `shared_memory` bytes have room for, the rows first. `None` if they have room for none.
+fn rows_of_attention(head_dim: usize, unpacks: bool, shared_memory: usize) -> Option<(u32, u32)> {
+    let tiles = head_dim.div_ceil(16);
+    // What the shader keeps there: the scores, the factors and the query of each row, a slab of 64
+    // positions, and a number.
+    let bytes = |rows: usize, slab: usize| {
+        let slab = if unpacks {
+            64 * 8 * (4 * slab + 2) - 16
+        } else {
+            16
+        };
+        rows * (2 * (64 + 8) + 4 * (16 + 4) + 8 * (4 * tiles + 2)) + slab + 16
+    };
+    // The sums of wide heads take many registers.
+    let most = if tiles > 8 { 32 } else { 64 };
+    // A slab of eight tiles pays off where it is all of a key.
+    let widest = if unpacks && matches!(tiles, 5..=8) {
+        8
+    } else {
+        4
+    };
+    [64, 32, 16]
+        .into_iter()
+        .filter(|&rows| rows <= most)
+        .flat_map(|rows| [(rows, 8), (rows, 4)])
+        .filter(|&(_, slab)| slab <= widest)
+        .find(|&(rows, slab)| bytes(rows, slab) <= shared_memory)
+        .map(|(rows, slab)| (rows as u32, slab as u32))
 }
 
 impl Recorder<'_> {
@@ -1594,11 +1616,20 @@ impl Recorder<'_> {
         let flags = flags | norm_flag(&w.q_norm);
         reads.push(cache(source));
         // The matrix units take heads as whole tiles, and give pairs of numbers.
-        if matches!(route, Route::Many { whole: true })
+        let whole = matches!(route, Route::Many { whole: true })
             && spec.head_dim % 2 == 0
-            && matches!(self.subgroup, 32 | 64)
-        {
-            return self.attend_many(layer, constants(flags), (q, k, v), attended, active, reads);
+            && matches!(self.subgroup, 32 | 64);
+        let small = flags & flag::SMALL != 0;
+        let room = match (self.shares_queries, spec.head_dim) {
+            (true, head_dim) => rows_of_attention(head_dim, small, self.shared_memory),
+            (false, ..=64) => Some((64, 4)),
+            (false, 65..=128) => Some((32, 4)),
+            (false, _) => Some((16, 4)),
+        };
+        if let Some((rows, slab)) = room.filter(|_| whole) {
+            let mut constants = constants(flags);
+            (constants[4], constants[6]) = (rows, slab);
+            return self.attend_many(layer, constants, (q, k, v), attended, active, reads);
         }
         // Many rows keep all cores busy.
         let parts = match scratch.kept.bytes > 0 && active.len() <= FEW {
@@ -1635,7 +1666,8 @@ impl Recorder<'_> {
         self.program.dispatch(step);
     }
 
-    /// Attention of many rows of one conversation, with matrix units.
+    /// Attention of many rows of one conversation, with matrix units. The
+    /// constants say how many of them a workgroup does.
     fn attend_many(
         &mut self,
         layer: &DeviceLayer,
@@ -1657,22 +1689,18 @@ impl Recorder<'_> {
             reads: vec![q, self.scratch.scales[2]],
             writes: vec![query],
         });
-        // The registers hold the queries of so many rows.
-        let rows = match spec.head_dim {
-            ..=64 => 64,
-            65..=128 => 32,
-            _ => 16,
-        };
-        constants[4] = rows;
         constants[5] = 128 / self.subgroup;
-        constants[6] = slab(spec.head_dim, rows as usize, self.shared_memory);
         reads[0] = query;
         let push = self.attention_push(layer, &None, (query, k, v), attended, active);
         self.program.dispatch(Dispatch {
             kernel: Kernel::AttendMany,
             constants,
             push,
-            groups: Groups([spec.n_head as u32, (active.len() as u32).div_ceil(rows), 1]),
+            groups: Groups([
+                spec.n_head as u32,
+                (active.len() as u32).div_ceil(constants[4]),
+                1,
+            ]),
             reads,
             writes: vec![attended],
         });
@@ -3801,5 +3829,29 @@ mod tests {
         assert_eq!(units.part(1024, 1656, 3), (3, 5));
         // A few rows are one round in any shape.
         assert_eq!(units.part(64, 20, 1), (4, 3));
+    }
+
+    /// An RTX 4070 has 48 KB of shared memory, many devices have 32, and 16 are the least that
+    /// Vulkan allows.
+    #[test]
+    fn a_workgroup_of_attention_has_room_for_its_rows() {
+        for (head_dim, unpacks, kilobytes, room) in [
+            (64, false, 48, Some((64, 4))),
+            (64, false, 32, Some((64, 4))),
+            (64, false, 16, Some((32, 4))),
+            (128, false, 48, Some((64, 4))),
+            (128, false, 32, Some((64, 4))),
+            (256, false, 48, Some((32, 4))),
+            (64, true, 48, Some((64, 4))),
+            (64, true, 32, Some((64, 4))),
+            (128, true, 48, Some((64, 8))),
+            (128, true, 32, Some((32, 4))),
+            (256, true, 48, Some((32, 4))),
+            (256, true, 32, Some((16, 4))),
+            (256, true, 16, None),
+        ] {
+            let got = rows_of_attention(head_dim, unpacks, kilobytes << 10);
+            assert_eq!(got, room, "{head_dim} {unpacks} {kilobytes}");
+        }
     }
 }

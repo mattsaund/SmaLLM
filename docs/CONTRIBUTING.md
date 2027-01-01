@@ -256,6 +256,7 @@ SmaLLM/
 │   │   ├── device/tests/adapters.rs  LoRA adapters there against the CPU's
 │   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there
 │   │   ├── device/tests/long.rs  long contexts there, which several workgroups share out
+│   │   ├── device/tests/scores.rs  scores that half floats are too coarse for
 │   │   ├── device/tests/small.rs  a cache of 8-bit integers there against the CPU's
 │   │   ├── matmul.rs        the parallel matrix multiply
 │   │   ├── inputs.rs        what goes into each matrix, added up on demand

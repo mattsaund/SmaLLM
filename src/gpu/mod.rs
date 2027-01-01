@@ -247,6 +247,14 @@ pub(crate) trait Backend: Send {
         false
     }
 
+    /// Whether [`AttendMany`](program::Kernel::AttendMany) keeps the queries
+    /// of its rows in shared memory, so that a workgroup does as many rows as
+    /// that has room for. Metal's loads them for every block of positions, and
+    /// the width of a head alone decides how many rows it does.
+    fn shares_queries(&self) -> bool {
+        false
+    }
+
     /// Whether one dispatch of [`MatVec`](program::Kernel::MatVec) takes
     /// several chunks of up to eight vectors, one for each workgroup row of
     /// the grid, so that a product with many vectors is one step. Metal's

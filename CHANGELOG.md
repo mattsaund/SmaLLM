@@ -42,8 +42,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   `conversation.item.truncate` a client says how much of an answer was heard.
 - **Long contexts slow graphics cards down less.** With 16,000 tokens in the context, an
   RTX 4070 generates 175 tokens a second with Qwen3 0.6B in place of 116, and 286 with
-  Llama 3.2 1B in place of 211. With `--cache-type q8` it is 225 and 320. This is for
-  Vulkan.
+  Llama 3.2 1B in place of 211. With `--cache-type q8` it is 225 and 320. A prompt of
+  16,000 tokens is read at 21,700 tokens a second with Qwen3 in place of 15,600, and at
+  20,500 with Llama in place of 18,200. This is for Vulkan.
 - **A prompt that fits into the context stays whole.** One that took more than three
   quarters of it lost its oldest tokens, so that a quarter was left for the answer. 256
   tokens are enough for that now, or as many as the request allows.

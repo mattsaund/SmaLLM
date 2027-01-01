@@ -272,6 +272,9 @@ pub(crate) struct TinyModel {
     pub post_norm: bool,
     /// Adds biases to the query, key and value projections.
     pub bias: bool,
+    /// What queries and keys have in the elements that do not rotate, all of them
+    /// the same. It makes all scores larger by one number. Zero for random biases.
+    pub qk_offset: f32,
     /// Stores query, key and value as one tensor, and the gate with `up`.
     pub fused: bool,
     /// Sliding window for architectures that support one. Zero for none.
@@ -476,6 +479,7 @@ impl TinyModel {
                 arch,
                 "qwen2" | "qwen2moe" | "gpt-oss" | "phi2" | "gptneox" | "gpt2" | "glm4" | "dream"
             ),
+            qk_offset: 0.0,
             fused: matches!(arch, "glm4"),
             window: 0,
             rope_factors: false,
@@ -834,6 +838,15 @@ impl TinyModel {
     /// The default head width: the embedding split between the heads.
     pub fn head_dim(&self) -> usize {
         self.n_embd / self.n_head
+    }
+
+    /// True for the elements of queries and keys that have [`TinyModel::qk_offset`].
+    fn has_offset(&self, element: usize) -> bool {
+        let width = match self.key_length {
+            0 => self.head_dim(),
+            width => width,
+        };
+        self.qk_offset != 0.0 && element % width >= self.rope_dims
     }
 
     /// True when layer `index` is a short convolution.
@@ -1286,7 +1299,16 @@ impl TinyModel {
         let mut matrix =
             |builder: &mut Builder, name: &str, rows: usize, cols: usize, magnitude: f32| {
                 let ty = fitting(self.ty, cols);
-                let data = random_weights(&mut rng, ty, rows * cols, magnitude);
+                let mut data = random_weights(&mut rng, ty, rows * cols, magnitude);
+                let of_scores = ["attn_q.weight", "attn_k.weight"];
+                if of_scores.iter().any(|end| name.ends_with(end)) {
+                    let row_bytes = data.len() / rows;
+                    for (row, bytes) in data.chunks_mut(row_bytes).enumerate() {
+                        if self.has_offset(row) {
+                            bytes.fill(0);
+                        }
+                    }
+                }
                 builder.weights(name, &[cols as u64, rows as u64], ty, data);
             };
         let weight_scale = 1.5 / (d as f32).sqrt();
@@ -1923,8 +1945,20 @@ impl TinyModel {
                         0.2,
                     );
                 } else {
-                    vector(&mut builder, &name("attn_q.bias"), q_dim, -0.2, 0.2);
-                    vector(&mut builder, &name("attn_k.bias"), kv_dim, -0.2, 0.2);
+                    if self.qk_offset == 0.0 {
+                        vector(&mut builder, &name("attn_q.bias"), q_dim, -0.2, 0.2);
+                        vector(&mut builder, &name("attn_k.bias"), kv_dim, -0.2, 0.2);
+                    } else {
+                        for (part, dim) in [("attn_q.bias", q_dim), ("attn_k.bias", kv_dim)] {
+                            let all: Vec<f32> = (0..dim)
+                                .map(|at| match self.has_offset(at) {
+                                    true => self.qk_offset,
+                                    false => 0.0,
+                                })
+                                .collect();
+                            builder.tensor_f32(&name(part), &[dim as u64], &all);
+                        }
+                    }
                     vector(&mut builder, &name("attn_v.bias"), kv_dim, -0.2, 0.2);
                 }
             }

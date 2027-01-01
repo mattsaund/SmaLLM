@@ -1251,6 +1251,14 @@ where the rows stand, the rotary tables and the tokens.
   would, and the scales of a layer follow them. A prompt's shader unpacks 64 positions
   of a head at a time into shared memory, where the matrix units take them as half
   floats. Queries are not rounded there.
+- **Rows of a prompt share what they read of the cache.** At a long context a prompt's
+  time goes into loading keys and values, so a workgroup does 64 rows of a head at
+  once. Their queries are in shared memory, since the registers have room for half as
+  many. Scores are sums of half floats, which matrix units add up twice as fast as
+  floats, and which are right to eleven bits. Scores of Pythia 160M and Phi-2 reach
+  100,000 and more, and there that is too coarse. So queries are 64 times smaller, and
+  a block of 64 positions whose large scores matter is scored again with sums of
+  floats, as distances from the row's largest score (`attend_many.comp`).
 - **Workgroups share out a long context.** A single row has one workgroup for each
   head of the model, and that keeps 16 of an RTX 4070's 46 cores busy with Qwen3 0.6B.
   So several take a part of the context each. They leave their sums in memory and count
@@ -1337,8 +1345,10 @@ where the rows stand, the rotary tables and the tokens.
 - **Attention leaves room between rows in shared memory.** That memory has 32
   banks on NVIDIA's cards, and each gives one number at a time. Rows of scores that
   begin 64 floats apart have a whole column in one bank, and the subgroup that reads
-  it waits for each number. With room for four floats after every row, attention
-  over many rows takes half the time (`attend_many.comp`).
+  it waits for each number. With 16 bytes of room after every row, attention over many
+  rows takes half the time (`attend_many.comp`). Less would not do, since matrices are
+  only loaded from multiples of 16 bytes. An RTX 4070 loads something else without a
+  word where that is not so.
 - **Logits on a slow bus.** Where reading a vocabulary's logits takes longer
   than 150 microseconds, as on a card behind a PCIe x1 link, they are copied
   in pieces while the rest are computed. And where the sampler's pick

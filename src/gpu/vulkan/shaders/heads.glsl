@@ -83,6 +83,15 @@ const uint GROUPS = (DIM + GROUP - 1) / GROUP;
 const uint TWOS = DIM & (~DIM + 1);
 const bool TURNS = (FLAGS & SMALL) != 0 && (FLAGS & VALUES_ARE_KEYS) == 0;
 const uint TURN = TURNS ? (TWOS > 256 ? 256 : TWOS) : 1;
+// By what the queries of `attend_many.comp` are smaller than they would be, so
+// that their products with keys fit into half floats: the largest is 65504. Raw
+// scores reach 133354 in Pythia 160M and 231072 in Phi-2.
+const float HEADROOM = 64.0;
+// Products of rotated vectors are `TURN` times too large. The keys of `attend_many.comp`
+// are divided by this much of it, and the queries by the rest. It is a power of two near
+// the root, which changes nothing about how half floats round the keys. What many
+// elements have in common then still cancels out.
+const float KEY_SHARE = TURN >= 256 ? 16.0 : TURN >= 64 ? 8.0 : TURN >= 16 ? 4.0 : TURN >= 4 ? 2.0 : 1.0;
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) restrict writeonly buffer ChunkOut {
     uvec4 at[];

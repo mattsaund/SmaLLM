@@ -32,7 +32,8 @@ fn models() -> Vec<(String, TinyModel)> {
 }
 
 /// Every kind of step leaves logits that are as near to those of an exact cache as the
-/// CPU's are, which rounds the queries as well.
+/// CPU's are, which rounds the queries as well. That is so for the average row: how far a
+/// single one is off is a matter of chance.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_cache_of_bytes_does_what_the_cpus_does() {
@@ -48,26 +49,36 @@ fn a_cache_of_bytes_does_what_the_cpus_does() {
         }
         let model = Arc::new(Model::from_bytes(tiny.build()).unwrap());
         let tokens = random_tokens(&model, 600);
-        let mut exact = session_with(&model, 64, None, CacheType::F32);
-        let mut cpu = session_with(&model, 64, None, CacheType::Q8);
+        let rows = |batch: usize, device: Option<DeviceInfo>, cache: CacheType, count: usize| {
+            let on_card = device.is_some();
+            let mut session = session_with(&model, batch, device, cache);
+            assert!(
+                !on_card || !session.places().is_empty(),
+                "{name} is not on the card"
+            );
+            let mut rows = Vec::new();
+            if batch == 1 {
+                for &token in &tokens[..count] {
+                    session.eval(&[token]).unwrap();
+                    rows.push(session.logits().to_vec());
+                }
+            } else {
+                let each = |_: usize, row: &[f32]| rows.push(row.to_vec());
+                session.eval_each(&tokens[..count], each).unwrap();
+            }
+            rows
+        };
+        let exact = rows(64, None, CacheType::F32, 600);
+        let cpu = rows(64, None, CacheType::Q8, 600);
+        let error = |rows: &[Vec<f32>]| {
+            let errors = exact.iter().zip(rows).map(|(a, b)| difference(a, b));
+            errors.sum::<f32>() / rows.len() as f32
+        };
         let mut errors = Vec::new();
         // One token at a time, a few, and many, in one page of the cache and in more.
         for (batch, count) in [(1, 40), (5, 40), (64, 333), (300, 600)] {
-            for session in [&mut exact, &mut cpu] {
-                session.clear();
-                session.eval(&tokens[..count]).unwrap();
-            }
-            let mut card = session_with(&model, batch, Some(info.clone()), CacheType::Q8);
-            assert!(!card.places().is_empty(), "{name} is not on the card");
-            match batch {
-                1 => tokens[..count]
-                    .iter()
-                    .for_each(|&token| card.eval(&[token]).unwrap()),
-                _ => card.eval(&tokens[..count]).unwrap(),
-            }
-            let of_cpu = difference(exact.logits(), cpu.logits());
-            let of_card = difference(exact.logits(), card.logits());
-            errors.push((of_cpu, of_card));
+            let card = rows(batch, Some(info.clone()), CacheType::Q8, count);
+            errors.push((error(&cpu[..count]), error(&card)));
         }
         println!("{name:26} {errors:.4?}");
         if errors
