@@ -117,7 +117,16 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly b
     Row at[];
 };
 
-// What few models need.
+// What workgroups that share the context of a row's head leave for each other:
+// their sums, and how many of them are done.
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer Sums {
+    float at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer Counts {
+    uint at[];
+};
+
+// What few models need, and what has no more room in the parameters.
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Rare {
     Floats q_scales;
     Floats k_scales;
@@ -127,6 +136,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly b
     float softcap;
     // The steepest slope of `ALIBI`'s.
     float alibi;
+    uint unused;
+    Sums kept;
+    Counts counts;
 };
 
 layout(push_constant, scalar) uniform Push {
@@ -152,6 +164,8 @@ layout(push_constant, scalar) uniform Push {
     float eps;
     // Rows that are attended for.
     uint rows_in_batch;
+    // Workgroups that share a context at most.
+    uint most_parts;
 };
 
 // What a score of `head` loses for each position between the query and the

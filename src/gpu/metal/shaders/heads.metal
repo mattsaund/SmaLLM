@@ -98,6 +98,8 @@ struct Push {
     float eps;
     // Rows that are attended for.
     uint rows_in_batch;
+    // Workgroups that share a context. It is always one here.
+    uint most_parts;
 };
 
 // The chunk of a row's cache that a position is in.

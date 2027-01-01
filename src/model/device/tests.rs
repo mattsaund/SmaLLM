@@ -4,6 +4,7 @@
 
 mod adapters;
 mod hybrids;
+mod long;
 mod small;
 
 use std::sync::Arc;

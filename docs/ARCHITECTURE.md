@@ -1251,6 +1251,14 @@ where the rows stand, the rotary tables and the tokens.
   would, and the scales of a layer follow them. A prompt's shader unpacks 64 positions
   of a head at a time into shared memory, where the matrix units take them as half
   floats. Queries are not rounded there.
+- **Workgroups share out a long context.** A single row has one workgroup for each
+  head of the model, and that keeps 16 of an RTX 4070's 46 cores busy with Qwen3 0.6B.
+  So several take a part of the context each. They leave their sums in memory and count
+  themselves there, and the last one to finish adds the sums up in the order of the
+  positions. So no step has to wait for that. How many there are follows from the
+  cores, the heads and the length of the context, and not from the rows of the batch.
+  A token gets the same bits alone and in company. After 16,000 tokens the card's
+  memory is the limit then, and generation is 1.5 times as fast (`attend.comp`).
 - **Experts** are chosen on the device, by one subgroup for each row. The
   same projection of every expert is one matrix. For a few rows, each pair of
   a row and an expert it chose is a row of the products, which starts at that

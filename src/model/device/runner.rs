@@ -21,8 +21,8 @@ use super::maps::{SharedHalves, read_tiles};
 use super::mixers::DeviceMamba;
 use super::record::{
     DeviceEmbedding, DeviceFfn, DeviceLayer, DeviceMixer, DeviceModel, DeviceOutput, FEW,
-    MOST_EXPERT_TILE, RANGES, Recorder, Scratch, Shape, TOP, Wanted, argument_bytes, expert_slots,
-    expert_tile, padded, tiled_heads, top_pairs,
+    MOST_EXPERT_TILE, RANGES, Recorder, Scratch, Shape, TOP, Wanted, argument_bytes, context_parts,
+    expert_slots, expert_tile, kept_floats, padded, tiled_heads, top_pairs,
 };
 use super::states::StateLayout;
 use crate::error::Result;
@@ -327,6 +327,27 @@ impl Buffers {
         if last {
             scratch.output = device.allocate(float_bytes(output), Place::Device)?;
             self.blocks.push(scratch.output);
+        }
+        // What workgroups that share a long context leave for each other. Their counts
+        // are zero before and after every step.
+        if gpu::has(info, Feature::SharedContext) {
+            let cores = device.cores();
+            let heads = |layer: &DeviceLayer| (layer.spec.n_head, layer.spec.head_dim);
+            let kept = |(heads, dim): (usize, usize)| match context_parts(cores, heads) {
+                1 => 0,
+                parts => few * heads * parts * kept_floats(dim),
+            };
+            let kept = model.layers.iter().map(heads).map(kept).max().unwrap_or(0);
+            let most = model.layers.iter().map(|layer| layer.spec.n_head).max();
+            let sizes = [kept, when(kept > 0, few * most.unwrap_or(0))];
+            if kept > 0 {
+                let block = device.allocate(total_bytes(&sizes), Place::Device)?;
+                self.blocks.push(block);
+                [scratch.kept, scratch.counts] = cut(&block, sizes);
+                let zeros = vec![0; scratch.counts.bytes as usize];
+                device.write(&scratch.counts, &zeros)?;
+                device.end_writes();
+            }
         }
         scratch.seen = scratch.output;
         if !device.unified() {

@@ -126,6 +126,8 @@ pub(crate) enum Feature {
     Adapters,
     /// A key/value cache of 8-bit integers: flag `SMALL` of the attention shaders.
     SmallCache,
+    /// Attention of a few rows whose context several workgroups share out.
+    SharedContext,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

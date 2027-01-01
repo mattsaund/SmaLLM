@@ -374,6 +374,10 @@ pub struct Scratch {
     /// The queries of many rows, as attention takes them.
     pub query: Span,
     pub attended: Span,
+    /// What workgroups that share a context leave for each other, and how many of
+    /// them are done, for each head of a few rows. Empty where none share one.
+    pub kept: Span,
+    pub counts: Span,
     pub gate: Span,
     pub up: Span,
     pub act: Span,
@@ -704,7 +708,26 @@ pub struct Shape {
 }
 
 /// Bytes of the arguments of an attention dispatch that few models need.
-const RARE: usize = 48;
+const RARE: usize = 64;
+
+/// How many workgroups share out a long context for each head of a row. Models have
+/// fewer heads than cards have cores, and a workgroup waits for the memory most of
+/// the time. On an RTX 4070 with its 46 cores, about three workgroups for each core
+/// were best for models of 8, 16 and 32 heads. Powers of two divide full contexts
+/// evenly.
+///
+/// The number must not depend on how many rows a batch has: a token would get other
+/// digits in company. Layers without attention have no heads.
+pub fn context_parts(cores: usize, heads: usize) -> usize {
+    let wanted = (3 * cores / heads.max(1)).clamp(1, 16);
+    1 << wanted.ilog2()
+}
+
+/// Floats that each of those workgroups leaves for the last one: its largest score,
+/// the sum of its weights, and the sums of its values.
+pub fn kept_floats(head_dim: usize) -> usize {
+    2 + head_dim.next_multiple_of(16)
+}
 
 /// Records programs.
 pub struct Recorder<'a> {
@@ -1577,14 +1600,23 @@ impl Recorder<'_> {
         {
             return self.attend_many(layer, constants(flags), (q, k, v), attended, active, reads);
         }
+        // Many rows keep all cores busy.
+        let parts = match scratch.kept.bytes > 0 && active.len() <= FEW {
+            true => context_parts(self.cores, spec.n_head),
+            false => 1,
+        };
+        let push = self.attention_push(layer, scales, (q, k, v), attended, active);
         let mut step = Dispatch {
             kernel: Kernel::Attend,
             constants: constants(flags),
-            push: self.attention_push(layer, scales, (q, k, v), attended, active),
-            groups: Groups([spec.n_head as u32, active.len() as u32, 1]),
+            push: push.u32(parts),
+            groups: Groups([spec.n_head as u32, active.len() as u32, parts as u32]),
             reads,
             writes: vec![attended],
         };
+        if parts > 1 {
+            step.writes.extend([scratch.kept, scratch.counts]);
+        }
         if let Route::Fused { single } = route {
             step.writes.push(cache(layer.index));
             if !single {
@@ -1592,7 +1624,8 @@ impl Recorder<'_> {
                 let none = active.start..active.start;
                 let push = self.attention_push(layer, scales, (q, k, v), attended, &none);
                 self.program.dispatch(Dispatch {
-                    push,
+                    push: push.u32(1),
+                    groups: Groups([spec.n_head as u32, active.len() as u32, 1]),
                     reads: vec![q, k, v, q_scales, k_scales],
                     writes: vec![cache(layer.index)],
                     ..step.clone()
@@ -3580,10 +3613,18 @@ impl Recorder<'_> {
         for span in [q_scales, k_scales, sinks, scratch.gates] {
             bytes.extend_from_slice(&span.address.to_le_bytes());
         }
-        for value in [config.clamp_qkv, config.attention_softcap, config.alibi] {
+        for value in [
+            config.clamp_qkv,
+            config.attention_softcap,
+            config.alibi,
+            0.0,
+        ] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        bytes.resize(RARE, 0);
+        for span in [scratch.kept, scratch.counts] {
+            bytes.extend_from_slice(&span.address.to_le_bytes());
+        }
+        debug_assert_eq!(bytes.len(), RARE);
         let at = self.argument_bytes.len();
         self.argument_bytes.extend_from_slice(&bytes);
         let rare = self.arguments.slice(at as u64, RARE as u64);
