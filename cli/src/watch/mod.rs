@@ -261,6 +261,9 @@ pub struct Watch {
     /// Work began or ended.
     changed: Condvar,
     notifier: OnceLock<Notifier>,
+    /// Held from a look until the notifier has heard of it. Without that, an older look
+    /// could be told after a newer one, and a program that is ready would say that it loads.
+    telling: Mutex<()>,
 }
 
 impl Watch {
@@ -277,11 +280,18 @@ impl Watch {
             }),
             changed: Condvar::new(),
             notifier: OnceLock::new(),
+            telling: Mutex::new(()),
         }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn telling(&self) -> MutexGuard<'_, ()> {
+        self.telling
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -388,6 +398,7 @@ impl Watch {
         let mut told = String::new();
         loop {
             self.rest(every);
+            let telling = self.telling();
             let seen = self.look(every, pulse::is_broken());
             if let Some(notifier) = self.notifier.get() {
                 let mut message = seen.lines();
@@ -402,6 +413,7 @@ impl Watch {
                 }
                 notifier.send(&message);
             }
+            drop(telling);
             if let Some(fault) = limit.and_then(|limit| seen.fault(limit)) {
                 eprintln!("smallm: {fault}");
                 end();
@@ -423,6 +435,7 @@ impl Watch {
 
     /// Says that the program has loaded what it needs.
     pub fn ready(&self) {
+        let _telling = self.telling();
         let seen = {
             let mut state = self.state();
             state.ready = true;
