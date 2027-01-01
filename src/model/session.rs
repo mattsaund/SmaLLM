@@ -15,7 +15,7 @@ use super::context::{Context, Lean, Whole};
 use super::cost::Cost;
 use super::device::Devices;
 use super::draft::{Drafter, Pick};
-use super::encoder::Stack;
+use super::encoder::{Card, Stack};
 use super::forward::{Each, Part, Rotary, Sight, Start as RowStart, TOP_TOKENS, Want, Worker};
 use super::inputs::Inputs;
 use super::kept::Kept;
@@ -281,10 +281,11 @@ impl Session {
 
     /// Whether the GPUs that a session of `config` would run on have room for as many layers
     /// of the model as they could run, with `margin` bytes more. `None` if such a session runs
-    /// on the CPU, whatever room there is.
+    /// on the CPU, whatever room there is. The same for an [`Embedder`](super::Embedder), if
+    /// the model is an encoder.
     pub fn fits_on_gpus(model: &Model, config: &SessionConfig, margin: u64) -> Option<bool> {
         if model.is_encoder() {
-            return None;
+            return Card::has_room(model, &config.device, margin);
         }
         let n_ctx = config.context_for(model);
         let rope = RopeTables::new(model.config(), rope_factors(model, n_ctx));

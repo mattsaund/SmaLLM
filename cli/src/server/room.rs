@@ -15,7 +15,6 @@ use smallm::memory;
 
 use super::api::Server;
 use super::hub::Hub;
-use super::pool::Pool;
 use crate::args::Args;
 use crate::commands::{Loaded, load_model, session_config};
 use crate::models;
@@ -36,7 +35,7 @@ impl Server {
     /// Bytes of the model's weights in a place.
     pub(super) fn weights_in(&self, place: Place) -> u64 {
         let all = self.model.file_size() as f64;
-        let on_cards = self.pool.as_ref().map_or(0.0, Pool::on_gpus);
+        let on_cards = self.on_gpus();
         let share = match place {
             Place::Memory => 1.0 - on_cards,
             Place::Cards => on_cards,

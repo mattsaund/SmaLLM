@@ -128,6 +128,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   read code with the spaces they know, and GigaChat, Laguna, Youtu and Cohere's Tiny Aya
   and North split words as their own tokenizers do. Phi-4's marks take the white space
   around them away, and `</s>` is text for Qwen, as in HTML.
+- **Embedding and reranking models run on graphics cards**, through Vulkan: BERT and its
+  relatives, nomic's and Jina's, which only the CPU could run. Many texts are read at once
+  there. 1,000 lines take bge-m3 1.3 seconds on an RTX 4070, loading included, where the
+  CPU beside it needs 32. `smallm serve` put every embedding model on the CPU until now,
+  also those that could run on a card, such as Qwen3-Embedding. `smallm embed` and
+  `smallm rerank` have `--device`, and take a card by themselves when there is much to read.
 - **Texts become tokens 45 times as fast for bge-m3, Jina v3** and others with the tokens
   of XLM-RoBERTa or T5. The search stops where no token goes on. A desktop finds 3.3
   million tokens a second in place of 73,000, and they are the same ones.

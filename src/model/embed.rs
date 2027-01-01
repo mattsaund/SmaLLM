@@ -5,6 +5,7 @@
 //! Qwen3-Embedding, read it like a prompt, and what they compute for its
 //! tokens is pooled instead of turned into logits.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::encoder::{Encoder, Runner};
@@ -12,6 +13,7 @@ use super::rwkv::layer_norm;
 use super::{CacheType, Input, Model, Scales, Session, SessionConfig};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
+use crate::gpu::DeviceChoice;
 use crate::kernels;
 
 /// How the token outputs become one result.
@@ -63,19 +65,22 @@ impl Pooling {
     }
 }
 
-/// Runs an embedding or reranking model, one input at a time.
+/// Runs an embedding or reranking model.
 pub struct Embedder {
     model: Arc<Model>,
     pooling: Pooling,
     /// How much of each of the model's LoRA adapters is added.
     scales: Scales,
+    /// The threads, batches and devices that were asked for.
+    config: SessionConfig,
     runs: Runs,
 }
 
 /// What an embedder runs the model with.
 enum Runs {
     Encoder(Box<Runner>),
-    Decoder(Box<Session>),
+    /// None only after another one could not be made.
+    Decoder(Option<Box<Session>>),
 }
 
 impl Embedder {
@@ -101,7 +106,7 @@ impl Embedder {
     }
 
     /// Like [`with_pooling`](Self::with_pooling), with what `config` says of
-    /// threads and batches. The size of the context is that of the model.
+    /// threads, batches and devices. The size of the context is that of the model.
     pub fn with_config(
         model: Arc<Model>,
         config: &SessionConfig,
@@ -127,11 +132,16 @@ impl Embedder {
         }
         model.gguf().read_ahead();
         let runs = match model.is_encoder() {
-            true => Runs::Encoder(Box::new(Runner::new(config.threads)?)),
-            false => Runs::Decoder(Box::new(session(&model, config, 1)?)),
+            true => {
+                let mut runner = Runner::new(config.threads)?;
+                runner.run_on(&model, &config.device)?;
+                Runs::Encoder(Box::new(runner))
+            }
+            false => Runs::Decoder(Some(Box::new(session(&model, config, 1)?))),
         };
         Ok(Embedder {
             scales: Arc::clone(model.adapters().scales()),
+            config: config.clone(),
             model,
             pooling,
             runs,
@@ -141,6 +151,26 @@ impl Embedder {
     /// The model this runs.
     pub fn model(&self) -> &Arc<Model> {
         &self.model
+    }
+
+    /// The layers that run on GPUs: the name of each, and its layers. Empty when the
+    /// CPU runs all.
+    pub fn places(&self) -> Vec<(String, Range<usize>)> {
+        match &self.runs {
+            Runs::Encoder(runner) => {
+                let card = runner.card().into_iter();
+                let layers = 0..self.model.config().n_layer;
+                card.map(|info| (info.name.clone(), layers.clone()))
+                    .collect()
+            }
+            Runs::Decoder(session) => session.as_ref().map_or(Vec::new(), |s| s.places()),
+        }
+    }
+
+    /// The share of the model's layers that run on GPUs.
+    pub fn on_gpus(&self) -> f64 {
+        let placed: usize = self.places().iter().map(|(_, layers)| layers.len()).sum();
+        placed as f64 / self.model.config().n_layer.max(1) as f64
     }
 
     /// How the output is pooled.
@@ -207,7 +237,20 @@ impl Embedder {
         self.embed_input(Input::Tokens(tokens))
     }
 
-    /// The same for rows that take the place of token embeddings, too.
+    /// What [`embed`](Self::embed) gives for each of several inputs. An encoder on a
+    /// graphics card reads many of them at once, which takes little longer there than
+    /// one.
+    pub fn embed_all(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        if let Runs::Encoder(runner) = &mut self.runs {
+            let inputs: Vec<Input<'_>> =
+                inputs.iter().map(|tokens| Input::Tokens(tokens)).collect();
+            return runner.embed(&self.model, &self.scales, &inputs, self.pooling);
+        }
+        inputs.iter().map(|tokens| self.embed(tokens)).collect()
+    }
+
+    /// What [`embed`](Self::embed) gives for rows that take the place of token
+    /// embeddings, too.
     pub fn embed_input(&mut self, input: Input<'_>) -> Result<Vec<f32>> {
         let config = self.model.config();
         let count = input.positions(config.n_embd)?;
@@ -216,16 +259,20 @@ impl Embedder {
         }
         let session = match &mut self.runs {
             Runs::Encoder(runner) => {
-                return runner.embed(&self.model, &self.scales, input, self.pooling);
+                let mut made = runner.embed(&self.model, &self.scales, &[input], self.pooling)?;
+                return Ok(made.pop().expect("one for each input"));
             }
             Runs::Decoder(session) => session,
         };
-        if !config.causal && count > session.batch() {
+        let fits = |session: &Box<Session>| config.causal || count <= session.batch();
+        if !session.as_ref().is_some_and(fits) {
             // Such a model reads its whole input in one batch, so there must
-            // be room for that.
-            let (threads, batch) = (session.batch_threads(), count);
-            **session = session_for_batch(&self.model, threads, batch)?;
+            // be room for that. What the last session has on a card goes first.
+            *session = None;
+            let larger = session_for_batch(&self.model, &self.config, count)?;
+            *session = Some(Box::new(larger));
         }
+        let session = session.as_mut().expect("there is one by now");
         session.clear();
         let tokens = match input {
             Input::Tokens(tokens) => tokens,
@@ -293,24 +340,34 @@ fn session(model: &Arc<Model>, config: &SessionConfig, batch: usize) -> Result<S
             };
             Session::unchecked(Arc::clone(model), config)
         }
-        false => session_for_batch(model, config.batch_threads, batch),
+        false => session_for_batch(model, config, batch),
     }
 }
 
 /// A session for a model that reads its input at once, with room for at
-/// least `batch` tokens. Its cache keeps what it computes exactly: nothing
-/// of it outlives the input.
-fn session_for_batch(model: &Arc<Model>, threads: usize, batch: usize) -> Result<Session> {
+/// least `batch` tokens, on the threads and devices of `config`.
+fn session_for_batch(model: &Arc<Model>, config: &SessionConfig, batch: usize) -> Result<Session> {
     /// Tokens there is room for at first.
     const FIRST: usize = 512;
     let n_ctx = model.config().n_ctx_train;
     let config = SessionConfig {
         n_ctx,
-        threads,
-        batch_threads: threads,
         batch: batch.next_power_of_two().clamp(FIRST.min(n_ctx), n_ctx),
+        cache: CacheType::F16,
+        ..config.clone()
+    };
+    if !matches!(config.device, DeviceChoice::Cpu) {
+        let session = Session::unchecked(Arc::clone(model), config.clone())?;
+        if !session.places().is_empty() {
+            return Ok(session);
+        }
+    }
+    // The CPU's cache keeps what it computes exactly: nothing of it outlives the
+    // input.
+    let config = SessionConfig {
+        device: DeviceChoice::Cpu,
         cache: CacheType::F32,
-        ..Default::default()
+        ..config
     };
     Session::unchecked(Arc::clone(model), config)
 }

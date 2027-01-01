@@ -22,6 +22,7 @@ pub mod speak;
 pub mod uninstall;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -566,9 +567,13 @@ pub fn thread_counts(session: &smallm::Session) -> String {
 /// Where a session runs, for status lines: "all 16 layers on NVIDIA GeForce
 /// RTX 3060", or `None` for the CPU.
 pub fn places(session: &Session) -> Option<String> {
-    let count = session.model().config().n_layer;
-    let places = session.places();
-    let place = |(name, layers): &(String, std::ops::Range<usize>)| match layers.len() {
+    placed(session.model(), &session.places())
+}
+
+/// The same for the `places` of the layers of a model.
+pub fn placed(model: &Model, places: &[(String, Range<usize>)]) -> Option<String> {
+    let count = model.config().n_layer;
+    let place = |(name, layers): &(String, Range<usize>)| match layers.len() {
         all if all == count => format!("all {count} layers on {name}"),
         some => format!("{some} of {count} layers on {name}"),
     };
@@ -578,7 +583,7 @@ pub fn places(session: &Session) -> Option<String> {
 
 /// Reads `--device`. A model that is to be checked runs on the CPU, since only
 /// what is in the computer's own memory can be.
-fn device_option(args: &Args) -> Result<DeviceChoice, String> {
+pub fn device_option(args: &Args) -> Result<DeviceChoice, String> {
     let is_checked = args.has("check-weights");
     match devices_named("device", args.get("device").unwrap_or("auto"))? {
         DeviceChoice::Auto if is_checked => Ok(DeviceChoice::Cpu),

@@ -447,10 +447,13 @@ pub fn open_model(
             threads,
             batch_threads: threads,
             steady,
-            ..Default::default()
+            ..session_config(args)?
         };
         let embedder = Embedder::with_config(model.clone(), &config, pooling)
             .map_err(|error| error.to_string())?;
+        if let Some(places) = super::placed(model, &embedder.places()) {
+            eprintln!("{places}");
+        }
         match pooling {
             Pooling::Rank => eprintln!("a reranking model, served at /v1/rerank"),
             _ => eprintln!("an embedding model, served at /v1/embeddings"),

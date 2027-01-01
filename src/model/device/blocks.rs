@@ -1,4 +1,4 @@
-//! The blocks of an encoder of images or sounds on a GPU.
+//! The blocks of an encoder of images, sounds or texts on a GPU.
 //!
 //! They are the blocks of a language model that reads both ways, so the
 //! programs of `record.rs` run them. A few things differ:
@@ -15,13 +15,13 @@
 //!   no program keeps a slow device for long.
 //!
 //! The CPU does what comes before the first block and after the last one
-//! (`media/vit.rs`), but for large products (`maps.rs`).
+//! (`media/vit.rs`, `model/encoder/card.rs`), but for large products (`maps.rs`).
 
 use std::ops::Range;
 
 use super::bind::bind_norm;
 use super::cache::{DeviceCache, lock};
-use super::ends::EndWeights;
+use super::ends::{DeviceEnd, EndWeights};
 use super::fresh;
 use super::load::{Loaded, Loader};
 use super::maps::{Opened, able};
@@ -61,6 +61,11 @@ pub(crate) struct BlocksShape {
     pub value_norm: bool,
     /// What the scores of attention are multiplied by.
     pub score_scale: f32,
+    /// The steepest bias by distance on those scores (ALiBi). Zero for none.
+    pub alibi: f32,
+    /// Whether what a norm makes takes the place of the rows, so that the output of
+    /// the half that reads it joins that.
+    pub norms_stay: bool,
     pub activation: Activation,
 }
 
@@ -75,8 +80,8 @@ pub(crate) enum Scaled<'a> {
 
 /// The weights of a block.
 pub(crate) struct BlockWeights<'a> {
-    /// The norms before attention and before the network.
-    pub norms: [&'a Norm; 2],
+    /// The norms before attention and before the network, if there are any.
+    pub norms: [Option<&'a Norm>; 2],
     pub q: &'a Linear,
     pub k: &'a Linear,
     pub v: &'a Linear,
@@ -175,7 +180,100 @@ fn row_bytes(rows: usize, width: usize, n_ff: usize, made: usize) -> u64 {
     (4 * rows * (10 * width + 3 * n_ff + 2 * made)) as u64
 }
 
+/// The blocks of an encoder and the ends after some of them as a device takes them,
+/// before they are loaded there.
+struct Bound {
+    config: Config,
+    /// How many numbers of a head turn.
+    turning: usize,
+    loader: Loader,
+    layers: Vec<DeviceLayer>,
+    ends: Vec<DeviceEnd>,
+    /// The width of the rows, and that of the widest network of a block.
+    width: usize,
+    n_ff: usize,
+    /// How many numbers the ends make of each row that they read.
+    made: usize,
+}
+
+impl Bound {
+    fn new(
+        file: &Gguf,
+        shape: &BlocksShape,
+        (blocks, ends): (&[BlockWeights<'_>], &[EndWeights<'_>]),
+        (turns, windowed): (&Turns, &[bool]),
+    ) -> Bound {
+        let mut spec = LayerSpec::plain(shape.heads, shape.kv_heads, shape.head_dim);
+        spec.rope_dims = turns.count(shape.head_dim);
+        spec.attention_scale = shape.score_scale;
+        let mut config = Config::plain(
+            file,
+            "clip",
+            0,
+            0,
+            shape.width,
+            vec![spec.clone(); blocks.len()],
+        );
+        config.causal = false;
+        config.layer_norm = shape.layer_norm;
+        config.norm_eps = shape.eps;
+        config.value_norm = shape.value_norm;
+        config.alibi = shape.alibi;
+        config.norm_residual = shape.norms_stay.then_some(1.0);
+        config.activation = shape.activation;
+        if *turns == Turns::Neighbors {
+            config.rope = Rope::Pairs;
+        }
+        let mut loader = Loader::default();
+        let order = turns.order(shape.head_dim);
+        let layers = blocks.iter().zip(windowed).map(|(weights, windowed)| {
+            let layer = bind_block(&mut loader, &spec, weights, order.as_deref());
+            DeviceLayer {
+                windowed: *windowed,
+                ..layer
+            }
+        });
+        Bound {
+            layers: layers.collect(),
+            turning: spec.rope_dims,
+            ends: ends.iter().map(|end| end.bind(&mut loader)).collect(),
+            width: shape.width,
+            n_ff: blocks.iter().map(|w| w.up.rows).max().unwrap_or(0),
+            made: ends.iter().map(EndWeights::made).sum(),
+            config,
+            loader,
+        }
+    }
+
+    /// Whether a device has room for it, for `rows` rows at once and for `spare` bytes
+    /// more.
+    fn fits(&self, info: &DeviceInfo, rows: usize, spare: u64) -> bool {
+        let weights = self.loader.total(BLOCK, info.backend == "Metal");
+        let rows = row_bytes(rows, self.width, self.n_ff, self.made);
+        weights + rows + spare <= budget(info)
+    }
+}
+
 impl DeviceBlocks {
+    /// Whether a device of `choice` has room for such blocks, for `rows` rows at once
+    /// and for `spare` bytes more. `None` where there is none that runs encoders.
+    /// Whether one has matrix units is not known before it is opened.
+    pub fn have_room(
+        file: &Gguf,
+        (choice, spare): (&DeviceChoice, u64),
+        shape: &BlocksShape,
+        blocks: &[BlockWeights<'_>],
+        (turns, windowed): (&Turns, &[bool]),
+        rows: usize,
+    ) -> Option<bool> {
+        let devices = able(choice);
+        if devices.is_empty() {
+            return None;
+        }
+        let bound = Bound::new(file, shape, (blocks, &[]), (turns, windowed));
+        Some(devices.iter().any(|info| bound.fits(info, rows, spare)))
+    }
+
     /// Loads the blocks and the ends after some of them onto a device of `choice`
     /// that has matrix units and room for them, for images of `rows` rows, and for
     /// `spare` bytes more. `None` where there is none. All ends have to be ones that
@@ -193,49 +291,13 @@ impl DeviceBlocks {
         if devices.is_empty() {
             return Ok(None);
         }
-        let mut spec = LayerSpec::plain(shape.heads, shape.kv_heads, shape.head_dim);
-        spec.rope_dims = turns.count(shape.head_dim);
-        spec.attention_scale = shape.score_scale;
-        let mut config = Config::plain(
-            file,
-            "clip",
-            0,
-            0,
-            shape.width,
-            vec![spec.clone(); blocks.len()],
-        );
-        config.causal = false;
-        config.layer_norm = shape.layer_norm;
-        config.norm_eps = shape.eps;
-        config.value_norm = shape.value_norm;
-        config.activation = shape.activation;
-        if turns == Turns::Neighbors {
-            config.rope = Rope::Pairs;
-        }
-        let mut loader = Loader::default();
-        let order = turns.order(shape.head_dim);
-        let layers = blocks.iter().zip(&windowed).map(|(weights, windowed)| {
-            let layer = bind_block(&mut loader, &spec, weights, order.as_deref());
-            DeviceLayer {
-                windowed: *windowed,
-                ..layer
-            }
-        });
-        let layers: Vec<DeviceLayer> = layers.collect();
-        let n_ff = blocks.iter().map(|w| w.up.rows).max().unwrap_or(0);
-        let made = ends.iter().map(EndWeights::made).sum();
-        let count = ends.len();
-        let ends = ends.iter().map(|end| end.bind(&mut loader)).collect();
-
+        let bound = Bound::new(file, shape, (blocks, ends), (&turns, &windowed));
         let rows = rows.next_multiple_of(ROWS);
-        let fits = |info: &DeviceInfo| {
-            let weights = loader.total(BLOCK, info.backend == "Metal");
-            weights + row_bytes(rows, shape.width, n_ff, made) + spare <= budget(info)
-        };
+        let fits = |info: &&DeviceInfo| bound.fits(info, rows, *spare);
         // Whether a device has matrix units is known once it is open. An image is
         // many rows, and the ends only have shaders for those units.
         let mut found = None;
-        for info in devices.iter().filter(|info| fits(info)) {
+        for info in devices.iter().filter(fits) {
             let device = opened.device(info)?;
             if lock(&device).multiplies_matrices() {
                 found = Some((device, info));
@@ -246,8 +308,8 @@ impl DeviceBlocks {
             return Ok(None);
         };
         let map = file.mapping();
-        let turning = spec.rope_dims;
-        let parts = (config, loader, layers, ends);
+        let (turning, n_ff, made) = (bound.turning, bound.n_ff, bound.made);
+        let parts = (bound.config, bound.loader, bound.layers, bound.ends);
         let runner = Runner::of_blocks(device, map, parts, rows, turning)?;
         // What was read of the file to copy it is not needed here any more.
         map.forget();
@@ -257,7 +319,7 @@ impl DeviceBlocks {
             turns,
             windowed,
             n_ff,
-            ends: count,
+            ends: ends.len(),
             made,
             spare: *spare,
             failed: false,
@@ -444,7 +506,7 @@ fn bind_block(
         index: 0,
         spec: spec.clone(),
         rope_kind: 0,
-        attn_norm: Some(bind_norm(loader, w.norms[0])),
+        attn_norm: w.norms[0].map(|norm| bind_norm(loader, norm)),
         mixer: DeviceMixer::Attention(DeviceAttention {
             q,
             kv: Some((k, Some(v))),
@@ -456,7 +518,7 @@ fn bind_block(
         }),
         beside: None,
         attn_after: after(loader, w.after[0]),
-        ffn_norm: Some(bind_norm(loader, w.norms[1])),
+        ffn_norm: w.norms[1].map(|norm| bind_norm(loader, norm)),
         ffn: Some(DeviceFfn::Dense(DeviceDense {
             gate: w.gate.map(|gate| loader.matrix(gate)),
             up: loader.matrix(w.up),

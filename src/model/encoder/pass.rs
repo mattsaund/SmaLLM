@@ -51,7 +51,7 @@ pub(in crate::model) fn read(
         },
         slots: Slots::new(engine.pool.threads()),
     };
-    let mut x = pass.embeddings(input, n);
+    let mut x = embeddings(engine, pass.acts, config, encoder, input, n);
     // What a half of a block reads or puts out.
     let mut h = vec![0.0; n * d];
     let (kernels, pool) = (engine.kernels, engine.pool);
@@ -157,19 +157,28 @@ impl Slots {
     }
 }
 
-impl Pass<'_> {
-    /// The input of the first block: token, type and position embeddings,
-    /// normalized where the model does that, and `n` rows of them.
-    fn embeddings(&mut self, input: Input<'_>, n: usize) -> Vec<f32> {
-        let (encoder, engine, d) = (self.encoder, self.engine, self.config.n_embd);
-        let map = engine.map;
-        let width = match &encoder.projection {
-            Some(projection) => projection.matrix.cols,
-            None => d,
-        };
-        let mut x = vec![0.0f32; n * width];
+/// The input of the first block: token, type and position embeddings,
+/// normalized where the model does that, and `n` rows of them.
+pub(super) fn embeddings(
+    engine: &Engine<'_>,
+    acts: &mut ActScratch,
+    config: &Config,
+    encoder: &Encoder,
+    input: Input<'_>,
+    n: usize,
+) -> Vec<f32> {
+    let (map, d) = (engine.map, config.n_embd);
+    let width = match &encoder.projection {
+        Some(projection) => projection.matrix.cols,
+        None => d,
+    };
+    let mut x = vec![0.0f32; n * width];
+    let rows = SharedOutput(x.as_mut_ptr());
+    engine.pool.ranges(n, 64, &|positions| {
         let mut row = vec![0.0f32; d];
-        for (position, out) in x.chunks_exact_mut(width).enumerate() {
+        for position in positions {
+            // SAFETY: each position's row, inside `x`, goes to one thread.
+            let out = unsafe { rows.slice(position * width, width) };
             match input {
                 Input::Tokens(tokens) => {
                     let token = tokens[position] as usize;
@@ -191,24 +200,26 @@ impl Pass<'_> {
                 add(out, &row);
             }
         }
-        if let Some(norm) = &encoder.embd_norm {
-            let mut out = vec![0.0; x.len()];
-            let (kernels, pool) = (engine.kernels, engine.pool);
-            match width == d {
-                true => normalize_rows(kernels, pool, self.config, &x, norm, &mut out),
-                false => normalize_all(engine, self.config, &x, norm, width, &mut out),
-            }
-            x = out;
+    });
+    if let Some(norm) = &encoder.embd_norm {
+        let mut out = vec![0.0; x.len()];
+        let (kernels, pool) = (engine.kernels, engine.pool);
+        match width == d {
+            true => normalize_rows(kernels, pool, config, &x, norm, &mut out),
+            false => normalize_all(engine, config, &x, norm, width, &mut out),
         }
-        if let Some(projection) = &encoder.projection {
-            let mut out = vec![0.0; n * d];
-            let mut targets = [Target::new(projection, &mut out)];
-            engine.multiply(self.acts, &x, width, &mut targets);
-            x = out;
-        }
-        x
+        x = out;
     }
+    if let Some(projection) = &encoder.projection {
+        let mut out = vec![0.0; n * d];
+        let mut targets = [Target::new(projection, &mut out)];
+        engine.multiply(acts, &x, width, &mut targets);
+        x = out;
+    }
+    x
+}
 
+impl Pass<'_> {
     /// The attention of block `index`. Reads `x`, or `h` without it, and
     /// leaves what it puts out in `h`.
     fn attention(&mut self, index: usize, layer: &EncoderLayer, x: Option<&[f32]>, h: &mut [f32]) {
@@ -294,7 +305,7 @@ impl Pass<'_> {
             slot.scores.resize(tokens.len() * n, 0.0);
             kernels.dot_rows(&slot.queries, &slot.keys, head_dim, &mut slot.scores, n);
             for (token, scores) in tokens.clone().zip(slot.scores.chunks_exact_mut(n)) {
-                if let Places::Sloped(slopes) = &encoder.places {
+                if let Places::Sloped { slopes, .. } = &encoder.places {
                     take_slope(scores, 0, token, slopes[head]);
                 }
                 if let Some(distances) = distances {
@@ -460,7 +471,7 @@ fn normalize_all(
 }
 
 /// `(cos, sin)` of each rotated pair of a head, for positions `0..n`.
-fn rotary_angles(dims: usize, base: f32, scale: f32, n: usize) -> Vec<f32> {
+pub(super) fn rotary_angles(dims: usize, base: f32, scale: f32, n: usize) -> Vec<f32> {
     let mut table = Vec::with_capacity(n * dims);
     for position in 0..n {
         for i in 0..dims / 2 {

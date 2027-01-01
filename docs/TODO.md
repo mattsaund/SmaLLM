@@ -211,7 +211,10 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] Attention by distance on Vulkan (BLOOM, Jais, Refact).
 - [ ] The same on Metal (`Feature::Alibi`), Baichuan 13B tried, and MPT, whose norms of queries and keys keep it on
       the CPU.
-- [ ] Encoders: BERT and its relatives, Jina's, and T5.
+- [x] Text encoders on Vulkan: BERT and its relatives, nomic's and Jina's, with many texts in a batch.
+- [ ] Those of T5, with experts (nomic-bert-moe) and with norms of queries and keys (some of Jina's), and all of them
+      on Metal. Many texts in a batch for decoders that make embeddings, such as Qwen3-Embedding. A device for the
+      embedders of the C API and of Python, which are on the CPU.
 - [x] Control vectors on Vulkan.
 - [ ] LoRA adapters on GPUs, and control vectors on Metal (`Feature::Steering`).
 - [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant, prediction blocks), and the hidden states that they read of a

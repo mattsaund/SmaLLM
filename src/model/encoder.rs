@@ -29,7 +29,11 @@
 //! over the positions around in front of their networks. Its synthesizer has
 //! more of them, and the heads of some decision models have blocks like them
 //! (`encoder/stack.rs`).
+//!
+//! A graphics card can run the blocks of BERT, nomic-bert and Jina's models, for
+//! many texts at once (`encoder/card.rs`).
 
+mod card;
 mod pass;
 mod stack;
 #[cfg(test)]
@@ -37,13 +41,14 @@ mod tests;
 
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, TensorInfo};
+use crate::gpu::{DeviceChoice, DeviceInfo};
 use crate::kernels::{self, Kernels};
 use crate::threads::{ThreadPool, default_batch_threads};
 
 use super::config::{Activation, Config, Gating, LayerSpec, MAX_RUNS, Rope, Routing};
 use super::distance::{Distances, slopes};
 use super::embed::Pooling;
-use super::forward::read_row;
+use super::forward::{normalize_rows, read_row};
 use super::matmul::{ActScratch, Engine, Target};
 use super::session::Input;
 use super::weights::{
@@ -51,6 +56,8 @@ use super::weights::{
     whole,
 };
 use super::{Model, SPEECH};
+pub(super) use card::Card;
+use pass::embeddings;
 pub(super) use pass::{activate, convolve, read};
 pub(crate) use stack::{Stack, StackShape};
 
@@ -87,8 +94,9 @@ enum Places {
         scale: f32,
         rope: Rope,
     },
-    /// Scores fall with the distance, by a slope per head (ALiBi).
-    Sloped(Vec<f32>),
+    /// Scores fall with the distance, by a slope per head (ALiBi), of which
+    /// `steepest` gives the others.
+    Sloped { slopes: Vec<f32>, steepest: f32 },
     /// Scores move by what each block learned for the distance (T5).
     Distances,
     /// Not at all (the heads of decision models).
@@ -381,7 +389,10 @@ impl Encoder {
                     .rows();
                 Places::Learned(matrix(file, "position_embd.weight", rows, width)?)
             }
-            "jina-bert-v2" => Places::Sloped(slopes(n_head, 8.0)),
+            "jina-bert-v2" => Places::Sloped {
+                slopes: slopes(n_head, 8.0),
+                steepest: 8.0,
+            },
             _ => rotation(file, arch, sizes.head_dim)?,
         };
         let token_type = match file.tensor("token_types.weight") {
@@ -765,12 +776,13 @@ impl Head {
     }
 }
 
-/// Runs an encoder model. Holds a thread pool and nothing else between
-/// calls. One input is read at a time.
+/// Runs an encoder model. Holds a thread pool between calls, and the blocks that
+/// run on a graphics card.
 pub(super) struct Runner {
     kernels: &'static Kernels,
     pool: ThreadPool,
     acts: ActScratch,
+    card: Option<Card>,
 }
 
 impl Runner {
@@ -790,20 +802,37 @@ impl Runner {
             kernels: kernels::best(),
             pool: ThreadPool::new(threads),
             acts: ActScratch::default(),
+            card: None,
         })
     }
 
-    /// What `model`, an encoder with adapters of these `scales`, makes of
-    /// `input`, pooled as `pooling` says.
+    /// Has a graphics card of `choice` run the blocks of `model` from now on, if one
+    /// can. The CPU does otherwise.
+    pub fn run_on(&mut self, model: &Model, choice: &DeviceChoice) -> Result<()> {
+        self.card = Card::open(model, choice)?;
+        Ok(())
+    }
+
+    /// The graphics card that runs the blocks, if one does.
+    pub fn card(&self) -> Option<&DeviceInfo> {
+        let card = self.card.as_ref().filter(|card| !card.has_failed());
+        card.map(Card::info)
+    }
+
+    /// What `model`, an encoder with adapters of these `scales`, makes of each of
+    /// the `inputs`, pooled as `pooling` says.
     pub fn embed(
         &mut self,
         model: &Model,
         scales: &[f32],
-        input: Input<'_>,
+        inputs: &[Input<'_>],
         pooling: Pooling,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Vec<Vec<f32>>> {
         let (config, encoder) = (model.config(), model.encoder().expect("an encoder"));
-        encoder.check(config, input)?;
+        for input in inputs {
+            encoder.check(config, *input)?;
+        }
+        let d = config.n_embd;
         let engine = Engine {
             kernels: self.kernels,
             pool: &self.pool,
@@ -812,8 +841,35 @@ impl Runner {
             scales,
             tiles: true,
         };
-        let x = read(&engine, &mut self.acts, config, encoder, input);
-        let head = &encoder.head;
-        Ok(head.pool(&engine, &mut self.acts, &x, config.n_embd, pooling))
+        let acts = &mut self.acts;
+        let lens = inputs.iter().map(|input| input.positions(d));
+        let lens = lens.collect::<Result<Vec<usize>>>()?;
+        let mut made = Vec::with_capacity(inputs.len());
+        while made.len() < inputs.len() {
+            let first = made.len();
+            // The next texts side by side on the card, or one on the CPU.
+            if let Some(card) = self.card.as_mut().filter(|card| !card.has_failed()) {
+                let next = first..first + Card::at_once(lens[first..].iter().copied());
+                let mut x = Vec::with_capacity(d * lens[next.clone()].iter().sum::<usize>());
+                for (input, len) in inputs[next.clone()].iter().zip(&lens[next.clone()]) {
+                    x.extend(embeddings(&engine, acts, config, encoder, *input, *len));
+                }
+                if let Some(x) = card.run((config, encoder), x, &lens[next.clone()]) {
+                    let mut out = vec![0.0; x.len()];
+                    let last = &encoder.layers[encoder.layers.len() - 1].ffn_norm;
+                    normalize_rows(self.kernels, &self.pool, config, &x, last, &mut out);
+                    let mut rest = &out[..];
+                    for len in &lens[next] {
+                        let (text, others) = rest.split_at(len * d);
+                        made.push(encoder.head.pool(&engine, acts, text, d, pooling));
+                        rest = others;
+                    }
+                    continue;
+                }
+            }
+            let x = read(&engine, acts, config, encoder, inputs[first]);
+            made.push(encoder.head.pool(&engine, acts, &x, d, pooling));
+        }
+        Ok(made)
     }
 }

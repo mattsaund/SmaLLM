@@ -8,19 +8,26 @@
 use std::io::BufRead;
 use std::sync::Arc;
 
-use smallm::Model;
 use smallm::gguf::Gguf;
+use smallm::gpu::DeviceChoice;
 use smallm::model::{Embedder, Pooling, Vocoder, normalize};
+use smallm::{Model, SessionConfig};
 
-use super::{LORA, load_model};
+use super::{LORA, device_option, load_model};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::models;
 
-const SPECS: [Spec; 4] = [
+const SPECS: [Spec; 5] = [
     value(
         "threads",
         Some('t'),
         "Threads to compute with (default: every physical core)",
+    ),
+    value(
+        "device",
+        None,
+        "Where to run: cpu, auto, or a GPU by its number in 'smallm devices'. auto takes a \
+         graphics card if the model runs on one and there is much to read (default: auto)",
     ),
     POOLING,
     switch(
@@ -77,8 +84,13 @@ pub fn rerank_help() -> String {
     )
 }
 
-/// Loads a model and makes its embedder.
-fn embedder(args: &Args, usage: &str) -> Result<Embedder, String> {
+/// The work from which on a graphics card saves time, in products of a weight and a number. A
+/// program with a card has its first result about half a second later than one without. The
+/// processor of a desktop computer does up to twice this much meanwhile.
+const CARD_FROM: u64 = 1 << 37;
+
+/// Loads the model that is named, and says how its output becomes one vector.
+fn load(args: &Args, usage: &str) -> Result<(Arc<Model>, Pooling), String> {
     let name = args
         .positional(0)
         .ok_or(format!("which model? Usage: {usage}"))?;
@@ -88,15 +100,44 @@ fn embedder(args: &Args, usage: &str) -> Result<Embedder, String> {
             "{name} generates text: use 'smallm run'. To make embeddings with it, choose a --pooling"
         ));
     };
+    Ok((Arc::clone(&loaded.model), pooling))
+}
+
+/// Makes the embedder of a model that is to read `bytes` bytes of text.
+fn embedder(
+    args: &Args,
+    (model, pooling): (Arc<Model>, Pooling),
+    bytes: usize,
+) -> Result<Embedder, String> {
     let threads = args.count("threads")?.unwrap_or(0);
-    Embedder::with_pooling(Arc::clone(&loaded.model), threads, pooling)
-        .map_err(|error| error.to_string())
+    // A token has about four bytes, and meets every weight once.
+    let work = (bytes as u64 / 4).saturating_mul(model.n_params());
+    let device = match device_option(args)? {
+        DeviceChoice::Auto if work < CARD_FROM => DeviceChoice::Cpu,
+        device => device,
+    };
+    let config = SessionConfig {
+        threads,
+        batch_threads: threads,
+        device,
+        ..Default::default()
+    };
+    Embedder::with_config(model, &config, pooling).map_err(|error| error.to_string())
+}
+
+/// How many texts `embedder` gets at once. A graphics card reads many together, and the
+/// results for those come together as well. The CPU gives each as soon as it is there.
+fn at_once(embedder: &Embedder) -> usize {
+    match embedder.places().is_empty() {
+        true => 1,
+        false => 256,
+    }
 }
 
 pub fn embed(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &SPECS)?;
-    let mut embedder = match embedder(&args, "smallm embed <model> [text...]") {
-        Ok(embedder) => embedder,
+    let (model, pooling) = match load(&args, "smallm embed <model> [text...]") {
+        Ok(loaded) => loaded,
         // It is refused as a model, if it is a vocoder.
         Err(error) => {
             let mut vocoder = vocoder(&args)?.ok_or(error)?;
@@ -108,28 +149,35 @@ pub fn embed(raw: impl Iterator<Item = String>) -> Result<(), String> {
             return Ok(());
         }
     };
-    if embedder.pooling() == Pooling::Rank {
+    if pooling == Pooling::Rank {
         return Err("this is a reranking model: use 'smallm rerank'".into());
     }
-    if embedder.model().is_speech() && !args.has("ids") {
+    if model.is_speech() && !args.has("ids") {
         return Err(
             "this is the encoder of a speech model, which reads phonemes: \
                     give their token ids with --ids"
                 .into(),
         );
     }
-    for text in texts(&args)? {
-        let tokens = match args.has("ids") {
-            true => ids(&text)?,
-            false => embedder.tokens(&text),
-        };
-        let mut vector = embedder.embed(&tokens).map_err(|error| error.to_string())?;
-        if embedder.pooling() == Pooling::Each {
-            println!("{}", rows(&vector, vector.len() / tokens.len()));
-            continue;
+    let texts = texts(&args)?;
+    let bytes = texts.iter().map(String::len).sum();
+    let mut embedder = embedder(&args, (model, pooling), bytes)?;
+    for texts in texts.chunks(at_once(&embedder)) {
+        let tokens = texts.iter().map(|text| match args.has("ids") {
+            true => ids(text),
+            false => Ok(embedder.tokens(text)),
+        });
+        let tokens: Vec<Vec<u32>> = tokens.collect::<Result<_, _>>()?;
+        let vectors = embedder.embed_all(&tokens);
+        let vectors = vectors.map_err(|error| error.to_string())?;
+        for (tokens, mut vector) in tokens.iter().zip(vectors) {
+            if pooling == Pooling::Each {
+                println!("{}", rows(&vector, vector.len() / tokens.len()));
+                continue;
+            }
+            normalize(&mut vector);
+            println!("{}", array(&vector));
         }
-        normalize(&mut vector);
-        println!("{}", array(&vector));
     }
     Ok(())
 }
@@ -181,8 +229,8 @@ fn rows(numbers: &[f32], width: usize) -> String {
 pub fn rerank(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let args = Args::parse(raw, &SPECS)?;
     let usage = "smallm rerank <model> <query> <document>...";
-    let mut embedder = embedder(&args, usage)?;
-    if embedder.pooling() != Pooling::Rank {
+    let (model, pooling) = load(&args, usage)?;
+    if pooling != Pooling::Rank {
         return Err("this model makes embeddings, not scores: use 'smallm embed'".into());
     }
     let query = args
@@ -192,11 +240,17 @@ pub fn rerank(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if documents.is_empty() {
         return Err(format!("which documents? Usage: {usage}"));
     }
+    // The model reads the query again with each of them.
+    let bytes = documents.iter().map(|text| query.len() + text.len()).sum();
+    let mut embedder = embedder(&args, (model, pooling), bytes)?;
     let mut scored = Vec::with_capacity(documents.len());
-    for document in documents {
-        let tokens = embedder.pair(query, document);
-        let scores = embedder.embed(&tokens).map_err(|error| error.to_string())?;
-        scored.push((scores.first().copied().unwrap_or(0.0), document));
+    for documents in documents.chunks(at_once(&embedder)) {
+        let pairs = documents.iter().map(|text| embedder.pair(query, text));
+        let pairs: Vec<Vec<u32>> = pairs.collect();
+        let scores = embedder.embed_all(&pairs);
+        let scores = scores.map_err(|error| error.to_string())?;
+        let first = scores.iter().map(|of| of.first().copied().unwrap_or(0.0));
+        scored.extend(first.zip(documents));
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (score, document) in scored {

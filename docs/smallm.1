@@ -1121,6 +1121,9 @@ Prints the embedding of each text, one JSON array per line, scaled to length one
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to compute with (default: every physical core)
 .TP
+\fB\-\-device\fR \fIvalue\fR
+Where to run: cpu, auto, or a GPU by its number in 'smallm devices'. auto takes a graphics card if the model runs on one and there is much to read (default: auto)
+.TP
 \fB\-\-pooling\fR \fIvalue\fR
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
 .TP
@@ -1136,6 +1139,9 @@ Scores how well each document answers the query, with a reranking model, and pri
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to compute with (default: every physical core)
+.TP
+\fB\-\-device\fR \fIvalue\fR
+Where to run: cpu, auto, or a GPU by its number in 'smallm devices'. auto takes a graphics card if the model runs on one and there is much to read (default: auto)
 .TP
 \fB\-\-pooling\fR \fIvalue\fR
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)

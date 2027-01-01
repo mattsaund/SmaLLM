@@ -227,6 +227,7 @@ SmaLLM/
 │   │   ├── decide/tests.rs  its tests
 │   │   ├── encoder.rs       encoder models (BERT), and T5's encoder
 │   │   ├── encoder/pass.rs  the pass through an encoder's blocks
+│   │   ├── encoder/card.rs  the same on a graphics card, for many texts at once
 │   │   ├── encoder/stack.rs blocks of one that read rows: tiny-voca's, and heads of decision models
 │   │   ├── encoder/tests.rs its tests
 │   │   ├── distance.rs      attention scores that change with the distance

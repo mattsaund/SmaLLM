@@ -315,7 +315,8 @@ threads twice per layer, whatever the number of experts it uses.
 Embedding and reranking models put out one vector for a text instead of a
 next token: the mean of all positions, or the first or last one
 (`model/embed.rs`). Encoders (BERT, nomic-bert) read the whole text at once,
-with attention that looks both ways, through `model/encoder.rs`. Decoders
+with attention that looks both ways, through `model/encoder.rs`, and many texts
+at once on a graphics card. Decoders
 (Qwen3-Embedding) read it like a prompt, and EmbeddingGemma runs as a decoder
 whose attention looks both ways, in one batch. A reranker reads a query and a
 document together and scores the pair with a small classifier on that vector.
@@ -1270,6 +1271,14 @@ where the rows stand, the rotary tables and the tokens.
   the first image, if the card has room for them besides what the conversation
   may still grow to, and otherwise the CPU runs them. It also runs those with
   parts that have no shader (`media/vit/card.rs`).
+- **Text encoders** (BERT's relatives) run through the same programs
+  (`encoder/card.rs`). Their blocks normalize what each half adds up to, where the
+  others normalize before it. The sum of a half and the norm after it are the same as
+  a norm that begins the next half and leaves its result as the rows, so every norm
+  moves on by one place, and the CPU does the one after the last block. Up to 2,048
+  rows of several texts go to the card together, one text after the other, and each
+  row sees its own text alone. 256 short texts take an eighteenth of the time that they
+  take one by one, since a batch of a few rows leaves most of a card idle.
 - **Encoders are added up in whole floats.** What their networks put out is
   often far smaller than some of the numbers it is the sum of, and a matrix unit
   that adds in half floats loses it. Even one that adds in whole floats keeps

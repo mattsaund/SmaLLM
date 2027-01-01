@@ -249,6 +249,8 @@ impl Vit {
             eps: self.eps,
             value_norm: self.value_norm,
             score_scale: self.score_scale(),
+            alibi: 0.0,
+            norms_stay: false,
             activation,
         };
         fn after<'a>(norm: &'a Option<Norm>, gains: &'a Option<Vec<f32>>) -> Option<Scaled<'a>> {
@@ -264,7 +266,7 @@ impl Vit {
             };
             let extras = &block.extras;
             Some(BlockWeights {
-                norms: [&block.norm1, &block.norm2],
+                norms: [Some(&block.norm1), Some(&block.norm2)],
                 q: &block.q,
                 k: &block.k,
                 v: &block.v,

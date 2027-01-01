@@ -228,20 +228,21 @@ impl Server {
         if embedder.pooling() == Pooling::Rank {
             return refuse(out, 400, "this is a reranking model");
         }
-        let mut vectors = Vec::with_capacity(texts.len());
-        let mut used = 0;
-        for text in texts {
-            let mut tokens = embedder.tokens(text);
+        let mut read: Vec<Vec<u32>> = texts.iter().map(|text| embedder.tokens(text)).collect();
+        for tokens in &mut read {
             if cuts {
-                embedder.cut(&mut tokens);
+                embedder.cut(tokens);
             } else if tokens.len() > embedder.max_tokens() {
                 return refuse(out, 400, "the input length exceeds the context length");
             }
-            used += tokens.len();
-            let mut vector = match embedder.embed(&tokens) {
-                Ok(vector) => vector,
-                Err(error) => return refuse(out, 400, &error.to_string()),
-            };
+        }
+        let used: usize = read.iter().map(Vec::len).sum();
+        let made = match embedder.embed_all(&read) {
+            Ok(made) => made,
+            Err(error) => return refuse(out, 400, &error.to_string()),
+        };
+        let mut vectors = Vec::with_capacity(made.len());
+        for mut vector in made {
             match dimensions.unwrap_or(0) {
                 0 => {}
                 kept if kept <= vector.len() => vector.truncate(kept),

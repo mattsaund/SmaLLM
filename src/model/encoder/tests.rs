@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use super::super::plain::{self, Plain, Small, T5Shape, VOCAB, add, relative_error};
-use super::super::{Embedder, Input, Model, Pooling};
+use super::super::{Embedder, Input, Model, Pooling, Session, SessionConfig};
 use crate::gguf::Gguf;
 use crate::gguf::testing::Builder;
+use crate::gpu::{self, DeviceChoice};
 use crate::tensor::TensorType;
 use crate::testing::Rng;
 
@@ -501,6 +502,106 @@ fn quantized_encoders_stay_close_to_a_plain_one() {
         let error = relative_error(&embed(&model, &tokens, 2), &expected);
         let what = (spec.arch, spec.gate, spec.classes);
         assert!(error < 0.1, "{what:?}: error {error}");
+    }
+}
+
+/// Several texts at once give what each of them gives alone.
+#[test]
+fn several_texts_are_read_as_each_is_alone() {
+    let texts = [9, 1, 70, 40].map(tokens);
+    for spec in specs() {
+        let model = Arc::new(Model::from_bytes(spec.build()).unwrap());
+        let mut embedder = Embedder::new(Arc::clone(&model), 2).unwrap();
+        let together = embedder.embed_all(&texts).unwrap();
+        let alone = texts.iter().map(|text| embedder.embed(text).unwrap());
+        assert_eq!(together, alone.collect::<Vec<_>>(), "{}", spec.arch);
+        assert!(embedder.embed_all(&[]).unwrap().is_empty());
+        // One that cannot be read has all of them refused.
+        assert!(embedder.embed_all(&[tokens(3), Vec::new()]).is_err());
+    }
+}
+
+/// A graphics card makes of texts what the plain encoder does, several in one batch
+/// and more than one batch of them. What its shaders do not know stays on the CPU.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_card_reads_texts_as_a_plain_encoder_does() {
+    let Some(info) = gpu::test_device(0) else {
+        return;
+    };
+    let units = gpu::open(&info).unwrap().multiplies_matrices();
+    let few = [5, 90, 1, 64, 33];
+    let many = [90, 64, 200].repeat(8);
+    let lists = [&few[..1], &few[..], &many[..]];
+    let types = [TensorType::F16, TensorType::Q8_0, TensorType::Q4_0];
+    let specs = types.into_iter().flat_map(|ty| {
+        specs().into_iter().map(move |spec| Spec {
+            ty,
+            d: 64,
+            head_dim: 16,
+            ff: 128,
+            ..spec
+        })
+    });
+    for spec in specs {
+        let known = matches!(
+            spec.arch,
+            "bert" | "nomic-bert" | "jina-bert-v2" | "jina-bert-v3"
+        );
+        let what = (spec.arch, spec.gate, spec.ty, spec.classes, spec.dense);
+        // The maps after pooling run on the CPU, with rows of 8 bits if their weights
+        // are quantized.
+        let maps = spec.classes.is_some() || spec.dense > 0;
+        let within = match maps && spec.ty != TensorType::F16 {
+            true => 0.1,
+            false => 0.01,
+        };
+        let model = Arc::new(Model::from_bytes(spec.build()).unwrap());
+        let config = SessionConfig {
+            threads: 2,
+            device: DeviceChoice::Devices(vec![info.clone()]),
+            ..Default::default()
+        };
+        let pooling = model.pooling().unwrap();
+        let embedder = Embedder::with_config(Arc::clone(&model), &config, pooling);
+        let mut embedder = embedder.unwrap();
+        let on_card = |embedder: &Embedder| embedder.on_gpus() == 1.0;
+        let runs = units && known && !spec.more_norms;
+        assert_eq!(on_card(&embedder), runs, "{what:?}");
+        let fits = |margin: u64| Session::fits_on_gpus(&model, &config, margin);
+        let room = (known && !spec.more_norms).then_some(());
+        assert_eq!(fits(0), room.map(|()| true), "{what:?}");
+        assert_eq!(fits(1 << 50), room.map(|()| false), "{what:?}");
+        if !runs {
+            assert!(embedder.places().is_empty());
+            continue;
+        }
+        let lens = few.iter().chain(&many).copied();
+        let lens: std::collections::BTreeSet<usize> = lens.collect();
+        let expected = lens
+            .iter()
+            .map(|&len| (len, spec.plain(&model, &tokens(len))));
+        let expected: std::collections::BTreeMap<usize, Vec<f64>> = expected.collect();
+        // The score of a reranker may be near zero.
+        let off = |got: &[f32], expected: &[f64]| match spec.classes {
+            None => relative_error(got, expected),
+            Some(_) => {
+                let pairs = got.iter().zip(expected);
+                let off = pairs.map(|(got, expected)| (f64::from(*got) - expected).abs());
+                off.fold(0.0, f64::max)
+            }
+        };
+        for list in lists {
+            let texts: Vec<Vec<u32>> = list.iter().map(|&len| tokens(len)).collect();
+            let got = embedder.embed_all(&texts).unwrap();
+            assert_eq!(got.len(), texts.len());
+            let errors = list.iter().zip(&got);
+            let errors = errors.map(|(len, got)| off(got, &expected[len]));
+            let most = errors.fold(0.0, f64::max);
+            println!("{what:?}, {} texts: {most:.6}", texts.len());
+            assert!(most < within, "{what:?}: error {most}");
+        }
+        assert!(on_card(&embedder), "{what:?}: it failed");
     }
 }
 

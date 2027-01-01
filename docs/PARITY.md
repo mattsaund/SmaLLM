@@ -310,7 +310,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Decision models | The same 18 kinds, with images and sounds | 18 kinds, some with videos | No |
 | Models in several files | Yes, downloaded and loaded | Yes | Yes |
 | Tokenizers | SentencePiece, BPE (71 families), WordPiece, Unigram, RWKV, PLaMo 2, Carbon's for DNA. Composes characters (NFC) for all 18 families whose own tokenizers do. Splits the text of Falcon 3 and H1, GigaChat, Laguna, Youtu, Cohere's Tiny Aya and North, Granite 3, Phi-3 and Phi-4 as in training | Same, but composes for one of those 18, and makes other tokens for the rest at some places | Same |
-| Embeddings | BERT, nomic-bert, Jina's, ModernBERT, EuroBERT, NeoBERT, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling | The same | Yes |
+| Embeddings | BERT, nomic-bert, Jina's, ModernBERT, EuroBERT, NeoBERT, EmbeddingGemma, Qwen3-Embedding, and any decoder with a chosen pooling. Encoders read many texts at once on graphics cards | The same | Yes |
 | Reranking | Yes | Yes | No |
 
 ## Generation
@@ -392,9 +392,9 @@ embeddings and reranking, reasoning output, and full-context handling.
    their work on the CPU, and synthesizers, which do all of it there. The others run
    on graphics cards through Vulkan, but not on Apple's.
 2. Models that run on the CPU, also where there is a GPU: RWKV, sparse
-   attention and text encoders, and on Apple's GPUs Gemma 3n and 4, latent
-   attention and media. Low-bit formats other than MXFP4 take more of a GPU's
-   memory than their files.
+   attention and T5's encoder, and on Apple's GPUs Gemma 3n and 4, latent
+   attention, text encoders and media. Low-bit formats other than MXFP4 take
+   more of a GPU's memory than their files.
 3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried,
    but for the Raspberry Pi 5's, which computes right but far slower than the
    board's CPU, as llama.cpp's Vulkan build does.
@@ -411,8 +411,8 @@ embeddings and reranking, reasoning output, and full-context handling.
 8. The first answer after a start on a GPU with Gemma 2 2B (3.5 seconds
    against CUDA's 3.0). Llama 3.2 1B's is level, at 1.7.
 
-The other encoders on GPUs, NPUs, splitting models across machines, and the models
-that do not run on GPUs yet are next ([TODO.md](TODO.md)).
+The rest of the encoders on GPUs, NPUs, splitting models across machines, and the
+models that do not run on GPUs yet are next ([TODO.md](TODO.md)).
 
 ## Keeping this page current
 

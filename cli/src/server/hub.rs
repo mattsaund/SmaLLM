@@ -1154,7 +1154,7 @@ impl Hub {
                         // It is in use. Its time begins afterwards.
                         (Stay::For(time), None) => time,
                     },
-                    on_gpus: server.pool.as_ref().map_or(0.0, Pool::on_gpus),
+                    on_gpus: server.on_gpus(),
                     context: server.pool.as_ref().map_or(0, Pool::n_ctx),
                 }),
                 None if loaded => return None,

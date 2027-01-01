@@ -71,6 +71,8 @@ pub struct Server {
     pub pool: Option<Pool>,
     /// The embedder of an embedding or reranking model.
     pub embedder: Option<Mutex<Embedder>>,
+    /// The share of the embedder's layers that run on GPUs.
+    embedder_on_gpus: f64,
     /// What runs a decision model.
     decider: Option<Mutex<Decider>>,
     /// What a speech model speaks with, if it does.
@@ -135,6 +137,7 @@ impl Server {
             slot_folder: None,
             pool: Some(pool),
             embedder: None,
+            embedder_on_gpus: 0.0,
             decider: None,
             speaking: None,
             listening: None,
@@ -260,6 +263,7 @@ impl Server {
     pub fn for_embedder(embedder: Embedder) -> Server {
         let model = Arc::clone(embedder.model());
         Server {
+            embedder_on_gpus: embedder.on_gpus(),
             embedder: Some(Mutex::new(embedder)),
             ..Server::without_text(model)
         }
@@ -302,6 +306,7 @@ impl Server {
             model,
             pool: None,
             embedder: None,
+            embedder_on_gpus: 0.0,
             decider: None,
             speaking: None,
             listening: None,
@@ -322,6 +327,14 @@ impl Server {
             slot_folder: None,
             next_id: AtomicU64::new(1),
             totals: Mutex::default(),
+        }
+    }
+
+    /// The share of the model's layers that run on GPUs.
+    pub(super) fn on_gpus(&self) -> f64 {
+        match &self.pool {
+            Some(pool) => pool.on_gpus(),
+            None => self.embedder_on_gpus,
         }
     }
 
@@ -358,6 +371,20 @@ impl Server {
         }
     }
 
+    /// The embeddings of the `inputs` of a request, and how many tokens they have.
+    pub(super) fn embed_inputs(
+        &self,
+        embedder: &mut Embedder,
+        inputs: &[Input],
+    ) -> smallm::Result<(Vec<Vec<f32>>, usize)> {
+        let tokens = inputs
+            .iter()
+            .map(|input| self.embedded_tokens(embedder, input));
+        let tokens = tokens.collect::<smallm::Result<Vec<Vec<u32>>>>()?;
+        let used = tokens.iter().map(Vec::len).sum();
+        Ok((embedder.embed_all(&tokens)?, used))
+    }
+
     /// Handles `/v1/embeddings` in OpenAI's shape: `{"input": text}` or a
     /// list of texts, to one embedding of length one per text. `dimensions`
     /// keeps that many of its first floats, which models made for it allow,
@@ -379,17 +406,12 @@ impl Server {
         }
         let dimensions = body.get("dimensions").and_then(Json::as_usize);
         let base64 = body.get("encoding_format").and_then(Json::as_str) == Some("base64");
-        let mut data = Vec::with_capacity(inputs.len());
-        let mut used = 0;
-        for (index, input) in inputs.iter().enumerate() {
-            let vector = self.embedded_tokens(&embedder, input).and_then(|tokens| {
-                used += tokens.len();
-                embedder.embed(&tokens)
-            });
-            let mut vector = match vector {
-                Ok(vector) => vector,
-                Err(error) => return send_error(out, 400, &error.to_string()),
-            };
+        let (vectors, used) = match self.embed_inputs(&mut embedder, &inputs) {
+            Ok(made) => made,
+            Err(error) => return send_error(out, 400, &error.to_string()),
+        };
+        let mut data = Vec::with_capacity(vectors.len());
+        for (index, mut vector) in vectors.into_iter().enumerate() {
             match dimensions {
                 Some(kept) if kept == 0 || kept > vector.len() => {
                     let message = format!("'dimensions' must be 1 to {}", vector.len());
@@ -488,16 +510,16 @@ impl Server {
         if embedder.pooling() != Pooling::Rank {
             return send_error(out, 400, "this model makes embeddings: use /v1/embeddings");
         }
-        let mut scored = Vec::with_capacity(documents.len());
-        let mut used = 0;
-        for (index, document) in documents.iter().enumerate() {
-            let tokens = embedder.pair(query, document);
-            used += tokens.len();
-            match embedder.embed(&tokens) {
-                Ok(scores) => scored.push((index, scores.first().copied().unwrap_or(0.0))),
-                Err(error) => return send_error(out, 400, &error.to_string()),
-            }
-        }
+        let pairs = documents.iter().map(|text| embedder.pair(query, text));
+        let pairs: Vec<Vec<u32>> = pairs.collect();
+        let used: usize = pairs.iter().map(Vec::len).sum();
+        let scores = match embedder.embed_all(&pairs) {
+            Ok(scores) => scores,
+            Err(error) => return send_error(out, 400, &error.to_string()),
+        };
+        let scores = scores.iter().map(|scores| scores.first().copied());
+        let mut scored: Vec<(usize, f32)> =
+            scores.map(Option::unwrap_or_default).enumerate().collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         let top = body
             .get("top_n")

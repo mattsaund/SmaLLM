@@ -245,15 +245,12 @@ impl Server {
         if embedder.pooling() == Pooling::Rank {
             return send_error(out, 400, "this is a reranking model: use /v1/rerank");
         }
-        let mut results = Vec::with_capacity(inputs.len());
-        for (index, input) in inputs.iter().enumerate() {
-            let vector = self
-                .embedded_tokens(&embedder, input)
-                .and_then(|tokens| embedder.embed(&tokens));
-            let mut vector = match vector {
-                Ok(vector) => vector,
-                Err(error) => return send_error(out, 400, &error.to_string()),
-            };
+        let vectors = match self.embed_inputs(&mut embedder, &inputs) {
+            Ok((vectors, _)) => vectors,
+            Err(error) => return send_error(out, 400, &error.to_string()),
+        };
+        let mut results = Vec::with_capacity(vectors.len());
+        for (index, mut vector) in vectors.into_iter().enumerate() {
             scale(&mut vector, norm);
             let vector = vector.iter().map(|&x| Json::Number(f64::from(x))).collect();
             results.push(Json::object([
