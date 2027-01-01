@@ -214,7 +214,9 @@ fn a_job_gets_on_within_a_prompt() {
             {
                 break None;
             }
-            std::thread::sleep(Duration::from_micros(300));
+            // Some systems sleep for ten milliseconds at least, and a fast computer
+            // has done all of it by then.
+            std::thread::yield_now();
         };
         most = most.max(sizes().into_iter().max().unwrap_or(0));
         if let Some(status) = ended {
