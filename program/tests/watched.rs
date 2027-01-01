@@ -144,7 +144,22 @@ fn a_job_gets_on_within_a_prompt() {
         return;
     };
     let model = model.to_str().unwrap();
-    let folder = Folder::new("prompt");
+    // A fast computer may be done before its work is seen here. Then it gets more to do.
+    for count in [2, 8, 32, 128] {
+        let (kills, most) = stopped_within_prompts(model, count);
+        println!("{count} requests, {kills} kills, contexts of up to {most} bytes");
+        if kills > 2 && most > 0 {
+            return;
+        }
+    }
+    panic!("it was never seen at work");
+}
+
+/// Stops a job of `count` requests whenever it has saved something, and checks that its
+/// results are those of a job that nobody stops. Returns how often it was stopped, and the
+/// size of the largest context that it left.
+fn stopped_within_prompts(model: &str, count: usize) -> (usize, usize) {
+    let folder = Folder::new(&format!("prompt-{count}"));
     let (requests, whole, broken) = (
         folder.path("requests.jsonl"),
         folder.path("whole.jsonl"),
@@ -152,10 +167,10 @@ fn a_job_gets_on_within_a_prompt() {
     );
     let story = "Once upon a time, there was a little girl named Lily. She had a red ball. ";
     let mut lines = String::new();
-    for number in 0..2 {
+    for number in 0..count {
         let prompt = format!("Story {number}. {}", story.repeat(9));
         // On a slow computer each token takes a run of its own.
-        let sampling = format!("\"max_tokens\":12,\"temperature\":{number}");
+        let sampling = format!("\"max_tokens\":12,\"temperature\":{}", number % 2);
         lines += &format!("{{\"prompt\":\"{prompt}\",{sampling}}}\n");
     }
     std::fs::write(&requests, lines).unwrap();
@@ -169,7 +184,7 @@ fn a_job_gets_on_within_a_prompt() {
     };
     assert_eq!(run(&whole).status().unwrap().code(), Some(0));
     let results = std::fs::read_to_string(&whole).unwrap();
-    assert_eq!(results.matches("\"status_code\":200").count(), 2);
+    assert_eq!(results.matches("\"status_code\":200").count(), count);
 
     // Each run ends as soon as it has saved something. A request that gets
     // nowhere is given up after three of them, so each has to get on.
@@ -187,7 +202,10 @@ fn a_job_gets_on_within_a_prompt() {
         }
         if end > 16 { end } else { 0 }
     };
-    let sizes = || [0, 1].map(|number| size(&format!("broken.jsonl.context-{number}")));
+    let sizes = || -> Vec<usize> {
+        let names = (0..count).map(|number| format!("broken.jsonl.context-{number}"));
+        names.map(|name| size(&name)).collect()
+    };
     let (mut kills, mut most) = (0, 0);
     // Requests that were begun. The first run of each saves only that.
     let mut begun = Vec::new();
@@ -203,7 +221,7 @@ fn a_job_gets_on_within_a_prompt() {
             let is_new = |number: &usize| {
                 !begun.contains(number) && journal.contains(&format!("{{\"begun\":{number}}}"))
             };
-            if let Some(number) = [0, 1].into_iter().find(is_new) {
+            if let Some(number) = (0..count).find(is_new) {
                 begun.push(number);
                 break None;
             }
@@ -226,10 +244,9 @@ fn a_job_gets_on_within_a_prompt() {
         kills += 1;
         assert!(kills < 5000, "it gets nowhere");
     }
-    println!("{kills} kills, contexts of up to {most} bytes");
-    assert!(kills > 2 && most > 0);
     assert_eq!(std::fs::read_to_string(&broken).unwrap(), results);
     assert_eq!(sizes_left(&folder), 0);
+    (kills, most)
 }
 
 /// How many contexts a job has left behind.
