@@ -9,6 +9,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::encoder::{Encoder, Runner};
+use super::forward::DEFAULT_BATCH_DEVICES;
+use super::matmul::TILE_BATCH;
 use super::rwkv::layer_norm;
 use super::{CacheType, Input, Model, Scales, Session, SessionConfig};
 use crate::error::{Error, Result};
@@ -137,7 +139,7 @@ impl Embedder {
                 runner.run_on(&model, &config.device)?;
                 Runs::Encoder(Box::new(runner))
             }
-            false => Runs::Decoder(Some(Box::new(session(&model, config, 1)?))),
+            false => Runs::Decoder(Some(Box::new(session_for(&model, config, 1)?))),
         };
         Ok(Embedder {
             scales: Arc::clone(model.adapters().scales()),
@@ -237,16 +239,65 @@ impl Embedder {
         self.embed_input(Input::Tokens(tokens))
     }
 
-    /// What [`embed`](Self::embed) gives for each of several inputs. An encoder on a
-    /// graphics card reads many of them at once, which takes little longer there than
-    /// one.
+    /// What [`embed`](Self::embed) gives for each of several inputs. Many short ones
+    /// are read at once, which takes little longer on a graphics card than one does.
     pub fn embed_all(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
         if let Runs::Encoder(runner) = &mut self.runs {
             let inputs: Vec<Input<'_>> =
                 inputs.iter().map(|tokens| Input::Tokens(tokens)).collect();
             return runner.embed(&self.model, &self.scales, &inputs, self.pooling);
         }
-        inputs.iter().map(|tokens| self.embed(tokens)).collect()
+        let mut made = Vec::with_capacity(inputs.len());
+        while made.len() < inputs.len() {
+            let rest = &inputs[made.len()..];
+            match self.at_once(rest) {
+                1 => made.push(self.embed(&rest[0])?),
+                count => made.extend(self.embed_together(&rest[..count])?),
+            }
+        }
+        Ok(made)
+    }
+
+    /// How many of the first `inputs` are read in one batch, so that
+    /// [`embed_all`](Self::embed_all) has the results for them at the same time. One at
+    /// least.
+    pub fn at_once(&self, inputs: &[Vec<u32>]) -> usize {
+        let session = match &self.runs {
+            Runs::Encoder(runner) => return runner.at_once(inputs),
+            Runs::Decoder(Some(session)) => session,
+            Runs::Decoder(None) => return 1,
+        };
+        let apart = self.model.adapters().wait_for_tokens(&self.scales);
+        if apart || !self.model.reads_texts_together() {
+            return 1;
+        }
+        // On the CPU a text gives the same in any company, to the last bit. A few rows
+        // alone have kernels of their own, which round in another way.
+        let least = match session.places().is_empty() {
+            true => TILE_BATCH,
+            false => 1,
+        };
+        let most = session.batch().min(session.n_ctx());
+        let mut rows = 0;
+        let fitting = inputs.iter().take_while(|tokens| {
+            rows += tokens.len();
+            tokens.len() >= least && rows <= most
+        });
+        fitting.count().max(1)
+    }
+
+    /// Reads `inputs` in one batch, which has room for them.
+    fn embed_together(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        let Runs::Decoder(Some(session)) = &mut self.runs else {
+            unreachable!("a session that has room for them");
+        };
+        session.clear();
+        session.adapt(self.model.adapters().over(&[], &self.scales));
+        let texts: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+        let counts = texts.iter().map(|text| text.len()).collect();
+        let mut pools = Pools::new(&self.model, self.pooling, counts);
+        session.eval_texts(&texts, |text, index, hidden| pools.add(text, index, hidden))?;
+        Ok(pools.finish(session))
     }
 
     /// What [`embed`](Self::embed) gives for rows that take the place of token
@@ -264,12 +315,15 @@ impl Embedder {
             }
             Runs::Decoder(session) => session,
         };
-        let fits = |session: &Box<Session>| config.causal || count <= session.batch();
-        if !session.as_ref().is_some_and(fits) {
-            // Such a model reads its whole input in one batch, so there must
-            // be room for that. What the last session has on a card goes first.
+        // What is longer than the model's context is refused below.
+        let wanted = count.min(config.n_ctx_train);
+        let fits = |session: &Session| {
+            wanted <= session.n_ctx() && (config.causal || wanted <= session.batch())
+        };
+        if !session.as_deref().is_some_and(fits) {
+            // What the last session has on a card goes first.
             *session = None;
-            let larger = session_for_batch(&self.model, &self.config, count)?;
+            let larger = session_for(&self.model, &self.config, wanted)?;
             *session = Some(Box::new(larger));
         }
         let session = session.as_mut().expect("there is one by now");
@@ -279,95 +333,178 @@ impl Embedder {
             Input::Embeddings(_) => &[],
         };
         session.adapt(self.model.adapters().over(tokens, &self.scales));
-        let (pooling, last) = (self.pooling, count - 1);
+        let mut pools = Pools::new(&self.model, self.pooling, vec![count]);
+        session.eval_hidden(input, |index, hidden| pools.add(0, index, hidden))?;
+        let mut made = pools.finish(session);
+        Ok(made.pop().expect("one for the input"))
+    }
+}
+
+/// What the tokens of some texts give, pooled for each text.
+struct Pools<'m> {
+    model: &'m Model,
+    pooling: Pooling,
+    /// The tokens of each text.
+    counts: Vec<usize>,
+    /// What was chosen of each text so far, added up, or one row after another for
+    /// [`Pooling::Each`].
+    pooled: Vec<Vec<f32>>,
+}
+
+impl<'m> Pools<'m> {
+    fn new(model: &'m Model, pooling: Pooling, counts: Vec<usize>) -> Pools<'m> {
+        let width = model.config().n_embd;
+        let empty = |&count: &usize| match pooling {
+            Pooling::Each => Vec::with_capacity(count * width),
+            _ => vec![0.0; width],
+        };
+        Pools {
+            pooled: counts.iter().map(empty).collect(),
+            model,
+            pooling,
+            counts,
+        }
+    }
+
+    /// Whether the result is the average of all tokens. That is what some
+    /// rerankers' classifiers read, too.
+    fn averages(&self) -> bool {
         let averaged = self.model.weights().head.prediction.is_some();
-        let mut pooled = vec![0.0f32; config.n_embd];
-        session.eval_hidden(input, |index, hidden| {
-            let chosen = match pooling {
-                Pooling::Mean => true,
-                Pooling::Rank if averaged => true,
-                Pooling::Cls => index == 0,
-                Pooling::Last | Pooling::Rank => index == last,
-                Pooling::Each => {
-                    pooled.truncate(index * hidden.len());
-                    pooled.extend_from_slice(hidden);
-                    false
-                }
-            };
-            if chosen {
-                for (sum, value) in pooled.iter_mut().zip(hidden) {
-                    *sum += value;
-                }
+        self.pooling == Pooling::Mean || self.pooling == Pooling::Rank && averaged
+    }
+
+    /// Takes the output of token `index` of a text.
+    fn add(&mut self, text: usize, index: usize, hidden: &[f32]) {
+        let chosen = match self.pooling {
+            _ if self.averages() => true,
+            Pooling::Each => return self.pooled[text].extend_from_slice(hidden),
+            Pooling::Cls => index == 0,
+            _ => index + 1 == self.counts[text],
+        };
+        if chosen {
+            for (sum, value) in self.pooled[text].iter_mut().zip(hidden) {
+                *sum += value;
             }
-        })?;
-        if pooling == Pooling::Mean || pooling == Pooling::Rank && averaged {
-            let share = 1.0 / count as f32;
-            pooled.iter_mut().for_each(|value| *value *= share);
+        }
+    }
+
+    /// What the model's maps after the pooling make of each text, on the threads of
+    /// `session`.
+    fn finish(mut self, session: &Session) -> Vec<Vec<f32>> {
+        if self.averages() {
+            for (pooled, &count) in self.pooled.iter_mut().zip(&self.counts) {
+                let share = 1.0 / count as f32;
+                pooled.iter_mut().for_each(|value| *value *= share);
+            }
         }
         let head = &self.model.weights().head;
-        if pooling == Pooling::Rank {
+        if self.pooling != Pooling::Rank && head.dense.is_empty() {
+            return self.pooled;
+        }
+        // One after the other, each text gives the same bits in any company. What a
+        // card read has others anyway, and the maps take all of it at once.
+        if session.places().is_empty() {
+            let each = self.pooled.iter().map(|pooled| self.map(session, pooled));
+            return each.collect();
+        }
+        let width = self.model.config().n_embd;
+        let rows = |pooled: &Vec<f32>| pooled.len() / width;
+        let all = self.map(session, &self.pooled.concat());
+        let width = all.len() / self.pooled.iter().map(rows).sum::<usize>().max(1);
+        let mut rest = all.as_slice();
+        let own = self.pooled.iter().map(|pooled| {
+            let (own, others) = rest.split_at(rows(pooled) * width);
+            rest = others;
+            own.to_vec()
+        });
+        own.collect()
+    }
+
+    /// What the model's maps after the pooling make of each of the `rows`.
+    fn map(&self, session: &Session, rows: &[f32]) -> Vec<f32> {
+        let (config, head) = (self.model.config(), &self.model.weights().head);
+        let mut rows = rows.to_vec();
+        if self.pooling == Pooling::Rank {
             if let Some((linear, norm)) = &head.prediction {
-                pooled = session.apply(linear, &pooled);
-                kernels::best().gelu_exact(&mut pooled);
-                layer_norm(&mut pooled, &norm.gain, &norm.bias, config.norm_eps);
+                rows = session.apply(linear, &rows);
+                kernels::best().gelu_exact(&mut rows);
+                for row in rows.chunks_exact_mut(linear.rows) {
+                    layer_norm(row, &norm.gain, &norm.bias, config.norm_eps);
+                }
             }
             if let Some(classifier) = &head.classifier {
-                let mut scores = session.apply(classifier, &pooled);
+                let mut scores = session.apply(classifier, &rows);
                 // Qwen3's reranker answers yes or no, and its score is how
                 // sure it is of yes.
-                if scores.len() > 1 {
-                    softmax(&mut scores);
+                if classifier.rows > 1 {
+                    scores.chunks_exact_mut(classifier.rows).for_each(softmax);
                 }
-                return Ok(scores);
+                return scores;
             }
         }
         for linear in &head.dense {
-            pooled = session.apply(linear, &pooled);
+            rows = session.apply(linear, &rows);
         }
-        Ok(pooled)
+        rows
     }
 }
 
-/// A session for embedding inputs up to the length the model was trained
-/// for. One that reads its input at once starts with room for `batch`
-/// tokens.
-fn session(model: &Arc<Model>, config: &SessionConfig, batch: usize) -> Result<Session> {
-    match model.config().causal {
-        true => {
-            let config = SessionConfig {
-                n_ctx: model.config().n_ctx_train,
-                ..config.clone()
-            };
-            Session::unchecked(Arc::clone(model), config)
-        }
-        false => session_for_batch(model, config, batch),
-    }
-}
+/// Tokens that there is room for at first in a model that reads its input at once.
+const FIRST: usize = 512;
 
-/// A session for a model that reads its input at once, with room for at
-/// least `batch` tokens, on the threads and devices of `config`.
-fn session_for_batch(model: &Arc<Model>, config: &SessionConfig, batch: usize) -> Result<Session> {
-    /// Tokens there is room for at first.
-    const FIRST: usize = 512;
-    let n_ctx = model.config().n_ctx_train;
-    let config = SessionConfig {
-        n_ctx,
-        batch: batch.next_power_of_two().clamp(FIRST.min(n_ctx), n_ctx),
-        cache: CacheType::F16,
-        ..config.clone()
+/// Tokens that there is room for at first on a graphics card, where the cache of a
+/// whole context is reckoned with. Few texts are longer.
+const FIRST_ON_CARDS: usize = 8192;
+
+/// A session for embedding inputs of up to `tokens` tokens, and longer ones where
+/// that costs nothing. The model's layers go to the devices of `config`.
+fn session_for(model: &Arc<Model>, config: &SessionConfig, tokens: usize) -> Result<Session> {
+    let (causal, trained_with) = (model.config().causal, model.config().n_ctx_train);
+    // One that reads its input at once needs room for that in a batch.
+    let whole = match causal {
+        true => 0,
+        false => tokens
+            .next_power_of_two()
+            .clamp(FIRST.min(trained_with), trained_with),
     };
     if !matches!(config.device, DeviceChoice::Cpu) {
-        let session = Session::unchecked(Arc::clone(model), config.clone())?;
+        let longer = tokens.next_power_of_two().max(FIRST_ON_CARDS);
+        // Which rotary angles some models take depends on the size of the context.
+        let n_ctx = match model.weights().rope_factors_long {
+            Some(_) => trained_with,
+            None => longer.min(trained_with),
+        };
+        let with = |batch: usize| SessionConfig {
+            n_ctx,
+            batch: batch.max(whole).min(n_ctx),
+            cache: CacheType::F16,
+            ..config.clone()
+        };
+        // Larger batches read many texts faster. They need more room.
+        let fits = |config: &SessionConfig| Session::fits_on_gpus(model, config, 0) == Some(true);
+        let config = match config.batch {
+            0 => [2048, 1024].map(with).into_iter().find(fits),
+            chosen => Some(with(chosen)),
+        };
+        let config = config.unwrap_or_else(|| with(DEFAULT_BATCH_DEVICES));
+        let session = Session::unchecked(Arc::clone(model), config)?;
         if !session.places().is_empty() {
             return Ok(session);
         }
     }
-    // The CPU's cache keeps what it computes exactly: nothing of it outlives the
-    // input.
     let config = SessionConfig {
+        n_ctx: trained_with,
         device: DeviceChoice::Cpu,
-        cache: CacheType::F32,
-        ..config
+        ..config.clone()
+    };
+    let config = match causal {
+        true => config,
+        // The cache keeps what is computed exactly: nothing of it outlives the input.
+        false => SessionConfig {
+            batch: whole,
+            cache: CacheType::F32,
+            ..config
+        },
     };
     Session::unchecked(Arc::clone(model), config)
 }

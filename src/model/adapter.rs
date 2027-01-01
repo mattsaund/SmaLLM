@@ -352,6 +352,17 @@ impl Adapters {
         }
     }
 
+    /// Whether tokens turn on one of the adapters that are to have `scales`. All
+    /// places of every prompt have the same scales otherwise.
+    pub(super) fn wait_for_tokens(&self, scales: &[f32]) -> bool {
+        let mut used = self
+            .list
+            .iter()
+            .zip(scales)
+            .filter(|(_, scale)| **scale != 0.0);
+        used.any(|(adapter, _)| !adapter.invocation.is_empty())
+    }
+
     /// The scales at each place of `prompt` and of the answer to it, when the
     /// adapters are to have `scales`. Those that tokens turn on are left out
     /// up to where the prompt has theirs for the last time. One prompt turns
@@ -359,7 +370,7 @@ impl Adapters {
     /// the same place the one that names more of them.
     pub fn over(&self, prompt: &[u32], scales: &Scales) -> Applied {
         let waits = |index: usize| !self.list[index].invocation.is_empty();
-        if !(0..scales.len()).any(|index| scales[index] != 0.0 && waits(index)) {
+        if !self.wait_for_tokens(scales) {
             return Applied::everywhere(Arc::clone(scales));
         }
         let always = |index: usize| if waits(index) { 0.0 } else { scales[index] };

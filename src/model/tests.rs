@@ -4398,6 +4398,72 @@ fn decoders_embed_like_the_oracle() {
     }
 }
 
+/// In every model whose tokens learn of others by attention alone, and to the last bit
+/// if there are no experts. How many rows an expert gets depends on the company, and a
+/// few have kernels of their own.
+#[test]
+fn texts_of_one_batch_know_nothing_of_each_other() {
+    let embed = [
+        "gemma-embedding",
+        "gemma-embedding2",
+        "eurobert",
+        "neo-bert",
+        "modern-bert",
+        "llama-embed",
+    ];
+    let text = |len: u32| -> Vec<u32> { (0..len).map(|i| 3 + (i * 7 + len) % 30).collect() };
+    // Some stand across the blocks that attention is computed in, and across the
+    // chunks of the cache. A few tokens are read alone.
+    let lens = [12, 30, 17, 60, 8, 3, 23, 9, 70, 200, 11];
+    let texts: Vec<Vec<u32>> = lens.map(text).to_vec();
+    let mut together = Vec::new();
+    for arch in ARCHS.into_iter().chain(embed) {
+        for ty in [TensorType::F32, TensorType::Q8_0] {
+            let model = load(&TinyModel::new(arch, ty));
+            let experts = model.config().routing.is_some();
+            if !model.reads_texts_together() || experts && ty != TensorType::F32 {
+                continue;
+            }
+            let poolings = match arch {
+                "llama-embed" => &[Pooling::Each, Pooling::Mean, Pooling::Last][..],
+                _ => &[Pooling::Each],
+            };
+            for &pooling in poolings {
+                let config = SessionConfig {
+                    threads: 2,
+                    batch: 512,
+                    ..Default::default()
+                };
+                let embedder = Embedder::with_config(Arc::clone(&model), &config, pooling);
+                let mut embedder = embedder.unwrap();
+                assert!(embedder.at_once(&texts) == 5, "{arch}");
+                let all = embedder.embed_all(&texts).unwrap();
+                assert_eq!(all.len(), texts.len());
+                for (tokens, got) in texts.iter().zip(&all) {
+                    let alone = embedder.embed(tokens).unwrap();
+                    let exact: Vec<f64> = alone.iter().copied().map(f64::from).collect();
+                    let same = got == &alone || experts && relative_error(got, &exact) < 1e-3;
+                    assert!(same, "{arch} {ty:?} {pooling:?}, {} tokens", tokens.len());
+                }
+                // An empty text is an error there, too.
+                let mut texts = texts.clone();
+                texts[4].clear();
+                assert!(embedder.embed_all(&texts).is_err());
+            }
+            together.push(arch);
+        }
+    }
+    assert!(embed.iter().all(|arch| together.contains(arch)));
+    for (arch, can) in [
+        ("llama", true),
+        ("gemma3", true),
+        ("lfm2", false),
+        ("rwkv7", false),
+    ] {
+        assert_eq!(together.contains(&arch), can, "{arch}");
+    }
+}
+
 #[test]
 fn diffusion_models_read_a_canvas_like_the_oracle() {
     for arch in ["dream", "llada", "llada-moe", "rnd1"] {

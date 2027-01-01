@@ -129,11 +129,21 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   and North split words as their own tokenizers do. Phi-4's marks take the white space
   around them away, and `</s>` is text for Qwen, as in HTML.
 - **Embedding and reranking models run on graphics cards**, through Vulkan: BERT and its
-  relatives, nomic's and Jina's, which only the CPU could run. Many texts are read at once
-  there. 1,000 lines take bge-m3 1.3 seconds on an RTX 4070, loading included, where the
-  CPU beside it needs 32. `smallm serve` put every embedding model on the CPU until now,
-  also those that could run on a card, such as Qwen3-Embedding. `smallm embed` and
-  `smallm rerank` have `--device`, and take a card by themselves when there is much to read.
+  relatives, nomic's and Jina's, which only the CPU could run. 1,000 lines take bge-m3 1.3
+  seconds on an RTX 4070, loading included, where the CPU beside it needs 32.
+  `smallm serve` put every embedding model on the CPU until now, also those that could run
+  on a card, such as Qwen3-Embedding. `smallm embed` and `smallm rerank` have `--device`,
+  and take a card by themselves when there is much to read.
+- **Many texts are read at once for embeddings**, also by decoders such as Qwen3-Embedding
+  and EmbeddingGemma. On an RTX 4070 a request with 256 short texts takes 0.12 seconds
+  with Qwen3-Embedding 0.6B, where it took 1.36 seconds one text after the other. Such a
+  model takes room on a card for texts of 8,192 tokens at first, not for the whole context
+  that it was trained with, and more when a longer text comes.
+- **Gemma Embedding 2 runs on graphics cards.** The program for a card asked for room that
+  this model does not need, and stopped.
+- **The embedders of the C API and of Python** run on graphics cards too
+  (`smallm_embedder_new_on`) and take many texts in one call (`smallm_embed_many`,
+  `smallm_rerank_many`).
 - **Texts become tokens 45 times as fast for bge-m3, Jina v3** and others with the tokens
   of XLM-RoBERTa or T5. The search stops where no token goes on. A desktop finds 3.3
   million tokens a second in place of 73,000, and they are the same ones.

@@ -86,8 +86,9 @@ struct Row {
     // of its part where rows attend both ways.
     uint end;
     float temperature;
-    // The first position that it sees: that of its window in an encoder, and
-    // zero elsewhere, where `window` says how far back the rows of a layer see.
+    // The first position that it sees: that of its window in an encoder, of its
+    // text where a batch has several, and zero elsewhere. `window` says how far
+    // back from it the rows of a layer see.
     uint first;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Rows {

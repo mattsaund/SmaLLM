@@ -348,6 +348,7 @@ fn rows_of<'a>(parts: &'a mut [Part<'_>], at: usize) -> Vec<Rows<'a>> {
         tokens: part.tokens,
         embeddings: part.embeddings,
         together: part.together,
+        texts: part.texts,
     });
     rows.collect()
 }

@@ -819,6 +819,14 @@ impl Runner {
         card.map(Card::info)
     }
 
+    /// How many of the first `inputs` are read together, one at least.
+    pub fn at_once(&self, inputs: &[Vec<u32>]) -> usize {
+        match self.card() {
+            Some(_) => Card::at_once(inputs.iter().map(Vec::len)),
+            None => 1,
+        }
+    }
+
     /// What `model`, an encoder with adapters of these `scales`, makes of each of
     /// the `inputs`, pooled as `pooling` says.
     pub fn embed(

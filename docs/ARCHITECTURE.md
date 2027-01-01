@@ -321,6 +321,14 @@ at once on a graphics card. Decoders
 whose attention looks both ways, in one batch. A reranker reads a query and a
 document together and scores the pair with a small classifier on that vector.
 
+Decoders read several short texts in one batch (`Session::eval_texts`). The texts
+stand one after the other in the cache, positions begin anew with each, and a row
+sees none before its own text. That holds where attention is all that tokens learn
+of each other by. Convolutions and recurrent states go on from one row to the next.
+On the CPU a text gives the same bits in any company, unless the model has experts.
+The blocks that attention is computed in are counted from the beginning of each text
+for that, and texts of fewer than eight tokens are read alone.
+
 Three choices keep it fast:
 
 - **Matrices that read the same input run together.** The query, key and

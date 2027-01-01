@@ -16,7 +16,9 @@ use crate::kernels;
 use crate::media::{File, Projector, prompt_of};
 use crate::model::rope::RopeTables;
 use crate::model::tests::unusual;
-use crate::model::{CacheType, Input, Layout, Media, Model, Prompt, Session, SessionConfig};
+use crate::model::{
+    CacheType, Embedder, Input, Layout, Media, Model, Pooling, Prompt, Session, SessionConfig,
+};
 use crate::tensor::TensorType;
 use crate::testing::{Rng, TinyModel};
 
@@ -380,6 +382,84 @@ fn fast_session(model: &Arc<Model>) -> Session {
 /// CPU's kernels do, the others to 0.02.
 fn allowed(exact: &[f32], fast: &[f32]) -> f32 {
     (2.0 * difference(exact, fast)).max(0.02)
+}
+
+/// Decoders read many texts in one batch there, each as if it were alone.
+#[test]
+#[ignore = "needs a GPU"]
+fn texts_of_one_batch_are_read_as_each_is_alone() {
+    let Some(info) = device() else { return };
+    // With windows that look back and both ways, in one part of the text or around
+    // each token, slopes in the place of positions, learned ones, and experts.
+    let archs = [
+        "llama",
+        "qwen2",
+        "qwen3",
+        "gemma3",
+        "gpt-oss",
+        "llama4",
+        "gpt2",
+        "bloom",
+        "gemma-embedding",
+        "gemma-embedding2",
+        "eurobert",
+        "neo-bert",
+        "modern-bert",
+        "llama-embed",
+    ];
+    // A few rows, many, and texts that go from one page of the cache to the next.
+    let lists: [&[usize]; 4] = [
+        &[3, 2],
+        &[9, 1, 4, 33, 17, 2, 64, 5, 80, 12],
+        &[200, 100, 7, 150, 30],
+        &[300, 1, 211, 250, 262, 500],
+    ];
+    for arch in archs {
+        for ty in [TensorType::F16, TensorType::Q8_0, TensorType::Q4K] {
+            let mut tiny = TinyModel::new(arch, ty);
+            // Rounding can make a small router choose other experts, unless it takes
+            // all of them.
+            tiny.experts_used = tiny.experts;
+            let model = Arc::new(Model::from_bytes(tiny.build()).unwrap());
+            let with = |kernels: &'static kernels::Kernels, on_card: bool| {
+                let config = SessionConfig {
+                    threads: 2,
+                    kernels: Some(kernels),
+                    device: match on_card {
+                        true => DeviceChoice::Devices(vec![info.clone()]),
+                        false => DeviceChoice::Cpu,
+                    },
+                    ..Default::default()
+                };
+                Embedder::with_config(Arc::clone(&model), &config, Pooling::Mean).unwrap()
+            };
+            let mut card = with(kernels::best(), true);
+            assert!(
+                !card.places().is_empty(),
+                "{arch} {ty:?} is not on the card"
+            );
+            let mut exact = with(kernels::exact(), false);
+            let mut fast = with(kernels::best(), false);
+            let all = random_tokens(&model, 601);
+            for list in lists {
+                let text = |(number, &len): (usize, &usize)| -> Vec<u32> {
+                    let at = |index: usize| all[(41 * number + index) % all.len()];
+                    (0..len).map(at).collect()
+                };
+                let texts: Vec<Vec<u32>> = list.iter().enumerate().map(text).collect();
+                let got = card.embed_all(&texts).unwrap();
+                for (text, got) in texts.iter().zip(&got) {
+                    let expected = exact.embed(text).unwrap();
+                    // Some amplify rounding. What a text should not see changes it by
+                    // far more than this.
+                    let limit = allowed(&expected, &fast.embed(text).unwrap()).max(0.05);
+                    let error = difference(&expected, got);
+                    let what = (arch, ty, list, text.len());
+                    assert!(error < limit, "{what:?}: {error} of {limit}");
+                }
+            }
+        }
+    }
 }
 
 /// Random tokens of a model.

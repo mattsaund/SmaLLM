@@ -171,12 +171,12 @@ void main() {
     uint first = row.first;
     if (window > 0) {
         if (has(CHUNKED)) {
-            first = position / window * window;
+            first += (position - first) / window * window;
         } else if (has(BOTH_WAYS)) {
-            first = position - min(position, window / 2);
+            first = max(first, position - min(position, window / 2));
             end = min(end, position + window / 2 + 1);
         } else {
-            first = position + 1 - min(position + 1, window);
+            first = max(first, position + 1 - min(position + 1, window));
         }
     }
 

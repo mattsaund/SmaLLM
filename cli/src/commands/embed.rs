@@ -110,8 +110,11 @@ fn embedder(
     bytes: usize,
 ) -> Result<Embedder, String> {
     let threads = args.count("threads")?.unwrap_or(0);
-    // A token has about four bytes, and meets every weight once.
-    let work = (bytes as u64 / 4).saturating_mul(model.n_params());
+    // A token has about four bytes. It meets every weight once, except for those of
+    // the other tokens, which are most of the weights of some small models.
+    let table = model.config().n_vocab as u64 * model.config().n_embd as u64;
+    let met = model.n_params().saturating_sub(table);
+    let work = (bytes as u64 / 4).saturating_mul(met);
     let device = match device_option(args)? {
         DeviceChoice::Auto if work < CARD_FROM => DeviceChoice::Cpu,
         device => device,
@@ -123,15 +126,6 @@ fn embedder(
         ..Default::default()
     };
     Embedder::with_config(model, &config, pooling).map_err(|error| error.to_string())
-}
-
-/// How many texts `embedder` gets at once. A graphics card reads many together, and the
-/// results for those come together as well. The CPU gives each as soon as it is there.
-fn at_once(embedder: &Embedder) -> usize {
-    match embedder.places().is_empty() {
-        true => 1,
-        false => 256,
-    }
 }
 
 pub fn embed(raw: impl Iterator<Item = String>) -> Result<(), String> {
@@ -162,21 +156,27 @@ pub fn embed(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let texts = texts(&args)?;
     let bytes = texts.iter().map(String::len).sum();
     let mut embedder = embedder(&args, (model, pooling), bytes)?;
-    for texts in texts.chunks(at_once(&embedder)) {
+    for texts in texts.chunks(1024) {
         let tokens = texts.iter().map(|text| match args.has("ids") {
             true => ids(text),
             false => Ok(embedder.tokens(text)),
         });
         let tokens: Vec<Vec<u32>> = tokens.collect::<Result<_, _>>()?;
-        let vectors = embedder.embed_all(&tokens);
-        let vectors = vectors.map_err(|error| error.to_string())?;
-        for (tokens, mut vector) in tokens.iter().zip(vectors) {
-            if pooling == Pooling::Each {
-                println!("{}", rows(&vector, vector.len() / tokens.len()));
-                continue;
+        let mut rest = &tokens[..];
+        while !rest.is_empty() {
+            // What is read together is printed as soon as it is there.
+            let (now, later) = rest.split_at(embedder.at_once(rest));
+            let vectors = embedder.embed_all(now);
+            let vectors = vectors.map_err(|error| error.to_string())?;
+            for (tokens, mut vector) in now.iter().zip(vectors) {
+                if pooling == Pooling::Each {
+                    println!("{}", rows(&vector, vector.len() / tokens.len()));
+                    continue;
+                }
+                normalize(&mut vector);
+                println!("{}", array(&vector));
             }
-            normalize(&mut vector);
-            println!("{}", array(&vector));
+            rest = later;
         }
     }
     Ok(())
@@ -243,15 +243,12 @@ pub fn rerank(raw: impl Iterator<Item = String>) -> Result<(), String> {
     // The model reads the query again with each of them.
     let bytes = documents.iter().map(|text| query.len() + text.len()).sum();
     let mut embedder = embedder(&args, (model, pooling), bytes)?;
-    let mut scored = Vec::with_capacity(documents.len());
-    for documents in documents.chunks(at_once(&embedder)) {
-        let pairs = documents.iter().map(|text| embedder.pair(query, text));
-        let pairs: Vec<Vec<u32>> = pairs.collect();
-        let scores = embedder.embed_all(&pairs);
-        let scores = scores.map_err(|error| error.to_string())?;
-        let first = scores.iter().map(|of| of.first().copied().unwrap_or(0.0));
-        scored.extend(first.zip(documents));
-    }
+    let pairs = documents.iter().map(|text| embedder.pair(query, text));
+    let pairs: Vec<Vec<u32>> = pairs.collect();
+    let scores = embedder.embed_all(&pairs);
+    let scores = scores.map_err(|error| error.to_string())?;
+    let first = scores.iter().map(|of| of.first().copied().unwrap_or(0.0));
+    let mut scored: Vec<_> = first.zip(documents).collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (score, document) in scored {
         println!("{score:>9.4}  {document}");

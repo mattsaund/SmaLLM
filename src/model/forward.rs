@@ -199,6 +199,9 @@ pub(super) struct Part<'a> {
     /// Which of them see which, in a model that reads its prompts both ways.
     /// Its one part is all of the prompt.
     pub(super) sight: Sight<'a>,
+    /// Where texts end that know nothing of each other, if the part is several
+    /// of them. Empty for the tokens of one conversation.
+    pub(super) texts: &'a [usize],
     /// Whether the blocks read them with their visual experts (CogVLM's
     /// image). Such a part is evaluated alone.
     pub(super) experts: bool,
@@ -247,6 +250,7 @@ impl<'a> Part<'a> {
             rows: 0..0,
             together: false,
             sight: Sight::All,
+            texts: &[],
             experts: false,
             start: Start::Embeddings,
         }
@@ -287,6 +291,14 @@ impl<'a> Part<'a> {
         Part { sight, ..self }
     }
 
+    /// The same as several texts, one after the other, that know nothing of each
+    /// other. They end at `texts`, and the context has nothing before them.
+    pub fn of_texts(self, texts: &'a [usize]) -> Part<'a> {
+        debug_assert_eq!(texts.last(), Some(&self.tokens.len()));
+        debug_assert!(self.first_position == 0);
+        Part { texts, ..self }
+    }
+
     /// The same with rows of media: their rotary positions, and whether they
     /// attend to each other both ways.
     pub fn placed(self, rotary: Rotary<'a>, together: bool) -> Part<'a> {
@@ -310,6 +322,21 @@ impl<'a> Part<'a> {
     /// The context position of a row of the batch.
     fn position(&self, row: usize) -> usize {
         self.first_position + row - self.rows.start
+    }
+
+    /// The positions of the text that has one at `position`: all of the
+    /// context's, unless the part is several texts.
+    fn text_at(&self, position: usize) -> Range<usize> {
+        let all = self.first_position + self.rows.len();
+        let before = self.texts.partition_point(|&end| end <= position);
+        let start = before.checked_sub(1).map_or(0, |last| self.texts[last]);
+        start..self.texts.get(before).map_or(all, |&end| end)
+    }
+
+    /// The place of a row of the batch in its text.
+    fn place(&self, row: usize) -> usize {
+        let position = self.position(row);
+        position - self.text_at(position).start
     }
 
     /// Its places, when its rows see each other both ways.
@@ -1235,8 +1262,8 @@ impl Worker {
         if let Some(positions) = &weights.positions {
             let own = &mut h[..d];
             for (index, row) in x.chunks_exact_mut(d).take(count).enumerate() {
-                let position = part_of(parts, index).position(index);
-                read_row(map, positions, position, own);
+                let place = part_of(parts, index).place(index);
+                read_row(map, positions, place, own);
                 for (value, learned) in row.iter_mut().zip(own.iter()) {
                     *value += learned;
                 }
@@ -1246,6 +1273,14 @@ impl Worker {
         let mut state_end = *state_end;
         for part in parts.iter_mut() {
             match part.rotary {
+                // Each text begins at the first position anew.
+                Rotary::From(_) if !part.texts.is_empty() => {
+                    let mut start = 0;
+                    for &end in part.texts {
+                        rope.fill(0, end - start);
+                        start = end;
+                    }
+                }
                 Rotary::From(first) => rope.fill(first, part.rows.len()),
                 Rotary::Axes(axes) => rope.fill_axes(&axes[..part.rows.len()]),
             }
@@ -2116,7 +2151,7 @@ impl Pass<'_, '_> {
             prepare(row, &w.q_norm, angles, spatial);
             let grows = |temperature: &Temperature| !temperature.unrotated || spec.rope_dims == 0;
             if let Some(temperature) = config.temperature.filter(grows) {
-                let scale = temperature.at(part_of(parts, token).position(token));
+                let scale = temperature.at(part_of(parts, token).place(token));
                 row.iter_mut().for_each(|value| *value *= scale);
             }
         });

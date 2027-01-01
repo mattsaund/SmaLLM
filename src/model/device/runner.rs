@@ -122,8 +122,9 @@ struct Row {
     /// end of its part where rows attend both ways.
     end: u32,
     temperature: f32,
-    /// The first position that it sees, in a block of an encoder that sees a
-    /// part of the image. Zero elsewhere.
+    /// The first position that it sees: where its text begins in a batch of
+    /// several, or its part of the image in a block of an encoder that sees no
+    /// more. Zero elsewhere.
     first: u32,
 }
 
@@ -152,6 +153,9 @@ pub struct Rows<'a> {
     /// Whether they attend to each other both ways, as the rows of Gemma 3's
     /// images do.
     pub together: bool,
+    /// Where the texts end that the rows are, if they are several which know
+    /// nothing of each other. Empty for rows of one conversation.
+    pub texts: &'a [usize],
 }
 
 /// What the first layer reads.
@@ -968,15 +972,22 @@ impl Runner {
             let end = part.first_position + part.tokens.len();
             let both_ways = part.together || !config.causal;
             let first = row;
+            // The text that the next row is of: where it begins and ends.
+            let mut texts = part.texts.iter();
+            let mut text = 0..texts.next().map_or(end, |&end| end);
             for (position, &token) in (part.first_position..end).zip(part.tokens) {
-                let temperature = config.temperature.map_or(1.0, |t| t.at(position));
+                while position >= text.end {
+                    text = text.end..texts.next().map_or(end, |&end| end);
+                }
+                let place = position - text.start;
+                let temperature = config.temperature.map_or(1.0, |t| t.at(place));
                 let entry = Row {
                     table,
                     stride: pages as u32,
                     position: position as u32,
-                    end: if both_ways { end } else { position + 1 } as u32,
+                    end: if both_ways { text.end } else { position + 1 } as u32,
                     temperature,
-                    first: 0,
+                    first: text.start as u32,
                 };
                 let place = Part {
                     states: part.cache.states(),

@@ -58,8 +58,9 @@ struct Row {
     // One past the last position there is.
     uint end;
     float temperature;
-    // The first position that it sees: that of its window in an encoder, and
-    // zero elsewhere, where `window` says how far back the rows of a layer see.
+    // The first position that it sees: that of its window in an encoder, of its
+    // text where a batch has several, and zero elsewhere. `window` says how far
+    // back from it the rows of a layer see.
     uint first;
 };
 
@@ -202,18 +203,19 @@ uint query_at(constant Push& p, uint head, uint row) {
     return (head * padded_rows + row / 16 * 16) * 16 * TILES;
 }
 
-// The first position that a row sees, and one past the last.
+// The first position that a row sees, and one past the last. Windows are parts of
+// what the row could see without them.
 uint2 visible(constant Push& p, Row row) {
     uint first = row.first;
     uint end = has(BOTH_WAYS) ? row.end : row.position + 1;
     if (p.window > 0) {
         if (has(CHUNKED)) {
-            first = row.position / p.window * p.window;
+            first += (row.position - first) / p.window * p.window;
         } else if (has(BOTH_WAYS)) {
-            first = row.position - min(row.position, p.window / 2);
+            first = max(first, row.position - min(row.position, p.window / 2));
             end = min(end, row.position + p.window / 2 + 1);
         } else {
-            first = row.position + 1 - min(row.position + 1, p.window);
+            first = max(first, row.position + 1 - min(row.position + 1, p.window));
         }
     }
     return uint2(first, end);

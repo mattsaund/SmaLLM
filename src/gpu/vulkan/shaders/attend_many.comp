@@ -85,18 +85,19 @@ float team_add(float value) {
     return TEAM == 4 ? subgroupClusteredAdd(value, 4) : subgroupClusteredAdd(value, 8);
 }
 
-// The first position that a row sees, and one past the last.
+// The first position that a row sees, and one past the last. Windows are parts of
+// what the row could see without them.
 uvec2 visible(Row row) {
     uint first = row.first;
     uint end = row.end;
     if (window > 0) {
         if (has(CHUNKED)) {
-            first = row.position / window * window;
+            first += (row.position - first) / window * window;
         } else if (has(BOTH_WAYS)) {
-            first = row.position - min(row.position, window / 2);
+            first = max(first, row.position - min(row.position, window / 2));
             end = min(end, row.position + window / 2 + 1);
         } else {
-            first = row.position + 1 - min(row.position + 1, window);
+            first = max(first, row.position + 1 - min(row.position + 1, window));
         }
     }
     return uvec2(first, end);

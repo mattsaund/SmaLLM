@@ -1484,6 +1484,42 @@ impl Session {
         self.run_input(input, Goal::Hidden(&mut each))
     }
 
+    /// Evaluates several texts in one batch, each as if it were alone, and calls
+    /// `each` with the number of the text, the index of the token in it and its
+    /// final hidden state, as [`eval_hidden`](Self::eval_hidden) does. Together they
+    /// have to fit in a [`batch`](Self::batch), and the model must be one that
+    /// [`reads_texts_together`](Model::reads_texts_together). The session is empty
+    /// before and after.
+    pub(super) fn eval_texts(
+        &mut self,
+        texts: &[&[u32]],
+        mut each: impl FnMut(usize, usize, &[f32]),
+    ) -> Result<()> {
+        debug_assert!(self.model.reads_texts_together() && self.drafter.is_none());
+        let tokens = texts.concat();
+        debug_assert!(tokens.len() <= self.batch);
+        self.clear();
+        self.check(&tokens)?;
+        let mut ends = Vec::with_capacity(texts.len());
+        let mut places = Vec::with_capacity(tokens.len());
+        for (number, text) in texts.iter().enumerate() {
+            places.extend((0..text.len()).map(|index| (number, index)));
+            ends.push(places.len());
+        }
+        let context = self.context.as_mut().expect(HERE);
+        self.shared.alone(self.number, |worker| {
+            let part = Part::new(context, &tokens).of_texts(&ends);
+            let mut each = |row: usize, hidden: &[f32]| {
+                let (number, index) = places[row];
+                each(number, index, hidden);
+            };
+            worker.forward(&mut [part], Want::Hidden(&mut each));
+        });
+        pulse::has_read(tokens.len());
+        self.clear();
+        Ok(())
+    }
+
     /// Evaluates the same `input` in this session and in `other`, and calls
     /// `each` with the session, 0 or 1, the index of the position and its
     /// final hidden state, as [`eval_hidden`](Self::eval_hidden) does.

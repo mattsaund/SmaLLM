@@ -2443,7 +2443,11 @@ impl Recorder<'_> {
         let all = padded(config.n_layer * inputs.width);
         let layers = &model.layers;
         let first = layers.first().map_or(0, |layer| layer.index);
-        let embedded = scratch.embedded.floats(0, count * all);
+        // What the CPU looked up. Gemma Embedding 2 has the projection alone.
+        let given = inputs.embedded || inputs.projection.is_none();
+        let embedded = scratch
+            .embedded
+            .floats(0, if given { count * all } else { 0 });
         let mut parts = 0;
         let mut reads = Vec::new();
         let (mut projected, mut gain) = (embedded, embedded);
@@ -2470,7 +2474,7 @@ impl Recorder<'_> {
             reads.push(projected);
             parts |= 1 | if tiled { 2 } else { 0 };
         }
-        if inputs.embedded || inputs.projection.is_none() {
+        if given {
             reads.push(embedded);
             parts |= 4;
         }

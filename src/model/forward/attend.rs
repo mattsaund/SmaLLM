@@ -145,24 +145,25 @@ impl Query<'_> {
     /// `part`'s, and the cache that holds them.
     fn seen<'p>(&self, part: &'p Part<'_>, row: usize) -> (&'p KvCache, Stretches) {
         let position = part.position(row);
-        let total = part.first_position + part.rows.len();
+        // Of several texts a row sees its own, and windows are parts of that.
+        let Range { start, end: total } = part.text_at(position);
         // Rows that attend to each other both ways see the rest of their part.
         let last = match part.together {
             true => total,
             false => position + 1,
         };
+        let back = |count: usize| (position + 1).saturating_sub(count).max(start);
         let seen = match self.window {
-            0 if self.causal => 0..last,
-            0 if !self.encoded => return (&part.context.kv, part.sight.of(position, total)),
-            0 => 0..total,
-            window if self.chunked => position / window * window..last,
-            window if self.causal => (position + 1).saturating_sub(window)..last,
-            window if self.ahead => (position + 1).saturating_sub(window)..total,
-            // Half the window on each side.
-            window => {
-                let end = (position + window / 2 + 1).min(total);
-                position.saturating_sub(window / 2)..end
+            0 if self.causal => start..last,
+            0 if !self.encoded && part.texts.is_empty() => {
+                return (&part.context.kv, part.sight.of(position, total));
             }
+            0 => start..total,
+            window if self.chunked => start + (position - start) / window * window..last,
+            window if self.causal => back(window)..last,
+            window if self.ahead => back(window)..total,
+            // Half the window on each side.
+            window => back(window / 2 + 1)..(position + window / 2 + 1).min(total),
         };
         // Or all that the encoder read, or what of it is in the window.
         match &part.context.encoded {
@@ -372,8 +373,8 @@ const MANY_QUERIES: usize = 48;
 /// shrink when a higher score comes. So a thread needs room for one block,
 /// however long the context is.
 ///
-/// The unit of work is some tokens and one key/value head. The blocks start
-/// at the same positions for all tokens, so a token's result does not
+/// The unit of work is some tokens and one key/value head. The blocks are
+/// counted from the beginning of a token's text, so a token's result does not
 /// depend on those it goes with.
 fn block_by_block(
     engine: &Engine<'_>,
@@ -402,10 +403,12 @@ fn block_by_block(
         let end = (group + 1) * tokens / groups;
         let mut first = group * tokens / groups;
         while first < end {
-            // The tokens of one conversation at a time.
-            let part = part_of(parts, query.first_row + first);
-            let last = part.rows.end.saturating_sub(query.first_row);
-            let own = first..last.clamp(first + 1, end);
+            // The tokens of one conversation at a time, or of one text.
+            let row = query.first_row + first;
+            let part = part_of(parts, row);
+            let text = part.text_at(part.position(row));
+            let last = part.rows.start + text.end - part.first_position;
+            let own = first..last.saturating_sub(query.first_row).clamp(first + 1, end);
             first = own.end;
             through_blocks(
                 engine.kernels,
@@ -421,8 +424,8 @@ fn block_by_block(
     });
 }
 
-/// Takes the queries of `tokens`, which are all of `part`, through the keys
-/// and values of one head, and writes what they give.
+/// Takes the queries of `tokens`, which are all of one text of `part`, through the
+/// keys and values of one head, and writes what they give.
 #[allow(clippy::too_many_arguments)]
 fn through_blocks(
     kernels: &Kernels,
@@ -484,8 +487,11 @@ fn through_blocks(
     }
     debug_assert!(first < to, "a token sees itself at least");
     let (mut turned, mut sums_turned) = (false, false);
+    let begins = part
+        .text_at(part.position(query.first_row + tokens.start))
+        .start;
     while first < to {
-        let end = ((first / BLOCK + 1) * BLOCK).min(to);
+        let end = (begins + ((first - begins) / BLOCK + 1) * BLOCK).min(to);
         let n = end - first;
         // Between a prompt's first rows and a group there are others.
         let here = |some: &Range<usize>| some.start.max(first) < some.end.min(end);
@@ -497,69 +503,78 @@ fn through_blocks(
             first = end;
             continue;
         }
-        kv.for_each_run(layer, kv_head, first, end, |_, keys, values| {
-            if keys.rotated() && !turned {
-                kernels.rotate(queries, head_dim);
-                turned = true;
-            }
-            scores.fill(0.0);
-            for at in (0..n).step_by(GEMM_COLS) {
-                // What an earlier block left behind the last keys gives
-                // scores that are not used.
-                let some = keys.part(at..(at + GEMM_COLS).min(n), head_dim);
-                kernels.widen_rows(some, head_dim, unpacked);
-                kernels.to_panel(unpacked, head_dim, panel);
-                for group in (0..count).step_by(GEMM_ROWS) {
-                    let rows = GEMM_ROWS.min(count - group);
-                    let queries = &queries[group * head_dim..];
-                    let scores = &mut scores[group * BLOCK + at..];
-                    kernels.gemm(queries, head_dim, rows, panel, scores, BLOCK, GEMM_COLS);
+        // A block of a text that does not begin where a chunk of the cache does may
+        // be in two of them.
+        scores.fill(0.0);
+        for at in (0..n).step_by(GEMM_COLS) {
+            // What an earlier block left behind the last keys gives scores that
+            // are not used.
+            let some = first + at..(first + at + GEMM_COLS).min(end);
+            kv.for_each_run(layer, kv_head, some.start, some.end, |position, keys, _| {
+                if keys.rotated() && !turned {
+                    kernels.rotate(queries, head_dim);
+                    turned = true;
                 }
+                let place = (position - some.start) * head_dim;
+                kernels.widen_rows(keys, head_dim, &mut unpacked[place..]);
+            });
+            kernels.to_panel(unpacked, head_dim, panel);
+            for group in (0..count).step_by(GEMM_ROWS) {
+                let rows = GEMM_ROWS.min(count - group);
+                let queries = &queries[group * head_dim..];
+                let scores = &mut scores[group * BLOCK + at..];
+                kernels.gemm(queries, head_dim, rows, panel, scores, BLOCK, GEMM_COLS);
             }
-            let of_queries = scores
-                .chunks_exact_mut(BLOCK)
-                .zip(sums.chunks_exact_mut(value_dim))
-                .zip(stats.chunks_exact_mut(2));
-            for (index, ((scores, sums), stats)) in of_queries.enumerate() {
-                let (token, head) = (tokens.start + index / shared, heads.start + index % shared);
-                // The scores before this one are weights by now.
-                let mut done = 0;
-                for some in seen(token).1 {
-                    let own = some.start.max(first)..some.end.min(end);
-                    if own.is_empty() {
-                        continue;
-                    }
-                    let at = own.start - first..own.end - first;
-                    scores[done..at.start].fill(0.0);
-                    let (before, rest) = scores.split_at_mut(at.start);
-                    let scores = &mut rest[..at.len()];
-                    query.adjust(part, spec, (token, head), own.start, scores);
-                    let (top, sum) = kernels.softmax_part(scores, stats[0]);
-                    if top > stats[0] {
-                        let fade = softmax_power(stats[0] - top);
-                        sums.iter_mut().for_each(|sum| *sum *= fade);
-                        before[..done].iter_mut().for_each(|share| *share *= fade);
-                        stats[0] = top;
-                        stats[1] *= fade;
-                    }
-                    stats[1] += sum;
-                    done = at.end;
+        }
+        let of_queries = scores
+            .chunks_exact_mut(BLOCK)
+            .zip(sums.chunks_exact_mut(value_dim))
+            .zip(stats.chunks_exact_mut(2));
+        for (index, ((scores, sums), stats)) in of_queries.enumerate() {
+            let (token, head) = (tokens.start + index / shared, heads.start + index % shared);
+            // The scores before this one are weights by now.
+            let mut done = 0;
+            for some in seen(token).1 {
+                let own = some.start.max(first)..some.end.min(end);
+                if own.is_empty() {
+                    continue;
                 }
-                scores[done..].fill(0.0);
+                let at = own.start - first..own.end - first;
+                scores[done..at.start].fill(0.0);
+                let (before, rest) = scores.split_at_mut(at.start);
+                let scores = &mut rest[..at.len()];
+                query.adjust(part, spec, (token, head), own.start, scores);
+                let (top, sum) = kernels.softmax_part(scores, stats[0]);
+                if top > stats[0] {
+                    let fade = softmax_power(stats[0] - top);
+                    sums.iter_mut().for_each(|sum| *sum *= fade);
+                    before[..done].iter_mut().for_each(|share| *share *= fade);
+                    stats[0] = top;
+                    stats[1] *= fade;
+                }
+                stats[1] += sum;
+                done = at.end;
             }
-            kernels.widen_rows(values, value_dim, unpacked);
+            scores[done..].fill(0.0);
+        }
+        kv.for_each_run(layer, kv_head, first, end, |position, _, values| {
+            kernels.widen_rows(
+                values,
+                value_dim,
+                &mut unpacked[(position - first) * value_dim..],
+            );
             sums_turned |= values.rotated();
-            for at in (0..value_dim).step_by(GEMM_COLS) {
-                let cols = GEMM_COLS.min(value_dim - at);
-                for group in (0..count).step_by(GEMM_ROWS) {
-                    let rows = GEMM_ROWS.min(count - group);
-                    let weights = &scores[group * BLOCK..];
-                    let values = (&unpacked[at..], value_dim, n);
-                    let sums = &mut sums[group * value_dim + at..];
-                    kernels.gemm_apart(weights, BLOCK, rows, values, sums, value_dim, cols);
-                }
-            }
         });
+        for at in (0..value_dim).step_by(GEMM_COLS) {
+            let cols = GEMM_COLS.min(value_dim - at);
+            for group in (0..count).step_by(GEMM_ROWS) {
+                let rows = GEMM_ROWS.min(count - group);
+                let weights = &scores[group * BLOCK..];
+                let values = (&unpacked[at..], value_dim, n);
+                let sums = &mut sums[group * value_dim + at..];
+                kernels.gemm_apart(weights, BLOCK, rows, values, sums, value_dim, cols);
+            }
+        }
         first = end;
     }
     if sums_turned {

@@ -349,6 +349,37 @@ impl Model {
         self.encoder.is_some()
     }
 
+    /// Whether several texts can be read in one batch without knowing of each
+    /// other. Plain attention has to be all that tokens learn of others by. States
+    /// and convolutions go on from one row of a batch to the next.
+    pub(super) fn reads_texts_together(&self) -> bool {
+        let (config, weights) = (&self.config, &self.weights);
+        let plain = |layer: &LayerSpec| {
+            matches!(layer.mixer, Mixer::Attention | Mixer::Linear | Mixer::None)
+                && layer.beside.is_none()
+                && layer.mla.is_none()
+                && layer.index.is_none()
+                && layer.block_rows.is_none()
+                && layer.pool_floats == 0
+                && layer.taps.is_empty()
+        };
+        let extras = &weights.extras;
+        config.layers.iter().all(plain)
+            && config.slots.is_empty()
+            && config.passes.is_none()
+            && config.switch.is_none()
+            && config.cross.is_none()
+            && config.rwkv.is_none()
+            && !config.cca
+            && weights.inkling.is_none()
+            && weights.altup.is_none()
+            && extras.metis.is_none()
+            && extras.hyper.is_none()
+            && extras.engram.is_none()
+            && extras.residuals.is_none()
+            && extras.draft.is_none()
+    }
+
     /// The token that writing starts from in a model whose decoder attends to
     /// what an encoder made (T5, Cohere Transcribe). `None` for the others,
     /// which go on from the prompt.
