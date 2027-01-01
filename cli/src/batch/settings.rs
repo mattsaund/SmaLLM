@@ -66,7 +66,12 @@ impl Settings {
     }
 
     /// In words, what was otherwise in a job with these settings than it is `now`.
+    /// Nothing is known of a job whose journal has no settings. Those of 0.8.4 have
+    /// none.
     pub fn differences(&self, now: &Settings) -> Vec<String> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
         let all = self.0.iter().chain(&now.0);
         let names: BTreeSet<&str> = all.map(|(name, _)| &**name).collect();
         let mut differences = Vec::new();
@@ -153,6 +158,7 @@ mod tests {
                 "--top-k was not set and is 5",
             ]
         );
+        assert!(Settings::default().differences(&second).is_empty());
         assert_eq!(
             second.differences(&first)[2..4],
             [
