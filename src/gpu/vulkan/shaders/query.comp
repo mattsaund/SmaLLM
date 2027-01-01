@@ -49,7 +49,9 @@ void main() {
     if (has(ROW_NORM)) {
         norm = rare.q_scales.at[batch_row];
     }
-    float factor = attention_scale;
+    // Half of what rotated products are too large by. The other half is taken off
+    // the keys, so that both are about as large as they were.
+    float factor = attention_scale * inversesqrt(float(TURN));
     if (has(TEMPERATURE)) {
         factor *= rows.at[index].temperature;
     }
@@ -64,6 +66,7 @@ void main() {
         }
     }
     barrier();
+    turn_rows(0, DIM);
     if (gl_LocalInvocationIndex < ROW_QUADS) {
         uint quad = gl_LocalInvocationIndex;
         uint at = query_quads(head, batch_row) + (quad / 2) * 32 + (batch_row % 16) * 2 + quad % 2;

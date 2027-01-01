@@ -4,6 +4,7 @@
 
 mod adapters;
 mod hybrids;
+mod small;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,12 +30,21 @@ fn device() -> Option<DeviceInfo> {
 }
 
 fn session(model: &Arc<Model>, batch: usize, device: Option<DeviceInfo>) -> Session {
+    session_with(model, batch, device, CacheType::F16)
+}
+
+fn session_with(
+    model: &Arc<Model>,
+    batch: usize,
+    device: Option<DeviceInfo>,
+    cache: CacheType,
+) -> Session {
     let config = SessionConfig {
         n_ctx: 2048,
         threads: 2,
         batch,
         kernels: Some(kernels::exact()),
-        cache: CacheType::F16,
+        cache,
         device: match device {
             Some(info) => DeviceChoice::Devices(vec![info]),
             None => DeviceChoice::Cpu,
@@ -101,7 +111,13 @@ fn a_card_has_room_for_a_model_or_not() {
             memory: 8 << 30,
             available,
         };
-        plan::has_room(&model, &[card], wanted, 2048, 64, &rope, margin).unwrap()
+        let wanted = plan::Wanted {
+            layers: wanted,
+            n_ctx: 2048,
+            batch: 64,
+            cache: CacheType::F16,
+        };
+        plan::has_room(&model, &[card], wanted, &rope, margin).unwrap()
     };
     let all = model.config().n_layer;
     for wanted in [None, Some(1), Some(all)] {

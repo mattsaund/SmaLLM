@@ -206,6 +206,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   leaves is the same. The buffers of a model of this size take about 100 MB more on the
   card, and are only made where that is a small part of what is free. With `--batch`,
   `--repeatable` or `smallm batch` all batches have the same size as before.
+- **The key/value cache takes 44 percent less memory on graphics cards** with
+  `--cache-type q8`, which is also what a llama-server's `-ctk q8_0 -ctv q8_0` asks for.
+  Until now such a command was refused with a card named, and ran on the CPU without.
+  Keys and values are rounded as on the CPU, and a saved context goes on in either place.
+  This is for Vulkan.
 - **Less memory on a graphics card for the same batches.** What a network's activation
   makes takes the place of what it read.
 - **Qwen3-VL's encoder begins sooner.** The learned positions of its patches are

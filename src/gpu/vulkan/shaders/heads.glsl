@@ -5,6 +5,11 @@
 // keys of all heads and then their values, one head after another, as tiles
 // of 16 positions by 16 elements (`tiles.glsl`). Rows are padded to whole
 // tiles, and what was not written is zero.
+//
+// With `SMALL` the elements are bytes, in the same order, as the CPU's cache
+// has them (`Kernels::to_q8`). Every 32 of a row share a scale. The scales of
+// all rows come after the tiles, one head after another. Keys are rotated
+// before they are rounded, so queries are rotated too.
 
 #include "tiles.glsl"
 
@@ -52,6 +57,8 @@ const uint VALUES_ARE_KEYS = 262144;
 // Scores fall with the distance between the query's position and the key's,
 // by a slope of each head's own (ALiBi).
 const uint ALIBI = 524288;
+// Keys and values are 8-bit integers.
+const uint SMALL = 1048576;
 
 // Some drivers get tanh of large numbers wrong.
 float soft_capped(float value, float cap) {
@@ -68,9 +75,24 @@ const uint TILES = (DIM + 15) / 16;
 const uint ROW_QUADS = 2 * TILES;
 // Elements of a head that an invocation makes.
 const uint ROUNDS = (DIM + WIDTH - 1) / WIDTH;
+// Scales of a row with `SMALL`, one for each group of elements.
+const uint GROUP = 32;
+const uint GROUPS = (DIM + GROUP - 1) / GROUP;
+// Keys are rotated in blocks of so many elements: the largest power of two that
+// divides their length, up to 256. Those that values are read out of are not.
+const uint TWOS = DIM & (~DIM + 1);
+const bool TURNS = (FLAGS & SMALL) != 0 && (FLAGS & VALUES_ARE_KEYS) == 0;
+const uint TURN = TURNS ? (TWOS > 256 ? 256 : TWOS) : 1;
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) restrict writeonly buffer ChunkOut {
     uvec4 at[];
+};
+// Eight elements of a chunk of bytes.
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Eights {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer EightsOut {
+    uvec2 at[];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Table {
     Quads at[];
@@ -226,15 +248,28 @@ uint result_pair(uint row, uint column) {
     return tile_at(row, column, result_stride) / 2;
 }
 
-// Where a quad of a head's key for `slot` is in a chunk.
+// Where a quad of a head's key for `slot` is in a chunk, or eight bytes of it
+// with `SMALL`. Both are eight elements.
 uint key_at(uint kv_head, uint slot, uint quad) {
     return (kv_head * 256 + slot / 16 * 16) * ROW_QUADS + (quad / 2) * 32 + (slot % 16) * 2
         + quad % 2;
 }
 
+// A head's values are in a chunk as if they were the keys of one more.
+uint value_part(uint kv_head) {
+    return has(VALUES_ARE_KEYS) ? kv_head : kv_heads + kv_head;
+}
+
 // The same for its value.
 uint value_at(uint kv_head, uint slot, uint quad) {
-    return key_at(has(VALUES_ARE_KEYS) ? kv_head : kv_heads + kv_head, slot, quad);
+    return key_at(value_part(kv_head), slot, quad);
+}
+
+// Where the scale of a group of elements is with `SMALL`, in floats: of the key
+// for `slot` of head `part`, which may be the value of a head.
+uint scale_at(uint part, uint slot, uint group) {
+    uint parts = has(VALUES_ARE_KEYS) ? kv_heads : 2 * kv_heads;
+    return parts * 256 * 4 * TILES + (part * 256 + slot) * GROUPS + group;
 }
 
 // Where the queries of a head for the 16 rows around `row` start, among those
@@ -244,9 +279,12 @@ uint query_quads(uint head, uint row) {
     return (head * padded_rows + row / 16 * 16) * ROW_QUADS;
 }
 
-// The key and the value of one position.
-shared float new_key[DIM];
+// The key and the value of one position. With `SMALL` there is room for a query
+// behind the key, so that both can be rotated at once.
+shared float new_key[(FLAGS & SMALL) != 0 ? 2 * DIM : DIM];
 shared float new_value[DIM];
+// With `SMALL`, the scales of the key and then those of the value.
+shared float new_scales[2 * GROUPS];
 
 uvec4 packed_key(uint quad) {
     uvec4 result = uvec4(0);
@@ -276,4 +314,91 @@ vec4 low_half(uvec4 quad) {
 
 vec4 high_half(uvec4 quad) {
     return vec4(unpackHalf2x16(quad.z), unpackHalf2x16(quad.w));
+}
+
+// Rotates the elements from `first` to `end` of `new_key`: whole blocks, in which
+// element i becomes the sum of all elements j, with a minus where i & j has an odd
+// number of bits. Three of these bits are done at a time. All invocations take
+// part, and what they read has to be there.
+void turn_rows(uint first, uint end) {
+    const uint rounds = (2 * DIM + WIDTH - 1) / WIDTH;
+    [[unroll]] for (uint apart = 1; apart < TURN; apart *= 8) {
+        uint count = min(TURN / apart, 8);
+        float sums[rounds];
+        [[unroll]] for (uint n = 0; n < rounds; n++) {
+            uint j = first + gl_LocalInvocationIndex + n * WIDTH;
+            sums[n] = 0.0;
+            if (j < end) {
+                uint own = j / apart % count;
+                for (uint i = 0; i < count; i++) {
+                    float value = new_key[j - own * apart + i * apart];
+                    sums[n] += (bitCount(i & own) & 1) == 0 ? value : -value;
+                }
+            }
+        }
+        barrier();
+        [[unroll]] for (uint n = 0; n < rounds; n++) {
+            uint j = first + gl_LocalInvocationIndex + n * WIDTH;
+            if (j < end) {
+                new_key[j] = sums[n];
+            }
+        }
+        barrier();
+    }
+}
+
+// Makes the scales of the new key and value, which have to be there. A group's
+// largest number becomes 127.
+void scale_rows() {
+    uint group = gl_LocalInvocationIndex;
+    if (group < 2 * GROUPS) {
+        float most = 0.0;
+        for (uint i = 0; i < GROUP; i++) {
+            uint j = group % GROUPS * GROUP + i;
+            if (j < DIM) {
+                most = max(most, abs(group < GROUPS ? new_key[j] : new_value[j]));
+            }
+        }
+        new_scales[group] = most / 127.0;
+    }
+    barrier();
+}
+
+// Eight elements of the new key, or of the new value, as bytes.
+uvec2 rounded(bool of_key, uint quad) {
+    float scale = new_scales[(of_key ? 0 : GROUPS) + quad / 4];
+    float inverse = scale > 0.0 ? 1.0 / scale : 0.0;
+    uvec2 result = uvec2(0);
+    for (uint i = 0; i < 8; i++) {
+        uint j = 8 * quad + i;
+        if (j < DIM) {
+            float value = of_key ? new_key[j] : new_value[j];
+            result[i / 4] |= (uint(int(roundEven(value * inverse))) & 255u) << (8 * (i % 4));
+        }
+    }
+    return result;
+}
+
+// Writes eight rounded elements of the new key and value to the cache, and the scales
+// of every fourth of them.
+void keep_rounded(EightsOut chunk, uint kv_head, uint slot, uint quad, uvec2 key, uvec2 value) {
+    chunk.at[key_at(kv_head, slot, quad)] = key;
+    if (!has(VALUES_ARE_KEYS)) {
+        chunk.at[value_at(kv_head, slot, quad)] = value;
+    }
+    if (quad % 4 == 0) {
+        uint group = quad / 4;
+        Output(chunk).at[scale_at(kv_head, slot, group)] = new_scales[group];
+        if (!has(VALUES_ARE_KEYS)) {
+            Output(chunk).at[scale_at(kv_heads + kv_head, slot, group)]
+                = new_scales[GROUPS + group];
+        }
+    }
+}
+
+// Four elements of a row of bytes, without their scale.
+vec4 four_bytes(uint word) {
+    int bits = int(word);
+    return vec4(bitfieldExtract(bits, 0, 8), bitfieldExtract(bits, 8, 8),
+                bitfieldExtract(bits, 16, 8), bitfieldExtract(bits, 24, 8));
 }

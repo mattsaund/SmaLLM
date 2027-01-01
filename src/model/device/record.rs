@@ -32,6 +32,7 @@ use super::mixers::{DeviceConv, DeviceDelta, DeviceLightning, DeviceMamba, Mixer
 pub use super::streams::{DeviceAltup, DeviceAltupLayer};
 use crate::gpu::program::{CONSTANTS, Dispatch, Groups, Kernel, Program, Push, Span};
 use crate::model::config::{Activation, Config, Gating, LayerSpec, Rope, Temperature};
+use crate::model::kv::CacheType;
 
 /// The most rows that the kernel for few vectors takes.
 pub const FEW: usize = 8;
@@ -335,6 +336,8 @@ pub struct DeviceModel {
     pub weights: Weights,
     /// One past the last block that keeps something for later tokens.
     pub state_end: usize,
+    /// What the cache keeps keys and values as.
+    pub cache: CacheType,
     /// How the inputs of each layer are made, in a model whose layers have
     /// inputs of their own.
     pub inputs: Option<DeviceInputs>,
@@ -897,6 +900,20 @@ mod flag {
     pub const OWN_GAINS: u32 = 131072;
     pub const VALUES_ARE_KEYS: u32 = 262144;
     pub const ALIBI: u32 = 524288;
+    pub const SMALL: u32 = 1048576;
+}
+
+/// The tiles of a key that attention of many rows unpacks at a time from a cache of 8-bit
+/// integers: as many as shared memory has room for, beside what `attend_many.comp` keeps there
+/// for each of `rows` rows.
+fn slab(head_dim: usize, rows: usize, shared_memory: usize) -> u32 {
+    let sums = head_dim.next_multiple_of(16) + 4;
+    let floats = rows * (sums.max(64 + 4) + 16 + 4);
+    let bytes = |tiles: usize| 4 * floats + 64 * 8 * (4 * tiles + 2);
+    match head_dim > 64 && bytes(8) <= shared_memory {
+        true => 8,
+        false => 4,
+    }
 }
 
 impl Recorder<'_> {
@@ -1495,6 +1512,7 @@ impl Recorder<'_> {
         // The cache of latent attention keeps keys only, which are the values.
         let latent = matches!(layer.mixer, DeviceMixer::Latent(_));
         set(latent, flag::VALUES_ARE_KEYS);
+        set(model.cache == CacheType::Q8, flag::SMALL);
         let norm_flag = |norm: &Option<(Loaded, NormKind)>| match norm {
             Some((_, NormKind::Head)) => flag::HEAD_NORM,
             Some((_, NormKind::OwnGains)) => flag::HEAD_NORM | flag::OWN_GAINS,
@@ -1614,6 +1632,7 @@ impl Recorder<'_> {
         };
         constants[4] = rows;
         constants[5] = 128 / self.subgroup;
+        constants[6] = slab(spec.head_dim, rows as usize, self.shared_memory);
         reads[0] = query;
         let push = self.attention_push(layer, &None, (query, k, v), attended, active);
         self.program.dispatch(Dispatch {

@@ -557,7 +557,8 @@ impl Backend for Metal {
         // the norm's kernel as it is, but were not tried here. Apple's GPUs
         // read the logits where they are, so they need no `Top`. The shaders
         // have what encoders need, which was not tried here either. Products
-        // that are added to others (kind 3 of `MatMul`) are missing.
+        // that are added to others (kind 3 of `MatMul`) are missing, and so is
+        // the cache of bytes in `heads.metal`.
         match feature {
             Feature::Gemma
             | Feature::Embeddings
@@ -567,7 +568,8 @@ impl Backend for Metal {
             | Feature::Alibi
             | Feature::Top
             | Feature::Encoders
-            | Feature::Adapters => false,
+            | Feature::Adapters
+            | Feature::SmallCache => false,
         }
     }
 

@@ -852,7 +852,8 @@ impl Worker {
             .rev()
             .find(|&index| Context::keeps(c, index))
             .map_or(0, |index| index + 1);
-        let devices = Devices::open(&model, &shares, (batch, most), &scratch.rope, state_end)?;
+        let (rows, rope) = ((batch, most), &scratch.rope);
+        let devices = Devices::open(&model, &shares, rows, rope, state_end, config.cache)?;
         let most = devices.as_ref().map_or(batch, Devices::rows);
         // A GPU that runs layers takes its own time.
         let timed = devices.is_none();

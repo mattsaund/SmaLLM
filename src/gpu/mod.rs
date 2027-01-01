@@ -124,6 +124,8 @@ pub(crate) enum Feature {
     Encoders,
     /// LoRA adapters: kind 3 of `MatMul`, a product that is added to what is there.
     Adapters,
+    /// A key/value cache of 8-bit integers: flag `SMALL` of the attention shaders.
+    SmallCache,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

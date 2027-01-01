@@ -1245,7 +1245,12 @@ where the rows stand, the rotary tables and the tokens.
   only the wanted rows are computed, as a few rows are.
 - **The cache** is pages of 256 positions, which shaders find through a table
   of addresses. So it grows without moving, and conversations share pages. A
-  page that does not fit into the device's memory is in the system's.
+  page that does not fit into the device's memory is in the system's. With
+  `--cache-type q8` keys and values are rotated and rounded as the CPU does it, so a
+  saved context goes on in either place. The integers stand where the half floats
+  would, and the scales of a layer follow them. A prompt's shader unpacks 64 positions
+  of a head at a time into shared memory, where the matrix units take them as half
+  floats. Queries are not rounded there.
 - **Experts** are chosen on the device, by one subgroup for each row. The
   same projection of every expert is one matrix. For a few rows, each pair of
   a row and an expert it chose is a row of the products, which starts at that

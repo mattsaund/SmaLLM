@@ -36,6 +36,28 @@ shared vec4 parts[2 * WIDTH];
 const uint SHARES = WIDTH / ROW_QUADS;
 const uint SLOTS = (256 + SHARES - 1) / SHARES;
 
+// What the key for `slot` of a chunk of bytes scores with the query.
+float small_score(Eights chunk, uint kv_head, uint slot) {
+    uvec2 keys[ROW_QUADS];
+    float key_scales[GROUPS];
+    [[unroll]] for (uint quad = 0; quad < ROW_QUADS; quad++) {
+        keys[quad] = chunk.at[key_at(kv_head, slot, quad)];
+    }
+    [[unroll]] for (uint group = 0; group < GROUPS; group++) {
+        key_scales[group] = Floats(chunk).at[scale_at(kv_head, slot, group)];
+    }
+    float score = 0.0;
+    [[unroll]] for (uint group = 0; group < GROUPS; group++) {
+        float dotted = 0.0;
+        [[unroll]] for (uint quad = 4 * group; quad < min(4 * group + 4, ROW_QUADS); quad++) {
+            dotted += dot(four_bytes(keys[quad].x), query[2 * quad]);
+            dotted += dot(four_bytes(keys[quad].y), query[2 * quad + 1]);
+        }
+        score += key_scales[group] * dotted;
+    }
+    return score;
+}
+
 void main() {
     uint index = first_row + gl_WorkGroupID.y;
     uint head = gl_WorkGroupID.x;
@@ -115,7 +137,11 @@ void main() {
             if (has(HEAD_NORM) && has(NORM_AFTER)) {
                 made *= norms.x * new_query[n].gain;
             }
-            query[j >> 2][j & 3] = made * factor;
+            if (TURN > 1) {
+                new_key[DIM + j] = made * factor / float(TURN);
+            } else {
+                query[j >> 2][j & 3] = made * factor;
+            }
             if (has(FUSED)) {
                 made = turned(j, key[n], norms.y, turn[n]);
                 if (has(HEAD_NORM) && has(NORM_AFTER)) {
@@ -129,6 +155,18 @@ void main() {
         }
     }
     barrier();
+    if (TURN > 1) {
+        turn_rows(has(FUSED) ? 0 : DIM, 2 * DIM);
+        [[unroll]] for (uint n = 0; n < ROUNDS; n++) {
+            uint j = invocation + n * WIDTH;
+            if (j < DIM) {
+                query[j >> 2][j & 3] = new_key[DIM + j];
+            }
+        }
+    }
+    if (has(SMALL) && has(FUSED)) {
+        scale_rows();
+    }
 
     // Its own key and value join the cache. Every head that reads them makes
     // them, and the first one writes them.
@@ -136,7 +174,32 @@ void main() {
     uint own_chunk = position / 256;
     uint own_slot = position % 256;
     Quads chunk = row.table.at[layer * row.stride + own_chunk];
-    if (invocation < ROW_QUADS) {
+    if (has(SMALL) && invocation < ROW_QUADS) {
+        uint quad = invocation;
+        uint value_head = value_part(kv_head);
+        uvec2 key_bytes;
+        uvec2 value_bytes;
+        float key_scale;
+        float value_scale;
+        if (has(FUSED)) {
+            key_bytes = rounded(true, quad);
+            value_bytes = rounded(false, quad);
+            key_scale = new_scales[quad / 4];
+            value_scale = new_scales[GROUPS + quad / 4];
+            if (head % sharing == 0) {
+                keep_rounded(EightsOut(chunk), kv_head, own_slot, quad, key_bytes, value_bytes);
+            }
+        } else {
+            key_bytes = Eights(chunk).at[key_at(kv_head, own_slot, quad)];
+            value_bytes = Eights(chunk).at[key_at(value_head, own_slot, quad)];
+            key_scale = Floats(chunk).at[scale_at(kv_head, own_slot, quad / 4)];
+            value_scale = Floats(chunk).at[scale_at(value_head, own_slot, quad / 4)];
+        }
+        own_key[2 * quad] = key_scale * four_bytes(key_bytes.x);
+        own_key[2 * quad + 1] = key_scale * four_bytes(key_bytes.y);
+        own_value[2 * quad] = value_scale * four_bytes(value_bytes.x);
+        own_value[2 * quad + 1] = value_scale * four_bytes(value_bytes.y);
+    } else if (invocation < ROW_QUADS) {
         uint quad = invocation;
         uvec4 key_quad;
         uvec4 value_quad;
@@ -203,6 +266,10 @@ void main() {
         // Scores of two positions each.
         float score[2];
         [[unroll]] for (uint n = 0; n < 2; n++) {
+            if (has(SMALL)) {
+                score[n] = small_score(Eights(chunk), kv_head, invocation + n * WIDTH);
+                continue;
+            }
             uvec4 keys[ROW_QUADS];
             [[unroll]] for (uint quad = 0; quad < ROW_QUADS; quad++) {
                 keys[quad] = chunk.at[key_at(kv_head, invocation + n * WIDTH, quad)];
@@ -256,7 +323,27 @@ void main() {
         }
 
         // Values.
-        if (share < SHARES) {
+        if (has(SMALL) && share < SHARES) {
+            uint part = value_part(kv_head);
+            [[unroll]] for (uint block = 0; block < SLOTS; block += 8) {
+                uvec2 values[8];
+                float value_scales[8];
+                [[unroll]] for (uint i = 0; i < 8; i++) {
+                    uint slot = min(share + (block + i) * SHARES, 255);
+                    values[i] = Eights(chunk).at[key_at(part, slot, column)];
+                    value_scales[i] = Floats(chunk).at[scale_at(part, slot, column / 4)];
+                }
+                [[unroll]] for (uint i = 0; i < 8; i++) {
+                    uint slot = share + (block + i) * SHARES;
+                    if (slot < 256) {
+                        bool own = c == own_chunk && slot == own_slot;
+                        float weight = own ? 0.0 : weights[slot] * value_scales[i];
+                        low_sum += weight * four_bytes(values[i].x);
+                        high_sum += weight * four_bytes(values[i].y);
+                    }
+                }
+            }
+        } else if (share < SHARES) {
             [[unroll]] for (uint block = 0; block < SLOTS; block += 8) {
                 uvec4 values[8];
                 [[unroll]] for (uint i = 0; i < 8; i++) {

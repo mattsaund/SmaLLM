@@ -255,6 +255,7 @@ SmaLLM/
 │   │   ├── device/tests.rs  models on a GPU against the CPU's exact math
 │   │   ├── device/tests/adapters.rs  LoRA adapters there against the CPU's
 │   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there
+│   │   ├── device/tests/small.rs  a cache of 8-bit integers there against the CPU's
 │   │   ├── matmul.rs        the parallel matrix multiply
 │   │   ├── inputs.rs        what goes into each matrix, added up on demand
 │   │   ├── rope.rs          rotary positions

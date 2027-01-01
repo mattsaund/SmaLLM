@@ -871,9 +871,10 @@ impl Session {
     }
 
     /// Bytes of memory held for the context: the key/value cache and the
-    /// convolution state.
+    /// convolution state, here and on GPUs.
     pub fn cache_bytes(&self) -> usize {
-        self.context().bytes()
+        let context = self.context();
+        context.bytes() + context.kv.device_bytes() as usize
     }
 
     /// Starts or stops timing the stages of every forward pass. Starting

@@ -55,6 +55,7 @@ pub use cache::DeviceCache;
 pub(crate) use ends::{EndWeights, RowNorm};
 pub(crate) use maps::{DeviceMaps, Opened};
 pub use plan::Share;
+use plan::Wanted;
 use record::FEW;
 pub(crate) use record::Limits;
 use runner::{Goal, Input, Rows, Runner};
@@ -125,6 +126,19 @@ fn fresh(chosen: &[DeviceInfo]) -> Vec<DeviceInfo> {
     now
 }
 
+/// What a session with a context of `n_ctx` tokens asks of its GPUs.
+fn wanted(config: &SessionConfig, n_ctx: usize) -> Wanted {
+    Wanted {
+        layers: config.gpu_layers,
+        n_ctx,
+        batch: match config.batch {
+            0 => DEFAULT_BATCH_DEVICES,
+            chosen => chosen,
+        },
+        cache: config.cache,
+    }
+}
+
 /// The GPUs that run the last layers of a model and its output, in the order
 /// of their layers.
 pub struct Devices {
@@ -154,18 +168,9 @@ impl Devices {
             DeviceChoice::Auto => gpu::cards(),
             DeviceChoice::Devices(devices) => devices.clone(),
         };
-        let batch = match config.batch {
-            0 => DEFAULT_BATCH_DEVICES,
-            chosen => chosen,
-        };
-        let planned = match config.cache {
-            _ if devices.is_empty() => Ok(Vec::new()),
-            CacheType::F16 if gpu::SUPPORTED => {
-                plan::plan(model, &devices, config.gpu_layers, n_ctx, batch, rope)
-            }
-            _ => Err(Error::unsupported(
-                "a cache of anything but 16-bit floats, on a GPU",
-            )),
+        let planned = match devices.is_empty() {
+            true => Ok(Vec::new()),
+            false => plan::plan(model, &devices, wanted(config, n_ctx), rope),
         };
         match (&config.device, planned) {
             // What cannot run there runs on the CPU, unless it was asked for.
@@ -188,19 +193,13 @@ impl Devices {
     ) -> Option<bool> {
         let devices = match &config.device {
             _ if config.gpu_layers == Some(0) || !gpu::SUPPORTED => return None,
-            _ if config.cache != CacheType::F16 => return None,
             DeviceChoice::Cpu => return None,
             DeviceChoice::Auto => gpu::cards(),
             DeviceChoice::Devices(devices) => fresh(devices),
         };
-        let batch = match config.batch {
-            0 => DEFAULT_BATCH_DEVICES,
-            chosen => chosen,
-        };
-        let wanted = config.gpu_layers;
         match devices.is_empty() {
             true => None,
-            false => plan::has_room(model, &devices, wanted, n_ctx, batch, rope, margin).ok(),
+            false => plan::has_room(model, &devices, wanted(config, n_ctx), rope, margin).ok(),
         }
     }
 
@@ -214,20 +213,28 @@ impl Devices {
         rope: &RopeTables,
     ) -> usize {
         match config.batch == 0 && !config.steady {
-            true => plan::most_rows(model, shares, n_ctx, batch, rope),
+            true => {
+                let wanted = Wanted {
+                    batch,
+                    ..wanted(config, n_ctx)
+                };
+                plan::most_rows(model, shares, wanted, rope)
+            }
             false => batch,
         }
     }
 
     /// Loads layers as planned, for batches of up to `most` rows where the devices have
     /// matrix units, and of up to `batch` elsewhere. Layers from `state_end` on keep
-    /// nothing for later tokens. `None` for no layers.
+    /// nothing for later tokens, and the others keep keys and values as `cache` says.
+    /// `None` for no layers.
     pub fn open(
         model: &Model,
         shares: &[Share],
         (batch, most): (usize, usize),
         rope: &RopeTables,
         state_end: usize,
+        cache: CacheType,
     ) -> Result<Option<Devices>> {
         let first_layer = shares.first().map(|share| share.layers.start);
         let Some(first_layer) = first_layer.filter(|_| gpu::SUPPORTED) else {
@@ -237,7 +244,8 @@ impl Devices {
         for share in shares {
             let layers = share.layers.clone();
             let rows = (batch, most);
-            let runner = Runner::new(model, &share.info, layers, rows, rope, state_end)?;
+            let keeps = (state_end, cache);
+            let runner = Runner::new(model, &share.info, layers, rows, rope, keeps)?;
             runners.push(runner);
         }
         // What was read of the file to copy it is not needed here any more.

@@ -33,6 +33,7 @@ use crate::kernels::Kernels;
 use crate::model::Model;
 use crate::model::config::Config;
 use crate::model::forward::Each;
+use crate::model::kv::CacheType;
 use crate::model::media::is_media;
 use crate::model::rope::RopeTables;
 use crate::threads::ThreadPool;
@@ -396,13 +397,15 @@ impl Runner {
     /// Loads some layers of a model onto a device. The output comes along
     /// with the last one, and what makes embeddings with the first. Batches have up to
     /// `most` rows where the device has matrix units, which gain by more than `batch`.
+    /// Layers from `state_end` on keep nothing, the others their keys and values as
+    /// `cache` says.
     pub fn new(
         model: &Model,
         info: &DeviceInfo,
         layers: Range<usize>,
         (batch, most): (usize, usize),
         rope: &RopeTables,
-        state_end: usize,
+        (state_end, cache): (usize, CacheType),
     ) -> Result<Runner> {
         let (config, weights) = (model.config(), model.weights());
         let mut device = gpu::open(info)?;
@@ -463,6 +466,7 @@ impl Runner {
             output,
             weights: loaded,
             state_end,
+            cache,
             inputs,
             altup,
             precise: false,
@@ -504,6 +508,7 @@ impl Runner {
             weights,
             // Every block computes all rows to its end.
             state_end: usize::MAX,
+            cache: CacheType::F16,
             inputs: None,
             altup: None,
             precise: true,
@@ -772,6 +777,7 @@ impl Runner {
                 head_dim: layer.spec.head_dim,
                 window: widest_window(&self.model.config, layer.index),
                 values: layer.spec.mla.is_none(),
+                ty: self.model.cache,
             })
             .collect();
         let n_layer = self.model.config.n_layer;

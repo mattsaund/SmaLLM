@@ -68,7 +68,15 @@ void main() {
         }
     }
     barrier();
-    if (gl_LocalInvocationIndex < ROW_QUADS) {
+    if (has(SMALL)) {
+        turn_rows(0, DIM);
+        scale_rows();
+        if (gl_LocalInvocationIndex < ROW_QUADS) {
+            uint quad = gl_LocalInvocationIndex;
+            uvec2 value = has(VALUES_ARE_KEYS) ? uvec2(0) : rounded(false, quad);
+            keep_rounded(EightsOut(chunk), kv_head, slot, quad, rounded(true, quad), value);
+        }
+    } else if (gl_LocalInvocationIndex < ROW_QUADS) {
         uint quad = gl_LocalInvocationIndex;
         chunk.at[key_at(kv_head, slot, quad)] = packed_key(quad);
         if (!has(VALUES_ARE_KEYS)) {

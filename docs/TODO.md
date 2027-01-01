@@ -247,7 +247,12 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       as llama.cpp's CUDA build: fewer steps that wait for each other in their layers
       ([DEVELOPMENT.md](DEVELOPMENT.md)).
 - [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts.
-- [ ] An 8- or 4-bit key/value cache on GPUs, and faster attention at tens of thousands of tokens.
+- [x] An 8-bit key/value cache on graphics cards, in 56 percent of the memory of 16-bit floats, rounded as on the CPU.
+      Through Vulkan only so far.
+- [ ] A 4-bit key/value cache on GPUs: a program that packs a page once it is full, as the CPU does.
+- [ ] Attention of a single row at long contexts on GPUs. Each head is one workgroup, which goes through the whole
+      context, so a model with 16 heads keeps 16 of an RTX 4070's 46 cores busy. After 15,000 tokens llama.cpp's CUDA
+      build writes 1.1 to 1.7 times as fast as SmaLLM there. The context has to be shared out among more workgroups.
 - [ ] Guessing ahead that pays on GPUs. A batch of guesses takes about as long there as its tokens one by one: Llama 3.2
       1B copies a list at 358 tokens a second on an RTX 5060 Ti with 376 of 420 guesses right, and at 365 without.
       The logits of every guessed row are read back whole, where a single row gives its best 128. And a few rows cost

@@ -6,6 +6,9 @@
 //! a page stays where it is when the cache grows, and conversations that
 //! begin with the same tokens can share pages.
 //!
+//! Keys and values are half floats, or 8-bit integers as the CPU has them. Those
+//! have a scale for every 32, and the scales of a layer follow its integers.
+//!
 //! The states of the convolutions and recurrent blocks are kept beside it
 //! (`states.rs`).
 
@@ -16,7 +19,8 @@ use super::states::{StateLayout, States};
 use crate::error::Result;
 use crate::gpu::Backend;
 use crate::gpu::program::{Place, Program, Span};
-use crate::model::kv::{CHUNK_POSITIONS, HEAD_POSITIONS};
+use crate::kernels::Q8_GROUP;
+use crate::model::kv::{CHUNK_POSITIONS, CacheType, HEAD_POSITIONS};
 use crate::model::state::{Reader, Writer};
 
 /// A device that the sessions of a model share.
@@ -40,14 +44,36 @@ pub struct LayerShape {
     pub window: usize,
     /// Whether it keeps values. Latent attention reads them out of its keys.
     pub values: bool,
+    /// What it keeps them as: half floats or 8-bit integers.
+    pub ty: CacheType,
 }
 
 impl LayerShape {
-    /// Bytes of the layer's keys and values at 256 positions, which are half
-    /// floats. Heads are padded to whole tiles of 16 elements.
+    /// Bytes of the layer's keys and values at 256 positions.
     pub fn bytes(&self) -> u64 {
-        let width = self.head_dim.next_multiple_of(16);
-        (self.parts().len() * CHUNK_POSITIONS * width * 2) as u64
+        (self.parts().len() * CHUNK_POSITIONS * (self.row_bytes() + 4 * self.groups())) as u64
+    }
+
+    /// Bytes of a key or a value without its scales. Heads are padded to whole tiles of 16
+    /// elements.
+    fn row_bytes(&self) -> usize {
+        self.head_dim.next_multiple_of(16) * self.element()
+    }
+
+    /// Bytes of an element.
+    fn element(&self) -> usize {
+        match self.ty {
+            CacheType::Q8 => 1,
+            _ => 2,
+        }
+    }
+
+    /// Scales of a key or a value.
+    fn groups(&self) -> usize {
+        match self.ty {
+            CacheType::Q8 => self.head_dim.div_ceil(Q8_GROUP),
+            _ => 0,
+        }
     }
 
     /// The parts of a page that the layer has, by the heads they are for:
@@ -62,13 +88,27 @@ impl LayerShape {
 }
 
 impl LayerShape {
-    /// Where the elements of a row are in the layer's part of a page, in half
-    /// floats. The keys of head `part` come first, and then, as if they were
+    /// Where some rows of a part are in the layer's part of a page, piece by piece, in
+    /// the order in which the CPU's cache writes them: the scales of all of them, and then
+    /// the elements. The keys of head `part` come first, and then, as if they were
     /// more heads, the values.
-    fn places(&self, part: usize, slot: usize) -> impl Iterator<Item = usize> + use<> {
-        let width = self.head_dim.next_multiple_of(16);
-        let start = (part * CHUNK_POSITIONS + slot / 16 * 16) * width + slot % 16 * 16;
-        (0..self.head_dim).map(move |j| start + j / 16 * 256 + j % 16)
+    fn pieces(&self, part: usize, rows: &Range<usize>) -> Vec<Range<usize>> {
+        let scales = 4 * self.groups();
+        let first = self.parts().len() * CHUNK_POSITIONS * self.row_bytes();
+        let first = first + part * CHUNK_POSITIONS * scales;
+        let scales = first + rows.start * scales..first + rows.end * scales;
+        let mut pieces = Vec::with_capacity(1 + rows.len() * self.head_dim.div_ceil(16));
+        pieces.push(scales);
+        let element = self.element();
+        for slot in rows.clone() {
+            let tiles = (part * CHUNK_POSITIONS + slot / 16 * 16) * self.row_bytes();
+            for column in (0..self.head_dim).step_by(16) {
+                let start = tiles + (column * 16 + slot % 16 * 16) * element;
+                let count = (self.head_dim - column).min(16);
+                pieces.push(start..start + count * element);
+            }
+        }
+        pieces
     }
 }
 
@@ -313,7 +353,7 @@ impl DeviceCache {
     }
 
     /// Writes the keys and values of some rows of a layer's chunks, head by
-    /// head, as the CPU's cache of half floats does.
+    /// head, as the CPU's cache of the same type does.
     pub fn save(
         &self,
         layer: usize,
@@ -328,14 +368,14 @@ impl DeviceCache {
             chunks.push(self.read_back(group, shape, start, *chunk)?);
         }
         for head in 0..shape.heads {
-            for ((_, rows), values) in pieces.iter().zip(&chunks) {
+            for ((_, rows), bytes) in pieces.iter().zip(&chunks) {
                 for part in [head, shape.heads + head]
                     .into_iter()
                     .filter(|part| shape.parts().contains(part))
                 {
-                    let halves = rows.clone().flat_map(|slot| shape.places(part, slot));
-                    let row: Vec<u16> = halves.map(|place| values[place]).collect();
-                    out.u16s(&row)?;
+                    let pieces = shape.pieces(part, rows).into_iter();
+                    let row: Vec<&[u8]> = pieces.map(|piece| &bytes[piece]).collect();
+                    out.u8s(&row.concat())?;
                 }
             }
         }
@@ -349,9 +389,8 @@ impl DeviceCache {
         shape: LayerShape,
         start: u64,
         chunk: usize,
-    ) -> Result<Vec<u16>> {
-        let halves = shape.bytes() as usize / 2;
-        let mut values = vec![0u16; halves];
+    ) -> Result<Vec<u8>> {
+        let mut bytes = vec![0u8; shape.bytes() as usize];
         if let Some(Some(page)) = group.pages.get(chunk) {
             let mut open = lock(&self.device);
             let seen = open.allocate(shape.bytes(), Place::Readback)?;
@@ -361,12 +400,12 @@ impl DeviceCache {
             // SAFETY: the memory is mapped and as long as this, and the
             // device is done with it.
             unsafe {
-                let from: *const u16 = open.mapped(&seen).cast();
-                std::ptr::copy_nonoverlapping(from, values.as_mut_ptr(), halves);
+                let from: *const u8 = open.mapped(&seen).cast();
+                std::ptr::copy_nonoverlapping(from, bytes.as_mut_ptr(), bytes.len());
             }
             open.free(seen);
         }
-        Ok(values)
+        Ok(bytes)
     }
 
     /// Reads what [`save`](Self::save) wrote. There is room for it. What else
@@ -381,38 +420,40 @@ impl DeviceCache {
             return Ok(());
         };
         // Pieces of one chunk go there together.
-        let mut chunks: Vec<(usize, Vec<u16>)> = Vec::new();
+        let mut chunks: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut places = Vec::with_capacity(pieces.len());
         for (chunk, rows) in pieces {
             if chunks.last().is_none_or(|(last, _)| last != chunk) {
-                let values = match rows.start {
-                    0 => vec![0; shape.bytes() as usize / 2],
+                let bytes = match rows.start {
+                    0 => vec![0; shape.bytes() as usize],
                     _ => self.read_back(group, shape, start, *chunk)?,
                 };
-                chunks.push((*chunk, values));
+                chunks.push((*chunk, bytes));
             }
             places.push(chunks.len() - 1);
         }
         for head in 0..shape.heads {
             for ((_, rows), &place) in pieces.iter().zip(&places) {
-                let values = &mut chunks[place].1;
+                let bytes = &mut chunks[place].1;
                 for part in [head, shape.heads + head]
                     .into_iter()
                     .filter(|part| shape.parts().contains(part))
                 {
-                    let mut row = vec![0u16; rows.len() * shape.head_dim];
-                    input.u16s(&mut row)?;
-                    let places = rows.clone().flat_map(|slot| shape.places(part, slot));
-                    for (place, value) in places.zip(row) {
-                        values[place] = value;
+                    let each = shape.head_dim * shape.element() + 4 * shape.groups();
+                    let mut row = vec![0u8; rows.len() * each];
+                    input.u8s(&mut row)?;
+                    let mut row = &row[..];
+                    for piece in shape.pieces(part, rows) {
+                        let (own, rest) = row.split_at(piece.len());
+                        bytes[piece].copy_from_slice(own);
+                        row = rest;
                     }
                 }
             }
         }
         let mut open = lock(&self.device);
-        for (chunk, values) in chunks {
+        for (chunk, bytes) in chunks {
             if let Some(Some(page)) = group.pages.get(chunk) {
-                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
                 open.write(&page.span.slice(start, shape.bytes()), &bytes)?;
             }
         }

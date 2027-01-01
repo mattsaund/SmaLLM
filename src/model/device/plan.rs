@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::gpu::{self, DeviceInfo, DeviceKind, Feature};
 use crate::model::Model;
 use crate::model::config::Config;
-use crate::model::kv::CHUNK_POSITIONS;
+use crate::model::kv::{CHUNK_POSITIONS, CacheType};
 use crate::model::rope::RopeTables;
 use crate::model::weights::FeedForward;
 
@@ -29,6 +29,18 @@ const MORE_ROWS: usize = 4;
 
 /// The part of the free memory that the buffers for those may take, as 1 / this.
 const SMALL_PART: u64 = 16;
+
+/// What a session asks of the devices.
+#[derive(Clone, Copy)]
+pub struct Wanted {
+    /// How many layers they are to run, or as many as fit.
+    pub layers: Option<usize>,
+    pub n_ctx: usize,
+    /// Rows of a batch.
+    pub batch: usize,
+    /// What the cache keeps keys and values as.
+    pub cache: CacheType,
+}
 
 /// A part of the model on a device.
 pub struct Share {
@@ -68,15 +80,21 @@ impl Needs {
 pub fn plan(
     model: &Model,
     devices: &[DeviceInfo],
-    wanted: Option<usize>,
-    n_ctx: usize,
-    batch: usize,
+    wanted: Wanted,
     rope: &RopeTables,
 ) -> Result<Vec<Share>> {
     let (c, weights) = (model.config(), model.weights());
     let unsupported = |what: &str| Error::unsupported(format!("{what}, on a GPU"));
     if let Some(what) = model_lacks(c, weights) {
         return Err(unsupported(what));
+    }
+    let has = |feature| devices.iter().all(|info| gpu::has(info, feature));
+    match wanted.cache {
+        CacheType::F16 => {}
+        CacheType::Q8 if has(Feature::SmallCache) => {}
+        CacheType::Q8 => return Err(unsupported("a cache of 8-bit integers, with Metal")),
+        CacheType::Q4 => return Err(unsupported("a cache of 4-bit integers")),
+        CacheType::F32 => return Err(unsupported("a cache of 32-bit floats")),
     }
     // The inputs that layers have of their own are made where the first layer
     // runs, and only that device would have them.
@@ -89,7 +107,6 @@ pub fn plan(
         return Err(unsupported("weights that are stored folded"));
     }
     // The last layers, as far as the GPU knows them and a cut is possible.
-    let has = |feature| devices.iter().all(|info| gpu::has(info, feature));
     // A control vector adds to the output of blocks.
     let adapters = model.adapters();
     let steered = |index| adapters.direction(index).is_some() && !has(Feature::Steering);
@@ -130,8 +147,8 @@ pub fn plan(
     }
     // Metal reads weights in the file's own formats.
     let native = devices.iter().any(|info| info.backend == "Metal");
-    let needs = needs(model, n_ctx, batch, rope, (native, &has));
-    if let Some(wanted) = wanted {
+    let needs = needs(model, wanted, rope, (native, &has));
+    if let Some(wanted) = wanted.layers {
         // The caller knows better than what is reckoned here.
         let cut = c.n_layer - wanted.min(c.n_layer - first);
         let cut = (cut..=c.n_layer)
@@ -170,9 +187,7 @@ pub fn plan(
 pub fn has_room(
     model: &Model,
     devices: &[DeviceInfo],
-    wanted: Option<usize>,
-    n_ctx: usize,
-    batch: usize,
+    wanted: Wanted,
     rope: &RopeTables,
     margin: u64,
 ) -> Result<bool> {
@@ -184,32 +199,27 @@ pub fn has_room(
         devices
     };
     // As if they had more memory than there is.
-    let most = plan(model, &with(&|_| 1 << 60), wanted, n_ctx, batch, rope)?;
+    let most = plan(model, &with(&|_| 1 << 60), wanted, rope)?;
     let left = with(&|available| available.saturating_sub(margin));
-    let now = plan(model, &left, wanted, n_ctx, batch, rope)?;
-    if wanted.is_none() {
+    let now = plan(model, &left, wanted, rope)?;
+    if wanted.layers.is_none() {
         let first = |shares: &[Share]| shares.first().map(|share| share.layers.start);
         return Ok(first(&now) == first(&most));
     }
     // A number that somebody chose is not compared with what there is.
     let native = devices.iter().any(|info| info.backend == "Metal");
     let has = |feature| devices.iter().all(|info| gpu::has(info, feature));
-    let needs = needs(model, n_ctx, batch, rope, (native, &has));
+    let needs = needs(model, wanted, rope, (native, &has));
     let fits = |share: &Share| needs.of(&share.layers) <= budget(&share.info);
     Ok(now.iter().all(fits))
 }
 
 /// The rows that the buffers of the devices of `shares` are made for, where a batch has
-/// `batch` of them as long as others wait. A card reads a long prompt faster in larger
+/// as many as `wanted` says as long as others wait. A card reads a long prompt faster in larger
 /// ones, so there is room for up to [`MORE_ROWS`] times as many where that is a small part
 /// of what is free there. The CPU gains nothing by it, so all layers have to be on cards.
-pub fn most_rows(
-    model: &Model,
-    shares: &[Share],
-    n_ctx: usize,
-    batch: usize,
-    rope: &RopeTables,
-) -> usize {
+pub fn most_rows(model: &Model, shares: &[Share], wanted: Wanted, rope: &RopeTables) -> usize {
+    let batch = wanted.batch;
     let cards = shares
         .iter()
         .all(|share| share.info.kind == DeviceKind::Card);
@@ -217,7 +227,7 @@ pub fn most_rows(
         return batch;
     }
     let has = |feature| shares.iter().all(|share| gpu::has(&share.info, feature));
-    let needs = |rows: usize| needs(model, n_ctx, rows, rope, (false, &has));
+    let needs = |batch: usize| needs(model, Wanted { batch, ..wanted }, rope, (false, &has));
     let usual = needs(batch).buffers;
     let small = |rows: &usize| {
         let needs = needs(*rows);
@@ -292,14 +302,13 @@ fn split(
 /// have the features that `has` says.
 fn needs(
     model: &Model,
-    n_ctx: usize,
-    batch: usize,
+    wanted: Wanted,
     rope: &RopeTables,
     (native, has): (bool, &dyn Fn(Feature) -> bool),
 ) -> Needs {
     let (config, weights) = (model.config(), model.weights());
-    let chunks = n_ctx.div_ceil(CHUNK_POSITIONS).max(1) as u64;
-    let rows = batch.next_multiple_of(256);
+    let chunks = wanted.n_ctx.div_ceil(CHUNK_POSITIONS).max(1) as u64;
+    let rows = wanted.batch.next_multiple_of(256);
     // What experts sort their rows into, at most.
     let mut experts = 0;
     let states = StateLayout::new(config, 0..config.n_layer);
@@ -323,6 +332,7 @@ fn needs(
             head_dim: spec.head_dim,
             window: widest_window(config, index),
             values: spec.mla.is_none(),
+            ty: wanted.cache,
         };
         let cache = match spec.owns_kv() {
             true => shape.bytes() * chunks,
