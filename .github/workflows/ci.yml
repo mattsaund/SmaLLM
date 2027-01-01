@@ -282,8 +282,10 @@ jobs:
           name=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
           export "CARGO_TARGET_${name}_LINKER=rust-lld"
           if [ -n "${{ matrix.qemu }}" ]; then export "CARGO_TARGET_${name}_RUNNER=${{ matrix.qemu }}"; fi
-          # Static, so the test programs need no C library inside the emulator.
+          # Static, so the test programs need no C library inside the emulator. The
+          # examples in the documentation are built with flags of their own.
           export "CARGO_TARGET_${name}_RUSTFLAGS=-C target-feature=+crt-static"
+          export "RUSTDOCFLAGS=-C target-feature=+crt-static"
           cargo test --locked --target ${{ matrix.target }} --no-fail-fast ${{ matrix.tests || '--workspace' }}
 
   # RISC-V's vectors have no fixed size, and the kernels differ with it. Each
@@ -339,7 +341,8 @@ jobs:
     name: test on ${{ matrix.name }}
     needs: models
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Haiku takes 22 minutes to build the tests, and 42 where the machine is slow.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
