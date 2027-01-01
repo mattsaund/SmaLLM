@@ -328,6 +328,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Guesses no longer change an answer with `--cache-type q4`.** When part of that
   cache was packed into 4 bits, tokens that were computed in the same step saw it
   packed a little too early. The other caches were not affected.
+- **Nor do they on graphics cards**, where the last digits of a token's scores depended on
+  whether others were computed in the same step, guesses or the tokens of other
+  conversations. That was so for models whose feed-forward networks are 2,048 or more wide.
 - A recording at an odd rate, such as 44,099 samples a second, no longer takes
   gigabytes of memory where Fish S2 Pro or Drama 3 clones its voice.
 - A call without arguments stays in a conversation with Apertus 1.5, whose

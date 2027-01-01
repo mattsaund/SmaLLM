@@ -2884,7 +2884,8 @@ impl Recorder<'_> {
             gained = (copy, next);
             writes.push(copy);
         }
-        let gated = matches!(input, Input::Gated { .. });
+        // The rows of a prompt need not have the digits of single ones.
+        let gated = matches!(input, Input::Gated { .. }) && chunks == 1;
         let (per_group, subgroups) = self.matvec_shape(vectors, matrix.cols.div_ceil(32), gated);
         let constants = [
             self.subgroup * subgroups,
@@ -2940,16 +2941,26 @@ impl Recorder<'_> {
     /// it for all of its columns again, so each takes more rows, and the
     /// columns of wide rows are split between subgroups. That made the down
     /// projections of Qwen3.5 0.8B and LFM2.5 350M a third faster.
+    ///
+    /// Subgroups add up in another order than one alone, which changes the last
+    /// digit. So several vectors are split as one is, and a row has the same
+    /// digits whatever comes with it. With twice the rows that is as fast as one
+    /// subgroup was.
     fn matvec_shape(&self, vectors: usize, groups: usize, gated: bool) -> (u32, u32) {
-        match vectors {
-            1 if gated && groups >= 64 => {
-                let split = (groups.div_ceil(32) as u32).next_power_of_two();
-                (self.rows_at_once, split.min(self.matvec_subgroups))
-            }
-            1 => (self.rows_alone, 1),
-            ..=4 => (self.rows_at_once, 1),
-            _ => (self.rows_at_once / 2, 1),
-        }
+        let split = match gated && groups >= 64 {
+            true => (groups.div_ceil(32) as u32).next_power_of_two(),
+            false => 1,
+        };
+        let split = split.min(self.matvec_subgroups);
+        let rows = match vectors {
+            1 if split > 1 => self.rows_at_once,
+            1 => self.rows_alone,
+            ..=4 if split > 1 => 2 * self.rows_at_once,
+            ..=4 => self.rows_at_once,
+            _ if split > 1 => self.rows_at_once,
+            _ => self.rows_at_once / 2,
+        };
+        (rows, split)
     }
 
     /// Scores every expert for `count` rows of `input`, which are rows of

@@ -576,31 +576,49 @@ fn plain(arch: &'static str) -> Arc<Model> {
     Arc::new(Model::from_bytes(tiny.build()).unwrap())
 }
 
+/// Guesses, and the steps of several conversations at once, have the logits of single
+/// tokens to the last bit.
 #[test]
 #[ignore = "needs a GPU"]
 fn a_few_rows_are_those_of_single_tokens() {
     let Some(info) = device() else { return };
+    let mut models = Vec::new();
     for arch in [
         "llama", "qwen3", "gemma2", "phi2", "olmo2", "glm4", "gptneox", "spark2_5",
     ] {
-        for ty in [TensorType::F32, TensorType::Q8_0] {
-            let model = Arc::new(Model::from_bytes(TinyModel::new(arch, ty).build()).unwrap());
-            let tokens = random_tokens(&model, 40);
-            let mut one = session(&model, 64, Some(info.clone()));
-            let mut several = session(&model, 64, Some(info.clone()));
-            one.eval(&tokens[..20]).unwrap();
-            several.eval(&tokens[..20]).unwrap();
-            for guesses in tokens[20..].chunks(several.max_rows()) {
-                several.eval_rows(guesses).unwrap();
-                for (row, &token) in guesses.iter().enumerate() {
-                    one.eval(&[token]).unwrap();
-                    assert!(
-                        one.logits() == several.row_logits(row),
-                        "{arch} {ty:?}: row {row} of {} differs by {}",
-                        guesses.len(),
-                        difference(one.logits(), several.row_logits(row))
-                    );
-                }
+        models.extend([TensorType::F32, TensorType::Q8_0].map(|ty| (TinyModel::new(arch, ty), ty)));
+    }
+    // Networks so wide that subgroups share out the columns of their last projection.
+    for arch in ["llama", "gemma2", "phi2"] {
+        for n_ff in [2048, 3072, 8448] {
+            for ty in [TensorType::Q8_0, TensorType::Q4K] {
+                let mut tiny = TinyModel::new(arch, ty);
+                tiny.n_ff = n_ff;
+                models.push((tiny, ty));
+            }
+        }
+    }
+    for (tiny, ty) in models {
+        let model = Arc::new(Model::from_bytes(tiny.build()).unwrap());
+        let tokens = random_tokens(&model, 40);
+        let mut one = session(&model, 64, Some(info.clone()));
+        let mut several = session(&model, 64, Some(info.clone()));
+        one.eval(&tokens[..20]).unwrap();
+        several.eval(&tokens[..20]).unwrap();
+        let mut rest = &tokens[20..];
+        for rows in [2, 3, 4, 5, 6].map(|rows| several.max_rows().min(rows)) {
+            let (guesses, later) = rest.split_at(rows);
+            rest = later;
+            several.eval_rows(guesses).unwrap();
+            for (row, &token) in guesses.iter().enumerate() {
+                one.eval(&[token]).unwrap();
+                assert!(
+                    one.logits() == several.row_logits(row),
+                    "{} {ty:?}, a network of {}: row {row} of {rows} differs by {}",
+                    tiny.arch,
+                    tiny.n_ff,
+                    difference(one.logits(), several.row_logits(row))
+                );
             }
         }
     }
