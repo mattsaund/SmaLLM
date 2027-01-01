@@ -250,7 +250,7 @@ pub fn format(
             Ok(Json::object([
                 kind,
                 ("boxes", Json::Array(boxes.collect())),
-                ("count", Json::Whole(count as i128)),
+                ("count", Json::whole(count as i128)),
                 ("at_least", Json::Bool(count > 0 && count == *most)),
                 ("presence", Json::Array(presence)),
             ]))

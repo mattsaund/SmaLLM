@@ -345,8 +345,8 @@ impl JsonReader<'_> {
         let digits = &rest[..length];
         self.at += length;
         if !digits.contains(['.', 'e', 'E']) {
-            if let Ok(whole) = digits.parse() {
-                return Ok(Value::Int(whole));
+            if let Ok(whole) = digits.parse::<i128>() {
+                return Ok(Value::int(whole));
             }
         }
         match digits.parse::<f64>() {

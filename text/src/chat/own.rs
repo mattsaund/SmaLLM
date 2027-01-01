@@ -523,7 +523,7 @@ impl OwnTemplate {
                 };
                 variables.push(("thinking_mode", Value::own(mode)));
                 if chosen == Thinking::Off {
-                    variables.push(("thinking_budget", Value::Int(0)));
+                    variables.push(("thinking_budget", Value::int(0)));
                 }
             }
         }
@@ -727,7 +727,7 @@ mod tests {
                 name: tools::PROBE_NAME.to_string(),
                 arguments: Json::object([
                     (tools::PROBE_KEYS[0], Json::string(text)),
-                    (tools::PROBE_KEYS[1], Json::Whole(number)),
+                    (tools::PROBE_KEYS[1], Json::whole(number)),
                 ])
                 .to_text(),
             })

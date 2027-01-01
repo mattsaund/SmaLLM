@@ -1,6 +1,7 @@
 //! Turns the tokens of a template into a tree.
 
 use super::lexer::Token;
+use crate::json::Whole;
 
 /// How deep statements and expressions may be nested.
 const MAX_DEPTH: usize = 128;
@@ -70,7 +71,7 @@ pub struct Arguments {
 pub enum Expr {
     None,
     Bool(bool),
-    Int(i128),
+    Int(Whole),
     Float(f64),
     Str(String),
     Name(String),

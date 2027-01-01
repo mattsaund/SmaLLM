@@ -80,7 +80,7 @@ impl Settings {
         // The later Nemotrons list what each layer is.
         let listed = config.get("layers_block_type").and_then(Json::as_array);
         if let Some(count) = listed.map(<[Json]>::len) {
-            config.set("num_hidden_layers", Json::Whole(count as i128));
+            config.set("num_hidden_layers", Json::whole(count as i128));
         }
         let layers = config.needed(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?;
         let layers = few(layers, "layers")?;
@@ -123,9 +123,9 @@ impl Settings {
         if let Some(multiple) = self.multiple_of_tokens()? {
             let tokens = self.config.needed(&["vocab_size"])?;
             let all = filled(tokens, multiple)?;
-            self.config.set("vocab_size", Json::Whole(all as i128));
+            self.config.set("vocab_size", Json::whole(all as i128));
             // A Granite still says how many it has without the ones that fill up.
-            let tokens = Json::Whole(tokens as i128);
+            let tokens = Json::whole(tokens as i128);
             self.config.set("unfilled_vocab_size", tokens);
         }
         if matches!(self.family.kind, Kind::Mamba | Kind::Mamba2) {
@@ -137,7 +137,7 @@ impl Settings {
             .first(&["num_key_value_heads", "n_kv_heads"])
             .is_none()
         {
-            config.set("num_key_value_heads", Json::Whole(heads as i128));
+            config.set("num_key_value_heads", Json::whole(heads as i128));
         }
         let computes_head = matches!(
             self.family.name,
@@ -148,7 +148,7 @@ impl Settings {
         );
         if computes_head && config.get("head_dim").is_none() {
             let width = config.needed(&["hidden_size"])? / heads;
-            config.set("head_dim", Json::Whole(width as i128));
+            config.set("head_dim", Json::whole(width as i128));
         }
         match self.family.kind {
             // The larger ones have no use for theirs.
@@ -162,7 +162,7 @@ impl Settings {
             }
             Kind::Lfm2 => {
                 let size = feed_forward_of_lfm2(config)?;
-                config.set("computed_feed_forward", Json::Whole(size as i128));
+                config.set("computed_feed_forward", Json::whole(size as i128));
             }
             Kind::Gemma3n => self.complete_gemma3n(),
             Kind::NemotronH => self.complete_nemotron_h()?,
@@ -177,7 +177,7 @@ impl Settings {
             }
             _ if self.family.name == "smollm3" && config.get("no_rope_layers").is_none() => {
                 let every = config.needed(&["no_rope_layer_interval"])?.max(1);
-                let turns = |layer| Json::Whole(((layer + 1) % every != 0).into());
+                let turns = |layer| Json::whole(((layer + 1) % every != 0).into());
                 config.set(
                     "no_rope_layers",
                     Json::Array((0..self.layers).map(turns).collect()),

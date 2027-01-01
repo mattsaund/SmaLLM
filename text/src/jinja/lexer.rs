@@ -6,6 +6,8 @@
 //! inside a tag takes all white space on that side, and a plus sign turns
 //! the rules off.
 
+use crate::json::Whole;
+
 /// A piece of a template.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Token {
@@ -19,7 +21,7 @@ pub enum Token {
     BlockClose,
     Name(String),
     Str(String),
-    Int(i128),
+    Int(Whole),
     Float(f64),
     /// An operator or a bracket.
     Op(&'static str),
@@ -253,7 +255,7 @@ impl Lexer<'_> {
         let token = if float {
             Token::Float(text.parse().map_err(|_| self.error("malformed number"))?)
         } else {
-            Token::Int(text.parse().map_err(bad)?)
+            Token::Int(text.parse::<i128>().map_err(bad)?.into())
         };
         self.tokens.push(token);
         self.pos += end;

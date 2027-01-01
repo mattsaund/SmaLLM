@@ -29,13 +29,13 @@ fn another(rng: &mut Rng) -> Json {
         0 => Json::Null,
         1 => Json::Bool(true),
         2 => Json::Bool(false),
-        3 => Json::Whole(0),
-        4 => Json::Whole(1),
-        5 => Json::Whole(-1),
-        6 => Json::Whole(7),
-        7 => Json::Whole(u32::MAX.into()),
-        8 => Json::Whole(i64::MAX.into()),
-        9 => Json::Whole(i128::MAX),
+        3 => Json::whole(0),
+        4 => Json::whole(1),
+        5 => Json::whole(-1),
+        6 => Json::whole(7),
+        7 => Json::whole(u32::MAX.into()),
+        8 => Json::whole(i64::MAX.into()),
+        9 => Json::whole(i128::MAX),
         10 => Json::Real(0.5),
         11 => Json::Real(-1e300),
         12 => Json::string(""),
@@ -68,14 +68,16 @@ fn change(json: &mut Json, rng: &mut Rng) {
             }
         }
         // One that is only a little wrong gets further.
-        Json::Whole(number) if goes_deeper => {
-            *number = match below(rng, 5) {
+        Json::Whole(whole) if goes_deeper => {
+            let number = whole.get();
+            let other = match below(rng, 5) {
                 0 => number.saturating_add(1),
                 1 => number.saturating_sub(1),
                 2 => number.saturating_mul(2),
-                3 => *number / 2,
+                3 => number / 2,
                 _ => number.saturating_mul(100_000),
-            }
+            };
+            *whole = other.into();
         }
         _ => *json = another(rng),
     }
@@ -238,11 +240,11 @@ fn member<'a>(json: &'a mut Json, key: &str) -> Option<&'a mut Json> {
 /// conversions is done. Says what is not as it should be.
 fn with_wrong_numbers(step: usize) -> Vec<String> {
     let wrong = [
-        Json::Whole(u32::MAX.into()),
-        Json::Whole(i64::MAX.into()),
-        Json::Whole(1 << 20),
-        Json::Whole(0),
-        Json::Whole(-1),
+        Json::whole(u32::MAX.into()),
+        Json::whole(i64::MAX.into()),
+        Json::whole(1 << 20),
+        Json::whole(0),
+        Json::whole(-1),
         Json::Real(1e300),
         Json::Real(0.5),
     ];

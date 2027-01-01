@@ -360,7 +360,7 @@ impl<'t> Interpreter<'t> {
                 Value::Float(value) => Value::Float(-value),
                 other => {
                     let whole = other.integer().and_then(i128::checked_neg);
-                    Value::Int(whole.ok_or_else(|| format!("minus a '{}'", other.kind()))?)
+                    Value::int(whole.ok_or_else(|| format!("minus a '{}'", other.kind()))?)
                 }
             },
             Expr::And(left, right) => {
@@ -563,7 +563,7 @@ fn nth(value: &Value, at: usize) -> Value {
 /// What a loop knows about itself.
 fn loop_field(state: &Loop, name: &str) -> Value {
     let (index, length) = (state.index, state.items.len());
-    let count = |n: usize| Value::Int(n as i128);
+    let count = |n: usize| Value::int(n as i128);
     match name {
         "index" => count(index + 1),
         "index0" => count(index),
@@ -692,7 +692,7 @@ fn binary(op: &str, left: &Value, right: &Value) -> Outcome<Value> {
             return Ok(Value::Tuple(Rc::new([&a[..], &b[..]].concat())));
         }
         ("*", Value::Str(text), Value::Int(count)) | ("*", Value::Int(count), Value::Str(text)) => {
-            let count = usize::try_from(*count).unwrap_or(0);
+            let count = usize::try_from(count.get()).unwrap_or(0);
             if text.as_str().len().saturating_mul(count) > MAX_TEXT {
                 return Err("a text is too long".to_string());
             }
@@ -701,7 +701,7 @@ fn binary(op: &str, left: &Value, right: &Value) -> Outcome<Value> {
             return Ok(Value::Str(out.finish()));
         }
         ("*", Value::List(items), Value::Int(count)) => {
-            let count = usize::try_from(*count).unwrap_or(0);
+            let count = usize::try_from(count.get()).unwrap_or(0);
             let items = items.borrow();
             if items.len().saturating_mul(count) > MAX_ITEMS {
                 return Err("a list is too long".to_string());
@@ -737,7 +737,7 @@ fn binary(op: &str, left: &Value, right: &Value) -> Outcome<Value> {
             _ => None,
         };
         match (exact, op) {
-            (Some(value), _) => return Ok(Value::Int(value)),
+            (Some(value), _) => return Ok(Value::int(value)),
             (None, "/") | (None, "**") => {}
             (None, _) => return Err("a number is out of range".to_string()),
         }

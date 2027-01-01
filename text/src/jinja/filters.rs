@@ -93,7 +93,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
         "safe" | "string" => Value::Str(text()),
         "list" => Value::list(items(&value)?),
         "length" | "count" => match value.length() {
-            Some(length) => Value::Int(length as i128),
+            Some(length) => Value::int(length as i128),
             None => return Err(format!("a '{}' has no length", value.kind())),
         },
         "default" | "d" => {
@@ -148,7 +148,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
         },
         "dictsort" => {
             let by_value = args.get(1, "by").and_then(Value::as_str) == Some("value");
-            let column = Value::Int(i128::from(by_value));
+            let column = Value::int(i128::from(by_value));
             let sorted = sort(
                 items(&pairs(&value))?,
                 Some(&column),
@@ -206,7 +206,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
             sorted.into_iter().next().unwrap_or_default()
         }
         "sum" => {
-            let mut total = args.get(1, "start").cloned().unwrap_or(Value::Int(0));
+            let mut total = args.get(1, "start").cloned().unwrap_or(Value::int(0));
             for item in items(&value)? {
                 let item = match args.get(0, "attribute") {
                     Some(path) => attribute(&item, path),
@@ -214,7 +214,8 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
                 };
                 total = match (&total, &item) {
                     (Value::Int(a), Value::Int(b)) => {
-                        Value::Int(a.checked_add(*b).ok_or("a number is out of range")?)
+                        let sum = a.get().checked_add(b.get());
+                        Value::int(sum.ok_or("a number is out of range")?)
                     }
                     _ => match (total.number(), item.number()) {
                         (Some(a), Some(b)) => Value::Float(a + b),
@@ -314,9 +315,9 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
             Value::list(parts.into_iter().map(Value::list).collect())
         }
         "int" => {
-            let default = args.get(0, "default").cloned().unwrap_or(Value::Int(0));
+            let default = args.get(0, "default").cloned().unwrap_or(Value::int(0));
             match &value {
-                Value::Float(number) => Value::Int(*number as i128),
+                Value::Float(number) => Value::int(*number as i128),
                 Value::Str(text) => {
                     let text = text.as_str().trim();
                     // Python's whole numbers have no end. A text whose
@@ -324,12 +325,12 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
                     // where its float would be cut off.
                     let fits = |value: &f64| value.abs() < 1.7e38;
                     match (text.parse::<i128>(), text.parse::<f64>()) {
-                        (Ok(value), _) => Value::Int(value),
-                        (_, Ok(value)) if fits(&value) => Value::Int(value as i128),
+                        (Ok(value), _) => Value::int(value),
+                        (_, Ok(value)) if fits(&value) => Value::int(value as i128),
                         _ => default,
                     }
                 }
-                other => other.integer().map_or(default, Value::Int),
+                other => other.integer().map_or(default, Value::int),
             }
         }
         "float" => {
@@ -343,7 +344,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
             Value::Float(number) => Value::Float(number.abs()),
             other => {
                 let whole = other.integer().and_then(i128::checked_abs);
-                Value::Int(whole.ok_or_else(|| format!("abs of a '{}'", other.kind()))?)
+                Value::int(whole.ok_or_else(|| format!("abs of a '{}'", other.kind()))?)
             }
         },
         "round" => {
@@ -386,7 +387,7 @@ pub fn filter(name: &str, value: Value, args: &Args) -> Outcome<Value> {
                 .replace('\'', "&#39;")
                 .replace('"', "&#34;")
         })),
-        "wordcount" => Value::Int(text().as_str().split_whitespace().count() as i128),
+        "wordcount" => Value::int(text().as_str().split_whitespace().count() as i128),
         "format" => Value::Str(percent_format(&text(), &args.positional)?),
         "attr" => attribute(&value, args.get(0, "name").unwrap_or(&Value::Undefined)),
         _ => return Err(format!("unknown filter '{name}'")),
@@ -484,7 +485,7 @@ pub fn function(name: &str, args: Args) -> Outcome<Value> {
                 if numbers.len() >= MAX_ITEMS {
                     return Err("a range is too long".to_string());
                 }
-                numbers.push(Value::Int(at));
+                numbers.push(Value::int(at));
                 at = at.saturating_add(step);
             }
             Value::list(numbers)
@@ -590,12 +591,12 @@ pub fn method(value: &Value, name: &str, args: &Args) -> Outcome<Value> {
                 "count" => {
                     let item = first();
                     let list = list.borrow();
-                    Value::Int(list.iter().filter(|known| known.equals(&item)).count() as i128)
+                    Value::int(list.iter().filter(|known| known.equals(&item)).count() as i128)
                 }
                 "index" => {
                     let item = first();
                     let at = list.borrow().iter().position(|known| known.equals(&item));
-                    Value::Int(at.ok_or("the item is not in the list")? as i128)
+                    Value::int(at.ok_or("the item is not in the list")? as i128)
                 }
                 _ => return unknown(),
             })
@@ -729,14 +730,14 @@ fn text_method(text: &Text, name: &str, args: &Args) -> Outcome<Value> {
                 _ => whole.find(sub.as_str()),
             };
             match found {
-                Some(at) => Value::Int(whole[..at].chars().count() as i128),
+                Some(at) => Value::int(whole[..at].chars().count() as i128),
                 None if name == "index" => return Err("the text is not in it".to_string()),
-                None => Value::Int(-1),
+                None => Value::int(-1),
             }
         }
         "count" => {
             let sub = args.text(0, "sub")?;
-            Value::Int(match sub.as_str().is_empty() {
+            Value::int(match sub.as_str().is_empty() {
                 true => whole.chars().count() as i128 + 1,
                 false => whole.matches(sub.as_str()).count() as i128,
             })

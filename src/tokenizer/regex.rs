@@ -86,6 +86,34 @@ enum Node {
     WordBoundary,
 }
 
+/// A set of ASCII characters, one bit for each.
+///
+/// Two words do the work of an `u128`, which has to lie at a multiple of 16
+/// bytes. Not every stack has such places, see `smallm_text::json::Whole`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ascii([u64; 2]);
+
+impl Ascii {
+    /// The characters that `belongs` says yes to.
+    fn of(belongs: impl Fn(char) -> bool) -> Ascii {
+        let word = |first: u8| {
+            (0..64).fold(0, |bits, at| {
+                bits | u64::from(belongs((first + at) as char)) << at
+            })
+        };
+        Ascii([word(0), word(64)])
+    }
+
+    /// Whether `c`, which is an ASCII character, is in the set.
+    fn has(self, c: char) -> bool {
+        self.0[c as usize / 64] >> (c as usize % 64) & 1 == 1
+    }
+
+    fn union(self, other: Ascii) -> Ascii {
+        Ascii([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+    }
+}
+
 /// A set of characters.
 #[derive(Clone, Debug, Default)]
 struct Class {
@@ -94,7 +122,7 @@ struct Class {
     /// Members must also be members of this class: `[a&&[b]]`.
     and: Option<Box<Class>>,
     /// Membership of the 128 ASCII characters, worked out once.
-    ascii: u128,
+    ascii: Ascii,
 }
 
 /// One part of a class.
@@ -142,7 +170,7 @@ impl Item {
 impl Class {
     fn contains(&self, c: char) -> bool {
         if c.is_ascii() {
-            return self.ascii >> (c as u32) & 1 == 1;
+            return self.ascii.has(c);
         }
         self.contains_slow(c)
     }
@@ -162,9 +190,7 @@ impl Class {
         if let Some(other) = self.and.take() {
             self.and = Some(Box::new(other.finish()));
         }
-        self.ascii = (0u8..128).fold(0u128, |bits, byte| {
-            bits | (u128::from(self.contains_slow(byte as char)) << byte)
-        });
+        self.ascii = Ascii::of(|c| self.contains_slow(c));
         self
     }
 }
@@ -177,7 +203,7 @@ fn is_word(c: char) -> bool {
 /// The characters a match can start with.
 #[derive(Clone, Copy, Debug, Default)]
 struct First {
-    ascii: u128,
+    ascii: Ascii,
     /// Whether a character beyond ASCII may start a match.
     other: bool,
     /// Whether a match may be empty, which rules out skipping ahead.
@@ -187,7 +213,7 @@ struct First {
 impl First {
     fn union(self, other: First) -> First {
         First {
-            ascii: self.ascii | other.ascii,
+            ascii: self.ascii.union(other.ascii),
             other: self.other || other.other,
             empty: self.empty || other.empty,
         }
@@ -196,7 +222,7 @@ impl First {
     fn may_start(&self, c: char) -> bool {
         self.empty
             || if c.is_ascii() {
-                self.ascii >> (c as u32) & 1 == 1
+                self.ascii.has(c)
             } else {
                 self.other
             }
@@ -613,11 +639,7 @@ impl Node {
                 }
             }
             Node::Char(c) => First {
-                ascii: if c.is_ascii() {
-                    1u128 << (*c as u32)
-                } else {
-                    0
-                },
+                ascii: Ascii::of(|ascii| ascii == *c),
                 other: !c.is_ascii(),
                 empty: false,
             },
@@ -973,6 +995,24 @@ mod tests {
         assert_eq!(pieces("a+?", "aaa"), ["a", "a", "a"]);
         // `\s+(?!\S)` gives back one space so the last one joins the word.
         assert_eq!(pieces("\\s+(?!\\S)|\\S+", "a   b"), ["a", "  ", " ", "b"]);
+    }
+
+    /// The set of ASCII characters says for each of them what the class says.
+    #[test]
+    fn classes_know_every_ascii_character() {
+        let odd = Ascii::of(|c| c as u32 % 2 == 1);
+        let letters = Ascii::of(|c| c.is_ascii_alphabetic());
+        let both = odd.union(letters);
+        for c in (0u8..128).map(char::from) {
+            assert_eq!(odd.has(c), c as u32 % 2 == 1, "{c:?}");
+            assert_eq!(both.has(c), odd.has(c) || letters.has(c), "{c:?}");
+        }
+        for class in ["[^\\s\\p{L}]", "[?-Z]", "\\p{P}", "[@\u{7f}]"] {
+            let class = &Regex::new(class).unwrap().classes[0];
+            for c in (0u8..128).map(char::from) {
+                assert_eq!(class.contains(c), class.contains_slow(c), "{class:?} {c:?}");
+            }
+        }
     }
 
     #[test]

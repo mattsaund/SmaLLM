@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use super::text::Text;
-use crate::json::Json;
+use crate::json::{Json, Whole};
 
 /// A value.
 #[derive(Clone, Debug, Default)]
@@ -17,7 +17,7 @@ pub enum Value {
     Bool(bool),
     /// A whole number. Python's have no end. This is wide enough for ids of
     /// 64 bits with either sign, and for sums of them.
-    Int(i128),
+    Int(Whole),
     Float(f64),
     Str(Text),
     List(Rc<RefCell<Vec<Value>>>),
@@ -55,6 +55,11 @@ impl Value {
         Value::Str(Text::outside(text))
     }
 
+    /// A whole number.
+    pub fn int(number: i128) -> Value {
+        Value::Int(number.into())
+    }
+
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(Rc::new(RefCell::new(items)))
     }
@@ -76,7 +81,7 @@ impl Value {
             Json::Bool(value) => Value::Bool(*value),
             Json::Whole(number) => Value::Int(*number),
             Json::Number(number) if number.fract() == 0.0 && number.abs() < 1e15 => {
-                Value::Int(*number as i128)
+                Value::int(*number as i128)
             }
             Json::Number(number) | Json::Real(number) => Value::Float(*number),
             Json::String(text) => Value::outside(text.as_str()),
@@ -124,7 +129,7 @@ impl Value {
         match self {
             Value::Undefined | Value::None => false,
             Value::Bool(value) => *value,
-            Value::Int(value) => *value != 0,
+            Value::Int(value) => value.get() != 0,
             Value::Float(value) => *value != 0.0,
             Value::Str(text) => !text.as_str().is_empty(),
             Value::List(items) => !items.borrow().is_empty(),
@@ -138,7 +143,7 @@ impl Value {
     pub fn number(&self) -> Option<f64> {
         match self {
             Value::Bool(value) => Some(f64::from(u8::from(*value))),
-            Value::Int(value) => Some(*value as f64),
+            Value::Int(value) => Some(value.get() as f64),
             Value::Float(value) => Some(*value),
             _ => None,
         }
@@ -148,7 +153,7 @@ impl Value {
     pub fn integer(&self) -> Option<i128> {
         match self {
             Value::Bool(value) => Some(i128::from(*value)),
-            Value::Int(value) => Some(*value),
+            Value::Int(value) => Some(value.get()),
             _ => None,
         }
     }

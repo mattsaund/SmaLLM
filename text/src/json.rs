@@ -4,7 +4,7 @@
 //! this covers the JSON data model and nothing more: no streaming and no
 //! borrowed strings.
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 /// A JSON value.
 ///
@@ -18,7 +18,7 @@ pub enum Json {
     /// A number the program made. A whole one is written without a point.
     Number(f64),
     /// A whole number that was read, with all its digits.
-    Whole(i128),
+    Whole(Whole),
     /// A number that was read with a point or an exponent. It keeps its point
     /// when it is whole, as in `20.0`.
     Real(f64),
@@ -26,6 +26,46 @@ pub enum Json {
     Array(Vec<Json>),
     /// Members in the order they were written.
     Object(Vec<(String, Json)>),
+}
+
+/// A whole number with room for 38 digits.
+///
+/// It is kept in two halves, as an `i128` has to lie at a multiple of 16
+/// bytes. That makes every member of an object 8 bytes larger. And not every
+/// stack has such places: musl 1.2.5, which Rust puts into programs for
+/// RISC-V, starts threads with one that may be 8 bytes off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Whole {
+    high: i64,
+    low: u64,
+}
+
+impl Whole {
+    /// The number in one piece.
+    pub fn get(self) -> i128 {
+        i128::from(self.high) << 64 | i128::from(self.low)
+    }
+}
+
+impl From<i128> for Whole {
+    fn from(number: i128) -> Whole {
+        Whole {
+            high: (number >> 64) as i64,
+            low: number as u64,
+        }
+    }
+}
+
+impl fmt::Display for Whole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+impl fmt::Debug for Whole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
 }
 
 /// Values nested deeper than this are rejected, which bounds the parser's
@@ -80,7 +120,7 @@ impl Json {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Json::Number(number) | Json::Real(number) => Some(*number),
-            Json::Whole(number) => Some(*number as f64),
+            Json::Whole(number) => Some(number.get() as f64),
             _ => None,
         }
     }
@@ -119,12 +159,17 @@ impl Json {
     /// The number that `text` is. One with more than 38 digits becomes a
     /// float. A word like `inf` is none.
     pub fn number(text: &str) -> Option<Json> {
-        if let Ok(whole) = text.parse() {
-            return Some(Json::Whole(whole));
+        if let Ok(whole) = text.parse::<i128>() {
+            return Some(Json::whole(whole));
         }
         let is_word = text.ends_with(|c: char| c.is_ascii_alphabetic());
         let real = text.parse().ok().filter(|_| !is_word);
         real.map(Json::Real)
+    }
+
+    /// Builds a whole number.
+    pub fn whole(number: i128) -> Json {
+        Json::Whole(number.into())
     }
 
     /// Builds a string value.
@@ -471,21 +516,46 @@ mod tests {
         }
     }
 
+    /// Every whole number comes out of its two halves as it went in, and no value needs a
+    /// place that a stack may not have.
+    #[test]
+    fn whole_numbers_are_kept_in_two_halves() {
+        let word = 1i128 << 64;
+        for number in [
+            0,
+            1,
+            -1,
+            word - 1,
+            word,
+            word + 1,
+            -word,
+            1 - word,
+            i128::MAX,
+            i128::MIN,
+        ] {
+            assert_eq!(Whole::from(number).get(), number);
+            assert_eq!(Json::parse(&number.to_string()), Ok(Json::whole(number)));
+            assert_eq!(Json::whole(number).to_text(), number.to_string());
+        }
+        assert_eq!(format!("{:?}", Json::whole(-7)), "Whole(-7)");
+        assert!(align_of::<Json>() <= align_of::<u64>());
+    }
+
     #[test]
     fn numbers_are_equal_by_value() {
-        let [whole, real, made] = [Json::Whole(3), Json::Real(3.0), Json::Number(3.0)];
+        let [whole, real, made] = [Json::whole(3), Json::Real(3.0), Json::Number(3.0)];
         assert_eq!(whole, real);
         assert_eq!(real, made);
         assert_eq!(made, whole);
         assert_ne!(whole, Json::Real(3.5));
-        assert_ne!(Json::Whole(1), Json::Bool(true));
-        assert_ne!(Json::Null, Json::Whole(0));
+        assert_ne!(Json::whole(1), Json::Bool(true));
+        assert_ne!(Json::Null, Json::whole(0));
         // Two ids that are one float.
         assert_ne!(
-            Json::Whole(1234567890123456789),
-            Json::Whole(1234567890123456788)
+            Json::whole(1234567890123456789),
+            Json::whole(1234567890123456788)
         );
-        assert_eq!(Json::Whole(42).as_usize(), Some(42));
+        assert_eq!(Json::whole(42).as_usize(), Some(42));
         assert_eq!(Json::Real(42.0).as_usize(), Some(42));
     }
 

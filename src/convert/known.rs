@@ -53,7 +53,7 @@ impl Config {
             ))
         })?;
         let mut config = Config::default();
-        let mut set = |key: &str, value: usize| config.set(key, Json::Whole(value as i128));
+        let mut set = |key: &str, value: usize| config.set(key, Json::whole(value as i128));
         for (key, theirs) in NUMBERS {
             if let Some(value) = number(theirs) {
                 set(key, value);
@@ -115,7 +115,7 @@ impl Config {
                 ("mamba_head_dim", inner / heads),
                 ("mamba_n_groups", number("ssm.group_count").unwrap_or(1)),
             ] {
-                config.set(key, Json::Whole(value as i128));
+                config.set(key, Json::whole(value as i128));
             }
         }
         match family.kind {

@@ -974,6 +974,16 @@ It refuses a change of the element size that keeps the count but not the
 number of lanes that fit. Without them it is lenient, and hides a kernel that
 relies on more than the standard promises.
 
+A thread's stack may be 8 bytes off in these programs. musl 1.2.5, which Rust
+puts into them, starts threads without aligning it to 16 bytes. Whether it is
+right by chance depends on the size of all thread-local variables together, so
+a new one of those can change it. (musl's repository has the repair since
+February 2025.) Only types that want a multiple of 16 bytes notice, which are
+`i128` and `u128` here. A debug build ends with "unsafe precondition(s)
+violated" when something like `sort_by` moves one on the stack. So the whole
+numbers of JSON and of templates are kept in two halves (`Whole` in
+`text/src/json.rs`), and nothing else that is kept has such a type.
+
 What a board with vectors of version 1.0 has to answer first:
 
 - What `smallm bench` reports for its kernels (`rvv256` on a K1), and its
