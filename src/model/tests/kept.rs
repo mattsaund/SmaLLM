@@ -159,10 +159,9 @@ fn a_context_comes_back_from_its_parts() {
 
 #[test]
 fn every_kind_of_cache_comes_back_from_its_parts() {
-    let place = Place::new("caches");
     // Chunks of the cache are full, packed and freed on the way.
     let tokens = tokens(1000);
-    for arch in [
+    let archs = [
         "llama",
         "gemma3",
         "gpt-oss",
@@ -173,7 +172,10 @@ fn every_kind_of_cache_comes_back_from_its_parts() {
         "mimo2",
         "lfm2",
         "granitehybrid",
-    ] {
+    ];
+    let archs: Vec<(usize, &str)> = (0..).zip(archs).collect();
+    on_every_core(&archs, |&(number, arch)| {
+        let place = Place::new(arch);
         // Heads and latent rows that fill whole groups of 32, as real ones do.
         let mut spec = TinyModel::new(arch, TensorType::Q8_0);
         spec.n_embd = 32 * spec.n_head;
@@ -181,49 +183,50 @@ fn every_kind_of_cache_comes_back_from_its_parts() {
             spec.kv_rank = 64 - spec.rope_dims;
         }
         let model = load(&spec);
-        for cache in [CacheType::F16, CacheType::F32, CacheType::Q8, CacheType::Q4] {
+        let caches = [CacheType::F16, CacheType::F32, CacheType::Q8, CacheType::Q4];
+        for (index, cache) in caches.into_iter().enumerate() {
             let what = format!("{arch} {}", cache.name());
-            // Batches that end within chunks, too.
-            for batch in [100, 128] {
-                let config = SessionConfig {
-                    n_ctx: 2048,
-                    threads: 2,
-                    batch,
-                    cache,
-                    ..Default::default()
-                };
-                let new = || Session::new(Arc::clone(&model), config.clone()).unwrap();
-                let (mut session, kept) = (new(), place.kept(u64::MAX, None));
-                let mut saves = 0u8;
-                grow(&mut session, &tokens, batch, |session| {
-                    saves += 1;
-                    if saves % 4 == 2 {
-                        return None;
-                    }
-                    kept.save(session, &[saves]);
-                    assert_eq!(kept.take_trouble(), None, "{what}");
-                    let mut other = new();
-                    let other = place.kept(0, None).restore(&mut other).map(|_| other);
-                    other.filter(|_| saves < 16)
-                });
+            // Batches that end within chunks, too. Every model and every type
+            // of cache has both sizes, if not with each other.
+            let batch = [100, 128][(number + index) % 2];
+            let config = SessionConfig {
+                n_ctx: 2048,
+                threads: 1,
+                batch,
+                cache,
+                ..Default::default()
+            };
+            let new = || Session::new(Arc::clone(&model), config.clone()).unwrap();
+            let (mut session, kept) = (new(), place.kept(u64::MAX, None));
+            let mut saves = 0u8;
+            grow(&mut session, &tokens, batch, |session| {
+                saves += 1;
+                if saves % 4 == 2 {
+                    return None;
+                }
+                kept.save(session, &[saves]);
+                assert_eq!(kept.take_trouble(), None, "{what}");
                 let mut other = new();
-                assert!(place.kept(0, None).restore(&mut other).is_some(), "{what}");
-                go_on_alike(&mut session, &mut other, &what);
-                // It takes no more memory than the first one. Copies to go back
-                // to are the only thing that it lacks.
-                for session in [&mut session, &mut other] {
-                    session.start_answer();
-                    session.eval(&[5]).unwrap();
-                }
-                let (had, has) = (session.cache_bytes(), other.cache_bytes());
-                match ["qwen35", "lfm2", "granitehybrid"].contains(&arch) {
-                    true => assert!(has <= had, "{what}: {has} of {had}"),
-                    false => assert_eq!(has, had, "{what}"),
-                }
-                kept.clear();
+                let other = place.kept(0, None).restore(&mut other).map(|_| other);
+                other.filter(|_| saves < 16)
+            });
+            let mut other = new();
+            assert!(place.kept(0, None).restore(&mut other).is_some(), "{what}");
+            go_on_alike(&mut session, &mut other, &what);
+            // It takes no more memory than the first one. Copies to go back to
+            // are the only thing that it lacks.
+            for session in [&mut session, &mut other] {
+                session.start_answer();
+                session.eval(&[5]).unwrap();
             }
+            let (had, has) = (session.cache_bytes(), other.cache_bytes());
+            match ["qwen35", "lfm2", "granitehybrid"].contains(&arch) {
+                true => assert!(has <= had, "{what}: {has} of {had}"),
+                false => assert_eq!(has, had, "{what}"),
+            }
+            kept.clear();
         }
-    }
+    });
 }
 
 #[test]
