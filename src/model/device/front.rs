@@ -64,7 +64,10 @@ impl FrontWeights<'_> {
                 None => (TAPS * channels, true),
             };
             channels = w.map.rows;
-            let normed = w.norm.as_ref().is_none_or(|(norm, _)| norm.gain.len() == channels);
+            let normed = w
+                .norm
+                .as_ref()
+                .is_none_or(|(norm, _)| norm.gain.len() == channels);
             // Shaders read and write channels by fours.
             reads == (w.map.matrix.cols, true) && normed && channels % 4 == 0
         });
@@ -227,7 +230,9 @@ impl Recorder<'_> {
             let lines = parts.first().map_or(0..0, |(lines, _)| lines.clone());
             let floats = |lines: usize| lines * front.bands;
             let mut picture = Picture {
-                span: scratch.lines.floats(floats(lines.start), floats(lines.len())),
+                span: scratch
+                    .lines
+                    .floats(floats(lines.start), floats(lines.len())),
                 sides: (front.bands, lines.len()),
                 channels: 1,
                 floats: true,
@@ -266,9 +271,23 @@ impl Recorder<'_> {
                 before: (0, 0),
                 out: (1, picture.sides.1),
             };
-            self.places(front, Work::Joined, &picture, &walk, None, (rows, front.joined));
+            self.places(
+                front,
+                Work::Joined,
+                &picture,
+                &walk,
+                None,
+                (rows, front.joined),
+            );
         }
-        let parts = self.many_parts(weights.matrix(front.map), joined, scratch.update, count, d, 1);
+        let parts = self.many_parts(
+            weights.matrix(front.map),
+            joined,
+            scratch.update,
+            count,
+            d,
+            1,
+        );
         self.program.clear(scratch.x.floats(0, count * d));
         self.pending = Some(Pending {
             rows: 0..count,

@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::adapters::{Adding, room_between};
-use super::blocks::Given;
 use super::bind::{bind_altup, bind_altup_layer, bind_inputs, bind_layer, bind_norm};
+use super::blocks::Given;
 use super::cache::{DeviceCache, LayerShape, SharedDevice, lock};
 use super::conformer::Sines;
 use super::ends::{self, DeviceEnd, Made};
@@ -287,7 +287,10 @@ impl Buffers {
             when(!layout.is_empty(), part_floats),
             batch * given_inputs(model),
             batch * d * deepstack_layers(model).count(),
-            model.front.as_ref().map_or(0, |front| front.floats_for(batch)),
+            model
+                .front
+                .as_ref()
+                .map_or(0, |front| front.floats_for(batch)),
         ];
         let upload = device.allocate(total_bytes(&upload_sizes), Place::Upload)?;
         self.blocks.push(upload);
@@ -987,7 +990,7 @@ impl Runner {
                 given: false,
                 deepstack: false,
                 joined: 0,
-            lines: 0,
+                lines: 0,
                 scales: bits_of(&self.scales),
                 wanted: Wanted::Logits(first..first + count),
             };

@@ -146,6 +146,7 @@ SmaLLM/
 │   │   ├── riscv.rs         vectors of version 1.0, in inline assembly, for any size of register
 │   │   └── tests.rs         every backend against the scalar one
 │   ├── threads.rs           the thread pool
+│   ├── walk.rs              how the kernels of convolutions go over pictures
 │   ├── pulse.rs             a count that moves while anything is computed, for watchers
 │   ├── files.rs             files that a power cut leaves whole
 │   ├── checksum.rs          XXH64, which tells a saved context that was damaged
@@ -250,6 +251,7 @@ SmaLLM/
 │   │   ├── device/streams.rs  Gemma 3n's residual streams as programs
 │   │   ├── device/blocks.rs the blocks of an encoder of images or sounds there
 │   │   ├── device/conformer.rs  what the blocks of a Conformer have besides those of others
+│   │   ├── device/front.rs  the convolutions before the blocks of encoders of sounds there
 │   │   ├── device/ends.rs   what follows some blocks of an encoder there
 │   │   ├── device/maps.rs   single large products of an encoder there
 │   │   ├── device/runner.rs some layers on one GPU, and how they are run

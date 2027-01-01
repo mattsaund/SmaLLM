@@ -15,8 +15,8 @@ use crate::error::Result;
 use crate::gpu::DeviceChoice;
 use crate::media::Projector;
 use crate::model::{
-    self, BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, EndWeights, Limits, Norm, RowNorm,
-    Scaled, Turns,
+    self, BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, EndWeights, Given, Limits, Norm,
+    RowNorm, Scaled, Stages, Turns,
 };
 
 /// Rows from which a card runs the blocks. The way to it and back takes longer

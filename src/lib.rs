@@ -18,6 +18,7 @@
 //! | [`kernels`]   | Dot products, scalar and SIMD, picked at startup.        |
 //! | [`pulse`]     | Counts the work done, for whoever watches.               |
 //! | [`threads`]   | The thread pool that runs the kernels in parallel.       |
+//! | `walk`        | How the kernels of convolutions go over pictures.        |
 //! | [`memory`]    | How much memory is free for another model.               |
 //! | [`quantize`]  | Writes models with fewer bits for each weight.           |
 //! | [`audio`]     | Fourier transforms, and WAV files.                       |

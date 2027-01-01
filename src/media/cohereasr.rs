@@ -32,8 +32,8 @@ use super::{Kind, Projector};
 use crate::audio::mel::MagnitudeMel;
 use crate::error::{Error, Result};
 use crate::model::{
-    self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, EndWeights, HalfWeights,
-    Layout, Linear, Media, Model, Norm, RowNorm, Scaled, Turns,
+    self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, EndWeights, Given,
+    HalfWeights, Layout, Linear, Media, Model, Norm, RowNorm, Scaled, Turns,
 };
 
 /// Samples a second, and from one frame of the spectrogram to the next.
@@ -278,9 +278,9 @@ impl CohereAsr {
             return out;
         }
         let sides = (self.bands, frames);
-        let (mut h, _) = self
-            .subsampling
-            .rows(projector, lines, sides, Activation::Silu, &self.input);
+        let (mut h, _) =
+            self.subsampling
+                .rows(projector, lines, sides, Activation::Silu, &self.input);
         for block in &self.blocks {
             self.half_step(projector, &block.first, &mut h);
             self.attend(projector, block, &rope, &mut h);
@@ -352,6 +352,11 @@ impl CohereAsr {
                 activation: model::Activation::Silu,
                 sines: None,
             },
+            front: Some(self.subsampling.described(
+                self.bands,
+                model::Activation::Silu,
+                &self.input,
+            )),
             turns: Turns::Halves {
                 span: 0..head_dim,
                 parts: 1,
@@ -1249,8 +1254,9 @@ mod tests {
                 &|| larger(dims, ty),
                 &encoder.card,
                 &|projector, count| {
-                    let rows = Rng(count as u64).floats(count * dims.0, -2.0, 2.0);
-                    encoder.run(projector, rows)
+                    let frames = PER_ROW * count;
+                    let lines = Rng(count as u64).floats(frames * BANDS, -2.0, 2.0);
+                    encoder.run(projector, &lines, frames)
                 },
             );
         }

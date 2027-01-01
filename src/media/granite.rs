@@ -536,6 +536,7 @@ impl GraniteSpeech {
                 sines: None,
             },
             turns: Turns::None,
+            front: None,
             blocks: blocks.collect(),
             ends: Vec::new(),
         }

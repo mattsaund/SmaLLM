@@ -42,7 +42,7 @@ use crate::audio::mel::{MagnitudeMel, Scale, hann, mel_filters};
 use crate::error::{Error, Result};
 use crate::model::{
     self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, DistanceRows, Distances,
-    EndWeights, HalfWeights, Layout, Linear, Media, Norm, RowNorm, Scaled, Sines, Turns,
+    EndWeights, Given, HalfWeights, Layout, Linear, Media, Norm, RowNorm, Scaled, Sines, Turns,
 };
 use crate::threads::ThreadPool;
 
@@ -494,9 +494,9 @@ impl Conformer {
             Some(out) => out,
             None => {
                 let sides = (self.bands, frames);
-                let (h, _) = self
-                    .subsampling
-                    .rows(projector, lines, sides, Activation::Relu, &self.input);
+                let (h, _) =
+                    self.subsampling
+                        .rows(projector, lines, sides, Activation::Relu, &self.input);
                 self.run(projector, h, reach)
             }
         };
@@ -613,6 +613,11 @@ impl Conformer {
                 sines: Some(sines),
             },
             turns: Turns::None,
+            front: Some(self.subsampling.described(
+                self.bands,
+                model::Activation::Relu,
+                &self.input,
+            )),
             blocks: blocks.collect(),
             ends: vec![EndWeights {
                 block: self.blocks.len() - 1,

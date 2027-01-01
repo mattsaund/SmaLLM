@@ -16,7 +16,7 @@ use crate::error::Result;
 use crate::gpu::{DeviceChoice, DeviceInfo};
 use crate::model::config::Rope;
 use crate::model::device::{
-    BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, Opened, Scaled, Turns,
+    BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, Opened, Scaled, Stages, Turns,
 };
 use crate::model::weights::Norm;
 use crate::model::{Config, Model};

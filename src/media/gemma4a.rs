@@ -51,7 +51,7 @@ use crate::error::{Error, Result};
 use crate::kernels::tanh_approx;
 use crate::model::{
     self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, DistanceRows, Distances,
-    HalfWeights, Layout, Limits, Linear, Media, Norm, Scaled, Turns,
+    FrontWeights, Given, HalfWeights, Halving, Layout, Limits, Linear, Media, Norm, Scaled, Turns,
 };
 
 /// Samples of a piece of the sound: 30 seconds.
@@ -788,6 +788,24 @@ impl Gemma4Audio {
     fn described(&self, projector: &Projector) -> Option<Described<'_>> {
         let (width, head_dim) = (self.width, self.width / self.heads);
         let (q_scale, k_scale) = self.scales();
+        let front = match self.three_n {
+            Some(_) => None,
+            None if self.input.clamp.is_some() => return None,
+            None => {
+                let halvings = self.subsample.iter().map(|step| Halving {
+                    own: None,
+                    map: &step.conv.kernels,
+                    norm: step.norm.as_ref().map(|norm| (norm, EPS)),
+                });
+                Some(FrontWeights {
+                    bands: self.bands,
+                    halvings: halvings.collect(),
+                    activation: model::Activation::Relu,
+                    by_channel: false,
+                    map: &self.input.linear,
+                })
+            }
+        };
         let (sines, ones) = (sines(width), vec![1.0; head_dim]);
         let blocks = self.blocks.iter().map(|block| {
             let (first, second) = (&block.first, &block.second);
@@ -884,6 +902,7 @@ impl Gemma4Audio {
                 sines: None,
             },
             turns: Turns::None,
+            front,
             blocks: blocks.collect::<Option<Vec<_>>>()?,
             ends: Vec::new(),
         })
