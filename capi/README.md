@@ -116,7 +116,7 @@ binding is about 600 lines and is a fair model for one in another language.
 | `smallm_model` | `smallm_model_load` | The model file, mapped into memory. Shared by its sessions. |
 | `smallm_session` | `smallm_session_new` | One conversation: the context, its cache and the threads. |
 | `smallm_sampler` | `smallm_sampler_new` | The state of a random token choice. Only for the low-level loop. |
-| `smallm_embedder` | `smallm_embedder_new` | What makes embeddings or scores documents. |
+| `smallm_embedder` | `smallm_embedder_new`, `_new_on` | What makes embeddings or scores documents. |
 | `smallm_media` | `smallm_media_new_image`, `_new_sound`, `smallm_media_load` | What a model reads of an image or a sound. |
 
 There are three ways to run a model.
@@ -143,6 +143,18 @@ smallm_media *frame = smallm_media_new_image(model, pixels, 640, 480);
 smallm_request_media(session, "{\"messages\": [{\"role\": \"user\", \"content\": \"Is the pad free?\"}]}",
                      (const smallm_media *const[]){frame}, 1, print, NULL, NULL);
 smallm_media_free(frame);
+```
+
+**Embeddings.** `smallm_embed` makes one vector of a text, and `smallm_rerank` says how
+well a document answers a query. `smallm_embed_many` and `smallm_rerank_many` take many
+texts in one call and read the short ones together, which takes less time than one after
+the other. `smallm_embedder_new_on` has a GPU do the work:
+
+```c
+smallm_embedder *embedder = smallm_embedder_new_on(model, NULL, 0, SMALLM_DEVICE_AUTO);
+const char *texts[] = {"The engine is hot.", "It rains.", "The motor overheats."};
+float vectors[3 * 384];
+int32_t width = smallm_embed_many(embedder, texts, 3, vectors, 3 * 384);
 ```
 
 **The low-level loop.** `smallm_tokenize`, `smallm_eval`, `smallm_logits`,

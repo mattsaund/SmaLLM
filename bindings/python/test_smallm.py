@@ -120,6 +120,11 @@ def check(model_path):
     embedder = model.embedder(pooling="mean")
     vector = embedder.embed(text)
     assert abs(sum(value * value for value in vector) - 1) < 1e-3
+    vectors = embedder.embed_all([text, text + " " + text, text])
+    assert len(vectors) == 3 and vectors[1] != vectors[0]
+    for own in (vectors[0], vectors[2]):
+        assert max(abs(a - b) for a, b in zip(own, vector)) < 1e-3
+    assert embedder.embed_all([]) == []
     try:
         embedder.rerank("a", "b")
     except smallm.SmallmError:

@@ -207,10 +207,18 @@ def _load_library():
             ],
             c_int,
         ),
-        "smallm_embedder_new": ([c_void, c_char, ctypes.c_uint32], c_void),
+        "smallm_embedder_new_on": ([c_void, c_char, ctypes.c_uint32, ctypes.c_uint32], c_void),
         "smallm_embedder_free": ([c_void], None),
         "smallm_embed": ([c_void, c_char, ctypes.POINTER(ctypes.c_float), c_size], c_int),
+        "smallm_embed_many": (
+            [c_void, ctypes.POINTER(c_char), c_size, ctypes.POINTER(ctypes.c_float), c_size],
+            c_int,
+        ),
         "smallm_rerank": ([c_void, c_char, c_char, ctypes.POINTER(ctypes.c_float)], c_int),
+        "smallm_rerank_many": (
+            [c_void, c_char, ctypes.POINTER(c_char), c_size, ctypes.POINTER(ctypes.c_float)],
+            c_int,
+        ),
     }
     for name, (argtypes, restype) in signatures.items():
         function = getattr(lib, name)
@@ -375,13 +383,13 @@ class Model:
         """
         return Session(self, n_ctx, threads, batch, cache_type, device)
 
-    def embedder(self, pooling=None, threads=0):
+    def embedder(self, pooling=None, threads=0, device=0):
         """Prepares to make embeddings, or to score documents.
 
         pooling is "mean", "cls" or "last", or None for what the model's
-        file says.
+        file says. The work is done on device, numbered as for a session.
         """
-        return Embedder(self, pooling, threads)
+        return Embedder(self, pooling, threads, device)
 
 
 class Session:
@@ -634,9 +642,9 @@ class Media:
 class Embedder:
     """Makes embeddings with a model, or scores documents with a reranking one."""
 
-    def __init__(self, model, pooling=None, threads=0):
+    def __init__(self, model, pooling=None, threads=0, device=0):
         name = pooling.encode("utf-8") if pooling else None
-        self._handle = _lib.smallm_embedder_new(model._handle, name, threads)
+        self._handle = _lib.smallm_embedder_new_on(model._handle, name, threads, device)
         if not self._handle:
             raise SmallmError(_last_error())
 
@@ -661,6 +669,23 @@ class Embedder:
                 return list(vector[:count])
             capacity = count
 
+    def embed_all(self, texts):
+        """The embeddings of several texts, a list for each. Short texts are read
+        together, which takes less time than one after the other."""
+        if not texts:
+            return []
+        texts = (ctypes.c_char_p * len(texts))(*(text.encode("utf-8") for text in texts))
+        width = 1024
+        while True:
+            room = width * len(texts)
+            vectors = (ctypes.c_float * room)()
+            count = _lib.smallm_embed_many(self._handle, texts, len(texts), vectors, room)
+            if count < 0:
+                raise SmallmError(_last_error())
+            if count <= width:
+                return [list(vectors[at : at + count]) for at in range(0, count * len(texts), count)]
+            width = count
+
     def rerank(self, query, document):
         """How well a document answers a query."""
         score = ctypes.c_float()
@@ -670,6 +695,15 @@ class Embedder:
         if status != 0:
             raise SmallmError(_last_error())
         return score.value
+
+    def rerank_all(self, query, documents):
+        """How well each of several documents answers a query. Short ones are read
+        together."""
+        scores = (ctypes.c_float * len(documents))()
+        texts = (ctypes.c_char_p * len(documents))(*(text.encode("utf-8") for text in documents))
+        if _lib.smallm_rerank_many(self._handle, query.encode("utf-8"), texts, len(texts), scores) != 0:
+            raise SmallmError(_last_error())
+        return list(scores)
 
 
 if __name__ == "__main__":

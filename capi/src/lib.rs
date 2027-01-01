@@ -87,6 +87,23 @@ unsafe fn text_arg(text: *const c_char) -> Option<String> {
     )
 }
 
+/// Reads `count` string arguments. `None` when one of them is null.
+///
+/// # Safety
+///
+/// `texts` must be null or point at `count` pointers, each as [`text_arg`] wants it.
+unsafe fn texts_arg(texts: *const *const c_char, count: usize) -> Option<Vec<String>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if texts.is_null() {
+        return None;
+    }
+    // SAFETY: guaranteed by the caller.
+    let each = (0..count).map(|index| unsafe { text_arg(*texts.add(index)) });
+    each.collect()
+}
+
 /// Copies `bytes` into a caller's buffer of `len` bytes and returns the
 /// number of bytes the full value needs. A NUL byte is added when there is
 /// room for it.
@@ -1532,22 +1549,55 @@ pub unsafe extern "C" fn smallm_embedder_new(
     pooling: *const c_char,
     n_threads: u32,
 ) -> *mut SmallmEmbedder {
+    // SAFETY: forwarded contract.
+    unsafe { smallm_embedder_new_on(model, pooling, n_threads, 0) }
+}
+
+/// The same, with the work on `device`, which is numbered as in
+/// [`SmallmSessionParams::device`]. What does not fit on a GPU runs on the threads.
+///
+/// # Safety
+///
+/// As for [`smallm_embedder_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_embedder_new_on(
+    model: *const SmallmModel,
+    pooling: *const c_char,
+    n_threads: u32,
+    device: u32,
+) -> *mut SmallmEmbedder {
     // SAFETY: guaranteed by the caller.
     let (model, pooling) = unsafe { (model.as_ref(), text_arg(pooling)) };
     let Some(model) = model else {
         fail(Status::Invalid, "the model is null");
         return std::ptr::null_mut();
     };
-    let (model, threads) = (Arc::clone(&model.0), n_threads as usize);
-    let made = match pooling.as_deref().map(Pooling::from_name) {
-        None => Embedder::new(model, threads),
-        Some(Some(pooling)) => Embedder::with_pooling(model, threads, pooling),
-        Some(None) => {
-            fail(Status::Invalid, "pooling is mean, cls, last or none");
-            return std::ptr::null_mut();
-        }
+    let Some(device) = device_of(device) else {
+        fail(Status::Invalid, NO_SUCH_GPU);
+        return std::ptr::null_mut();
     };
-    match made {
+    let model = Arc::clone(&model.0);
+    let (pooling, wrong) = match pooling.as_deref() {
+        Some(name) => (
+            Pooling::from_name(name),
+            "pooling is mean, cls, last or none",
+        ),
+        None => (
+            model.pooling(),
+            "this is not an embedding or reranking model, and no pooling was chosen",
+        ),
+    };
+    let Some(pooling) = pooling else {
+        fail(Status::Invalid, wrong);
+        return std::ptr::null_mut();
+    };
+    let config = SessionConfig {
+        threads: n_threads as usize,
+        batch_threads: n_threads as usize,
+        device,
+        ..Default::default()
+    };
+    match Embedder::with_config(model, &config, pooling) {
         Ok(embedder) => Box::into_raw(Box::new(SmallmEmbedder(embedder))),
         Err(error) => {
             fail_with(&error);
@@ -1609,6 +1659,53 @@ pub unsafe extern "C" fn smallm_embed(
     }
 }
 
+/// Writes the embeddings of `count` texts to `out`, each of length one and one after
+/// the other. Returns how many floats each has, or a negative status. When `out`, which
+/// has room for `len` floats, is too small for all of them, nothing is written. Many
+/// short texts are read together, which takes less time than one after the other.
+/// The pooling "none" gives each text another number of vectors and is not for this.
+///
+/// # Safety
+///
+/// `embedder` must be null or a live embedder, `texts` null or `count` strings that are
+/// NUL-terminated, and `out` null or `len` writable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_embed_many(
+    embedder: *mut SmallmEmbedder,
+    texts: *const *const c_char,
+    count: usize,
+    out: *mut f32,
+    len: usize,
+) -> i32 {
+    // SAFETY: guaranteed by the caller.
+    let (embedder, texts) = unsafe { (embedder.as_mut(), texts_arg(texts, count)) };
+    let (Some(embedder), Some(texts)) = (embedder, texts) else {
+        return fail(Status::Invalid, "the embedder or a text is null") as i32;
+    };
+    match embedder.0.pooling() {
+        Pooling::Rank => return fail(Status::Invalid, "this is a reranking model") as i32,
+        Pooling::Each => {
+            let message = "one vector of every token is for one text at a time";
+            return fail(Status::Invalid, message) as i32;
+        }
+        _ => (),
+    }
+    let tokens: Vec<_> = texts.iter().map(|text| embedder.0.tokens(text)).collect();
+    match embedder.0.embed_all(&tokens) {
+        Ok(mut vectors) => {
+            vectors.iter_mut().for_each(|vector| normalize(vector));
+            let width = vectors.first().map_or(0, Vec::len);
+            let all = vectors.concat();
+            if !out.is_null() && all.len() <= len {
+                // SAFETY: the caller guarantees room for `len` floats.
+                unsafe { std::ptr::copy_nonoverlapping(all.as_ptr(), out, all.len()) };
+            }
+            width as i32
+        }
+        Err(error) => fail_with(&error) as i32,
+    }
+}
+
 /// Writes how well `document` answers `query` to `score`, by a reranking
 /// model. Returns zero or a negative status.
 ///
@@ -1623,20 +1720,47 @@ pub unsafe extern "C" fn smallm_rerank(
     document: *const c_char,
     score: *mut f32,
 ) -> i32 {
+    // SAFETY: forwarded contract. One document is an array of one.
+    unsafe { smallm_rerank_many(embedder, query, &document, 1, score) }
+}
+
+/// Writes how well each of `count` documents answers `query` to `scores`, by a
+/// reranking model. Short documents are read together, as in [`smallm_embed_many`].
+/// Returns zero or a negative status.
+///
+/// # Safety
+///
+/// `embedder` must be null or a live embedder, `query` null or NUL-terminated,
+/// `documents` null or `count` such strings, and `scores` null or `count` writable
+/// floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_rerank_many(
+    embedder: *mut SmallmEmbedder,
+    query: *const c_char,
+    documents: *const *const c_char,
+    count: usize,
+    scores: *mut f32,
+) -> i32 {
     // SAFETY: guaranteed by the caller.
-    let parts = unsafe { (embedder.as_mut(), text_arg(query), text_arg(document)) };
-    // SAFETY: guaranteed by the caller.
-    let score = unsafe { score.as_mut() };
-    let ((Some(embedder), Some(query), Some(document)), Some(score)) = (parts, score) else {
+    let parts = unsafe {
+        let documents = texts_arg(documents, count);
+        (embedder.as_mut(), text_arg(query), documents)
+    };
+    let ((Some(embedder), Some(query), Some(documents)), false) = (parts, scores.is_null()) else {
         return fail(Status::Invalid, "an argument is null") as i32;
     };
     if embedder.0.pooling() != Pooling::Rank {
         return fail(Status::Invalid, "this is not a reranking model") as i32;
     }
-    let tokens = embedder.0.pair(&query, &document);
-    match embedder.0.embed(&tokens) {
-        Ok(scores) => {
-            *score = scores.first().copied().unwrap_or(0.0);
+    let pairs = documents.iter().map(|text| embedder.0.pair(&query, text));
+    let pairs: Vec<_> = pairs.collect();
+    match embedder.0.embed_all(&pairs) {
+        Ok(made) => {
+            for (index, own) in made.iter().enumerate() {
+                let score = own.first().copied().unwrap_or(0.0);
+                // SAFETY: the caller guarantees room for `count` floats.
+                unsafe { scores.add(index).write(score) };
+            }
             Status::Ok as i32
         }
         Err(error) => fail_with(&error) as i32,
@@ -1777,6 +1901,16 @@ mod tests {
                 Status::Invalid as i32
             );
             assert!(smallm_embedder_new(null(), null(), 0).is_null());
+            assert!(smallm_embedder_new_on(null(), null(), 0, 1).is_null());
+            let (texts, scores) = (null(), null_mut());
+            assert_eq!(
+                smallm_embed_many(null_mut(), texts, 1, null_mut(), 0),
+                Status::Invalid as i32
+            );
+            assert_eq!(
+                smallm_rerank_many(null_mut(), null(), texts, 1, scores),
+                Status::Invalid as i32
+            );
             smallm_embedder_free(null_mut());
             assert_eq!(
                 smallm_embed(null_mut(), null(), null_mut(), 0),
@@ -2250,6 +2384,76 @@ mod tests {
             );
             assert_eq!(status, Status::NoChatFormat as i32);
             smallm_session_free(session);
+        }
+    }
+
+    #[test]
+    fn embeddings_are_made_through_the_api() {
+        let Some(path) = test_model("stories260K") else {
+            return;
+        };
+        // SAFETY: every pointer below is either null where null is allowed,
+        // or points at live data of the stated length.
+        unsafe {
+            let model = smallm_model_load(path.as_ptr());
+            assert!(!model.is_null(), "{}", last_error());
+            // The file of a storyteller names no pooling, and there is no such name.
+            assert!(smallm_embedder_new(model, null(), 1).is_null());
+            assert!(last_error().contains("no pooling"), "{}", last_error());
+            assert!(smallm_embedder_new(model, c"most".as_ptr(), 1).is_null());
+            assert!(last_error().contains("pooling is"), "{}", last_error());
+            assert!(smallm_embedder_new_on(model, c"mean".as_ptr(), 1, 1000).is_null());
+
+            let embedder = smallm_embedder_new(model, c"mean".as_ptr(), 2);
+            assert!(!embedder.is_null(), "{}", last_error());
+            let texts = [
+                c"Once upon a time there was a little girl.",
+                c"The dog ran to the big red ball.",
+                c"One day the sun was hot, and Tim went to the park with his mom.",
+            ]
+            .map(CStr::as_ptr);
+            let width = smallm_embed(embedder, texts[0], null_mut(), 0);
+            assert!(width > 0, "{}", last_error());
+            let width = width as usize;
+            let mut alone = vec![0.0f32; 3 * width];
+            for (&text, out) in texts.iter().zip(alone.chunks_exact_mut(width)) {
+                let made = smallm_embed(embedder, text, out.as_mut_ptr(), width);
+                assert_eq!(made as usize, width);
+                let length: f32 = out.iter().map(|value| value * value).sum();
+                assert!((length - 1.0).abs() < 1e-3);
+            }
+            assert_ne!(alone[..width], alone[width..2 * width]);
+
+            // All of them in one call. Nothing is written without room for all.
+            let mut all = vec![7.0f32; 3 * width];
+            let out = all.as_mut_ptr();
+            let made = smallm_embed_many(embedder, texts.as_ptr(), 3, out, 3 * width - 1);
+            assert_eq!(made as usize, width);
+            assert!(all.iter().all(|&value| value == 7.0));
+            let made = smallm_embed_many(embedder, texts.as_ptr(), 3, all.as_mut_ptr(), 3 * width);
+            assert_eq!(made as usize, width);
+            let apart = all.iter().zip(&alone).map(|(a, b)| (a - b).abs());
+            assert!(apart.fold(0.0, f32::max) < 1e-4);
+            assert_eq!(smallm_embed_many(embedder, null(), 0, null_mut(), 0), 0);
+            let holes = [texts[0], null()];
+            let status = smallm_embed_many(embedder, holes.as_ptr(), 2, null_mut(), 0);
+            assert_eq!(status, Status::Invalid as i32);
+
+            // It does not rank, and vectors of every token are for one text at a time.
+            let mut scores = [0.0f32; 3];
+            let out = scores.as_mut_ptr();
+            let status = smallm_rerank_many(embedder, texts[0], texts.as_ptr(), 3, out);
+            assert_eq!(status, Status::Invalid as i32);
+            assert!(last_error().contains("reranking"), "{}", last_error());
+            smallm_embedder_free(embedder);
+            let embedder = smallm_embedder_new(model, c"none".as_ptr(), 2);
+            let made = smallm_embed(embedder, texts[0], null_mut(), 0) as usize;
+            assert!(made > width);
+            assert_eq!(made % width, 0);
+            let status = smallm_embed_many(embedder, texts.as_ptr(), 3, null_mut(), 0);
+            assert_eq!(status, Status::Invalid as i32);
+            smallm_embedder_free(embedder);
+            smallm_model_free(model);
         }
     }
 

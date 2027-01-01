@@ -444,6 +444,13 @@ int32_t smallm_request_media(smallm_session *session, const char *request, const
  */
 smallm_embedder *smallm_embedder_new(const smallm_model *model, const char *pooling, uint32_t n_threads);
 
+/*
+ * The same, with the work on a device, which is numbered as in
+ * smallm_session_params. What does not fit on a GPU runs on the threads.
+ */
+smallm_embedder *smallm_embedder_new_on(const smallm_model *model, const char *pooling, uint32_t n_threads,
+                                        uint32_t device);
+
 /* Releases an embedder. */
 void smallm_embedder_free(smallm_embedder *embedder);
 
@@ -456,10 +463,27 @@ void smallm_embedder_free(smallm_embedder *embedder);
 int32_t smallm_embed(smallm_embedder *embedder, const char *text, float *out, size_t len);
 
 /*
+ * Writes the embeddings of count texts to out, each of length one and one after the
+ * other. Returns how many floats each has, or a negative status. When out, which has
+ * room for len floats, is too small for all of them, nothing is written. Many short
+ * texts are read together, which takes less time than one after the other. The
+ * pooling "none" gives each text another number of vectors and is not for this.
+ */
+int32_t smallm_embed_many(smallm_embedder *embedder, const char *const *texts, size_t count, float *out,
+                          size_t len);
+
+/*
  * Writes how well document answers query to score, by a reranking model.
  * Returns SMALLM_OK or a negative status.
  */
 int32_t smallm_rerank(smallm_embedder *embedder, const char *query, const char *document, float *score);
+
+/*
+ * Writes how well each of count documents answers query to scores. Short documents
+ * are read together. Returns SMALLM_OK or a negative status.
+ */
+int32_t smallm_rerank_many(smallm_embedder *embedder, const char *query, const char *const *documents,
+                           size_t count, float *scores);
 
 #ifdef __cplusplus
 }
