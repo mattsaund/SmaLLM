@@ -24,6 +24,7 @@
 
 use std::ops::Range;
 
+use super::ends::DeviceEnd;
 pub use super::latent::DeviceLatent;
 use super::load::{DeviceMatrix, Loaded, Weights};
 use super::mixers::{DeviceConv, DeviceDelta, DeviceLightning, DeviceMamba, MixerOut, Source};
@@ -341,6 +342,8 @@ pub struct DeviceModel {
     /// Whether products with many rows are added up in whole floats rather than
     /// in halves. That is slower, and what an encoder of images needs.
     pub precise: bool,
+    /// What the rows of an encoder go through after some of its blocks.
+    pub ends: Vec<DeviceEnd>,
 }
 
 /// Buffers for a batch, in device memory. Rows are padded to whole groups.
@@ -426,6 +429,8 @@ pub struct Scratch {
     pub predicted: Span,
     pub laurel: Span,
     pub low: Span,
+    /// What the ends of an encoder make, one after the other.
+    pub ends: Span,
 }
 
 /// Width of a row of `width` floats with its padding.
@@ -650,6 +655,8 @@ pub struct Shape {
     pub given: bool,
     /// Whether rows of media bring something to deepstack blocks.
     pub deepstack: bool,
+    /// The first rows that the ends of an encoder read. None have run with zero.
+    pub joined: usize,
     pub wanted: Wanted,
 }
 
@@ -914,7 +921,8 @@ impl Recorder<'_> {
         let config = &self.model.config;
         // Deepstack blocks so far.
         let mut deepstack = 0;
-        for layer in &self.model.layers[shape.part.clone()] {
+        for block in shape.part.clone() {
+            let layer = &self.model.layers[block];
             let (inputs, active) = self.rows_of(layer, shape);
             let steered = active.clone();
             if !matches!(layer.mixer, DeviceMixer::Attention(_)) {
@@ -933,6 +941,9 @@ impl Recorder<'_> {
             if shape.deepstack && config.deepstack_at(layer.index) > 0 {
                 self.deepstack(layer, deepstack, steered, shape.rows <= FEW);
                 deepstack += 1;
+            }
+            if shape.joined > 0 {
+                self.ends(block, shape.joined);
             }
         }
         self.add_pending();
@@ -1995,8 +2006,8 @@ impl Recorder<'_> {
         activation: Activation,
         (count, width, tiled): (usize, usize, bool),
     ) {
-        let shape = (count, width, tiled, 1);
-        self.gate_shared(gate, up, scales, out, activation, shape, None);
+        let (shape, code) = ((count, width, tiled, 1), activation_code(activation));
+        self.gate_shared(gate, up, scales, out, code, shape, None);
     }
 
     /// The same, where `per_scale` rows in a row share a scale: the pairs of
@@ -2009,11 +2020,10 @@ impl Recorder<'_> {
         up: Option<Span>,
         scales: Option<Span>,
         out: Span,
-        activation: Activation,
+        (kind, parameters): (u32, [f32; 4]),
         (count, width, tiled, per_scale): (usize, usize, bool, usize),
         biases: Option<ExpertBiases>,
     ) {
-        let (kind, parameters) = activation_code(activation);
         let mut constants = [0; CONSTANTS];
         constants[1] = kind;
         constants[2] = up.is_some().into();
@@ -2052,6 +2062,21 @@ impl Recorder<'_> {
             reads,
             writes: vec![out],
         });
+    }
+
+    /// The activation of `count` rows of products as tiles. Without one they only
+    /// become tiles that another product can read.
+    pub(super) fn activate_tiles(
+        &mut self,
+        x: Span,
+        out: Span,
+        activation: Option<Activation>,
+        (count, width): (usize, usize),
+    ) {
+        /// The shader leaves numbers as they are if it does not know the kind.
+        const NONE: u32 = u32::MAX;
+        let code = activation.map_or((NONE, [0.0; 4]), activation_code);
+        self.gate_shared(x, None, None, out, code, (count, width, true, 1), None);
     }
 
     /// Multiplies a matrix by the rows of `input`. Rows of the result are
@@ -2936,7 +2961,8 @@ impl Recorder<'_> {
             false => {
                 let act = scratch.act.floats(0, pairs * n_ff);
                 let shape = (pairs, n_ff, false, w.used);
-                self.gate_shared(gate, up, scales, act, activation, shape, None);
+                let code = activation_code(activation);
+                self.gate_shared(gate, up, scales, act, code, shape, None);
                 Input::Plain(act)
             }
         };
@@ -3284,7 +3310,8 @@ impl Recorder<'_> {
             tile,
         });
         let shape = (slots, n_ff, true, 1);
-        self.gate_shared(gate, up, None, act, activation, shape, biases);
+        let code = activation_code(activation);
+        self.gate_shared(gate, up, None, act, code, shape, biases);
         let out = scratch.expert_out.floats(0, slots * d / 2);
         self.expert_tiles(&w.down, bias(2), (act, out), sorting, d);
         let down_bias = later.map(|[_, _, down]| (ids, weights_of(down)));

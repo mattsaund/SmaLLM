@@ -29,14 +29,14 @@ use std::sync::Arc;
 use super::pixtral::two_axis_angles;
 use super::resize::{self, Filter};
 use super::vision::{
-    Common, PatchEmbedding, bicubic_positions, bilinear_positions, media_id, merge_patches,
-    read_row, resize_positions,
+    Common, PatchEmbedding, bicubic_positions, bilinear_positions, media_id, read_row,
+    resize_positions,
 };
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
-use crate::model::{Layout, Linear, Media, Norm};
+use crate::model::{Layout, Linear, Media, Norm, RowNorm};
 
 /// The base of the rotary angles.
 const ROPE_BASE: f32 = 10_000.0;
@@ -248,26 +248,25 @@ impl KimiVision {
             rope_pairs: true,
             ..Pass::default()
         };
-        self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
-        let mut merged = merge_patches(&x, d, across, down, self.merge);
-        // Each patch's row of the squares normalized on its own, but for
-        // Kimi K3.1's, which has its norm after the projector.
-        if !self.k31 {
-            let input = merged.clone();
-            vit::layer_norm_rows(projector, &input, &self.norm, 1e-5, &mut merged);
-        }
-        let cols = d * self.merge * self.merge;
-        let count = merged.len() / cols;
-        let hidden = self.up.rows;
-        let mut up = vec![0.0f32; count * hidden];
-        vit::multiply(projector, &merged, cols, &mut [(&self.up, &mut up)]);
         let activation = match self.k25 {
             true => Activation::GeluErf,
             false => Activation::Gelu,
         };
-        vit::activate(projector, activation, &mut up);
-        let mut rows = vec![0.0f32; count * self.down.rows];
-        vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
+        let maps = (&self.up, activation, &self.down);
+        let end = End {
+            // The norm of each patch's row, but for Kimi K3.1's, which has one
+            // after the projector.
+            each: (!self.k31).then_some(RowNorm {
+                norm: &self.norm,
+                rms: false,
+                eps: 1e-5,
+            }),
+            ..End::network(self.vit.blocks.len() - 1, self.merge * self.merge, maps)
+        };
+        let order = vit::squares(across, down, self.merge, 0);
+        let mut rows = self
+            .vit
+            .run_to_end(projector, x, &pass, Some(&order), end)?;
         if let Some(gains) = &self.post_norm {
             for row in rows.chunks_mut(gains.len()) {
                 vit::rms_norm(row, gains, 1e-5);

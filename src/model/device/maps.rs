@@ -300,7 +300,7 @@ impl Kept {
 
 /// Half floats that the threads of a loop share, each with tiles of its own.
 #[derive(Clone, Copy)]
-struct SharedHalves(*mut u16);
+pub(super) struct SharedHalves(pub *mut u16);
 
 // SAFETY: every unit of work has tiles of its own.
 unsafe impl Sync for SharedHalves {}
@@ -366,7 +366,7 @@ fn write_tiles(
 
 /// Reads rows of `outputs` products from tiles of half floats, which are 16 times
 /// smaller. `false` where a number was too large for them.
-fn read_tiles(
+pub(super) fn read_tiles(
     (pool, kernels): (&ThreadPool, &Kernels),
     from: SharedHalves,
     (out, outputs): (&mut [f32], usize),

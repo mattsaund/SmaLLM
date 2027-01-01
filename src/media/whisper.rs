@@ -42,12 +42,13 @@
 use std::sync::Arc;
 
 use super::hearing::name_of_piece;
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Projector};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
 use crate::error::{Error, Result};
 use crate::gguf::TensorInfo;
-use crate::model::{Layout, Linear, Matrix, Media, Norm};
+use crate::gpu::DeviceChoice;
+use crate::model::{Layout, Linear, Matrix, Media, Norm, RowNorm};
 
 /// The projectors that follow Whisper's encoder.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -347,6 +348,13 @@ impl Whisper {
         for (row, position) in x.chunks_exact_mut(d).zip(self.positions.chunks_exact(d)) {
             add(row, position);
         }
+        if let Some(end) = self.end() {
+            // A stack cut short is left out.
+            let taken = end.averaged * end.joined;
+            let whole: Vec<usize> = (0..x.len() / d / taken * taken).collect();
+            let pass = Pass::default();
+            return self.vit.run_to_end(projector, x, &pass, Some(&whole), end);
+        }
         self.vit
             .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
         if self.projection.averages() {
@@ -363,7 +371,32 @@ impl Whisper {
         Ok(self.project(projector, x))
     }
 
-    /// The projector, on rows of the encoder's width.
+    /// The average of pairs, the last norm and the projector as an end of the blocks,
+    /// where they are one: a stack of rows through two maps, or through one.
+    fn end(&self) -> Option<End<'_>> {
+        let maps = match self.projection {
+            Projection::Voxtral | Projection::MusicFlamingo => vec![
+                (self.maps.first()?, Some(Activation::GeluErf)),
+                (self.maps.get(1)?, None),
+            ],
+            Projection::Qwen2Audio => vec![(self.maps.first()?, None)],
+            _ => return None,
+        };
+        Some(End {
+            block: self.vit.blocks.len() - 1,
+            averaged: if self.projection.averages() { 2 } else { 1 },
+            each: self.last_norm.as_ref().map(|norm| RowNorm {
+                norm,
+                rms: false,
+                eps: self.vit.eps,
+            }),
+            joined: self.stack,
+            maps,
+            ..End::default()
+        })
+    }
+
+    /// A projector that is no such end, on rows of the encoder's width.
     fn project(&self, projector: &Projector, x: Vec<f32>) -> Vec<f32> {
         let d = self.vit.width;
         let width = d * self.stack;
@@ -389,15 +422,8 @@ impl Whisper {
                 ultravox_norm(projector, &mut gated, &self.norms[1]);
                 multiply(projector, &gated, half, &mut [(&self.maps[1], &mut y)]);
             }
-            Projection::Qwen2Audio => {
-                multiply(projector, stacked, width, &mut [(&self.maps[0], &mut y)]);
-            }
-            Projection::Voxtral | Projection::MusicFlamingo => {
-                let hidden = self.maps[0].rows;
-                let mut h = vec![0.0; rows * hidden];
-                multiply(projector, stacked, width, &mut [(&self.maps[0], &mut h)]);
-                gelu(projector, &mut h);
-                multiply(projector, &h, hidden, &mut [(&self.maps[1], &mut y)]);
+            Projection::Qwen2Audio | Projection::Voxtral | Projection::MusicFlamingo => {
+                unreachable!("an end of the blocks")
             }
             Projection::Glm => return self.project_glm(projector, x),
             Projection::Meralion => {
@@ -554,13 +580,18 @@ pub(crate) fn convolve(
     let count = n.saturating_sub(1) / stride + 1;
     let cols = 3 * width;
     let mut out = vec![0.0; count * map.rows];
-    let mut gathered = vec![0.0; GATHER_ROWS.min(count) * cols];
-    for (piece, out) in out.chunks_mut(GATHER_ROWS * map.rows).enumerate() {
+    // A graphics card takes them all at once, since each trip there has its price.
+    let at_once = match projector.device().0 {
+        DeviceChoice::Cpu => GATHER_ROWS,
+        _ => count.next_multiple_of(PIECE_ROWS),
+    };
+    let mut gathered = vec![0.0; at_once.min(count) * cols];
+    for (piece, out) in out.chunks_mut(at_once * map.rows).enumerate() {
         let rows = out.len() / map.rows;
         let gathered = &mut gathered[..rows * cols];
         vit::in_pieces(projector, gathered, PIECE_ROWS * cols, &|part, gathered| {
             for (row, gathered) in gathered.chunks_exact_mut(cols).enumerate() {
-                let center = (piece * GATHER_ROWS + part * PIECE_ROWS + row) * stride;
+                let center = (piece * at_once + part * PIECE_ROWS + row) * stride;
                 for tap in 0..3 {
                     let places = gathered[tap..].iter_mut().step_by(3);
                     match (center + tap).checked_sub(1).filter(|&from| from < n) {

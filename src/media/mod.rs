@@ -49,6 +49,7 @@
 //! | `paddle.rs`    | PaddleOCR-VL's and dots.ocr's, with a 2D rope.       |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
 //! | `vit/card.rs`  | Those blocks on a graphics card.                     |
+//! | `vit/ends.rs`  | The norms and maps that follow them in most.         |
 //! | `gemm.rs`      | Many rows times a matrix, as good as with floats.    |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
 //! | `hearing.rs`   | The encoders of sounds, by the kind of projector.    |

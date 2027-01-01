@@ -12,9 +12,11 @@
 //! thread at a time.
 //!
 //! The blocks may also run on a graphics card (`vit/card.rs`), but for those
-//! that have parts which are only here.
+//! that have parts which are only here. The maps that follow them in most encoders
+//! are in `vit/ends.rs`.
 
 mod card;
+mod ends;
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -22,6 +24,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use self::card::Card;
+pub(crate) use self::ends::{End, squares};
 use super::{Projector, gemm};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
@@ -61,6 +64,8 @@ pub(crate) enum Activation {
     GeluErf,
     /// ReLU, `max(x, 0)`.
     Relu,
+    /// The square of that.
+    ReluSquared,
 }
 
 impl Activation {
@@ -98,6 +103,10 @@ impl Activation {
                 .iter_mut()
                 .zip(by)
                 .for_each(|(value, by)| *value = value.max(0.0) * by),
+            Activation::ReluSquared => row.iter_mut().zip(by).for_each(|(value, by)| {
+                let positive = value.max(0.0);
+                *value = positive * positive * by;
+            }),
         }
     }
 }
@@ -298,7 +307,7 @@ pub(crate) enum Norms {
 }
 
 /// What a forward pass is given besides the rows.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Pass<'a> {
     /// Rotary positions of the rows, and the angle of each pair for each
     /// position: rows of `(cos, sin)` pairs, `head_dim` floats a row, which
@@ -566,14 +575,33 @@ impl Vit {
         mut tap: impl FnMut(usize, &[f32]) -> Result<()>,
     ) -> Result<()> {
         let range = pass.blocks.clone().unwrap_or(0..self.blocks.len());
-        if let Some(norm) = self.pre_norm.as_ref().filter(|_| range.start == 0) {
+        if range.start == 0 {
+            self.normalize_first(projector, x);
+        }
+        self.run_rest(projector, x, pass, range, &mut tap)
+    }
+
+    /// The norm before the first block, where there is one.
+    fn normalize_first(&self, projector: &Projector, x: &mut [f32]) {
+        if let Some(norm) = &self.pre_norm {
             let input = x.to_vec();
             self.norm(projector, &input, norm, x);
         }
+    }
+
+    /// Runs blocks `range`, and what follows the last one.
+    fn run_rest(
+        &self,
+        projector: &Projector,
+        x: &mut [f32],
+        pass: &Pass<'_>,
+        range: Range<usize>,
+        tap: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<()> {
         // The CPU goes on where a card did not do all of them.
-        let next = self.run_on_card(projector, x, pass, range.clone(), &mut tap)?;
+        let next = self.run_on_card(projector, x, pass, range.clone(), tap)?;
         if next < range.end {
-            self.run_blocks(projector, x, pass, next..range.end, &mut tap)?;
+            self.run_blocks(projector, x, pass, next..range.end, tap)?;
         }
         if let Some(norm) = self
             .post_norm

@@ -27,6 +27,11 @@ layout(constant_id = 1) const uint PARTS = 0;
 // The update is rows of floats, or it is tiles, the results of this many
 // ranges of columns that are still to be added up.
 layout(constant_id = 2) const uint RANGES = 0;
+// So many rows stand side by side in one row of tiles. None do with zero.
+layout(constant_id = 3) const uint JOINED = 0;
+// So many rows that follow each other are averaged first, into the first of them.
+// None are with zero.
+layout(constant_id = 4) const uint AVERAGED = 0;
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) restrict buffer VecsOut {
     vec4 at[];
@@ -82,7 +87,7 @@ vec4 inside(uint i) {
 void main() {
     uint row = gl_WorkGroupID.x;
     uint count = (width + 3) / 4;
-    uint at = row * x_stride;
+    uint at = row * max(AVERAGED, 1) * x_stride;
     uint to = row * result_stride;
     float update_scale = 1.0;
     if ((PARTS & 2) != 0) {
@@ -105,6 +110,13 @@ void main() {
             if ((PARTS & 512) != 0) {
                 value *= block_scale;
             }
+            x.at[at + i] = value;
+        }
+        if (AVERAGED > 1) {
+            [[unroll]] for (uint other = 1; other < AVERAGED; other++) {
+                value += x.at[at + other * x_stride + i];
+            }
+            value /= float(AVERAGED);
             x.at[at + i] = value;
         }
         sums.x += dot(value, value);
@@ -142,7 +154,10 @@ void main() {
             value *= factor;
         }
         if ((PARTS & 128) != 0) {
-            PairsOut(result).at[tile_of_four(row, i, 4 * result_stride)] = packed4(value);
+            uint joined = max(JOINED, 1);
+            uint place = (row % joined) * result_stride + i;
+            uint tile = tile_of_four(row / joined, place, joined * 4 * result_stride);
+            PairsOut(result).at[tile] = packed4(value);
         } else {
             result.at[to + i] = value;
         }

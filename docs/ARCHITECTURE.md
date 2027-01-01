@@ -1248,9 +1248,14 @@ where the rows stand, the rotary tables and the tokens.
   of the batch and each such block, with zeros for tokens.
 - **Encoders** of images and sounds have the blocks of a language model that
   reads both ways, so the same programs run them (`device/blocks.rs`). The CPU
-  makes the first rows and does what follows the last block. Large products
-  there, such as the networks that merge the rows, go to the card one by one and
-  come back (`device/maps.rs`). The rows of an
+  makes the first rows. What follows the last block of most encoders is a step of
+  the same program (`device/ends.rs`): a norm, a few rows side by side in one, and
+  two or three maps with an activation between them. Qwen3-VL has that after blocks
+  in the middle too. The rows go to the card in the order in which they stand side by
+  side at the end, since no block minds their order, and so a norm can write them
+  there as it goes. Only what comes out of the last map is read, a quarter of the rows
+  or fewer. Other large products go to the card one by one and come back
+  (`device/maps.rs`). The rows of an
   image come in one batch, as many as it has patches, and the buffers grow with
   the largest image so far. All blocks write their keys and values to the cache
   of one layer, since nothing is kept between images. Where a rope turns the two

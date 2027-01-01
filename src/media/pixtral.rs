@@ -20,11 +20,11 @@ use std::sync::Arc;
 
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
-use crate::model::{Layout, Linear, Media};
+use crate::model::{Layout, Linear, Media, Norm, RowNorm};
 
 /// The base of the rotary angles of the encoder.
 const ROPE_BASE: f32 = 10_000.0;
@@ -81,7 +81,7 @@ pub(crate) struct Pixtral {
     /// Patches merged into a row, per side: one where nothing is merged.
     merge: usize,
     /// The gains of the norm before the merge, and the map that merges.
-    merger: Option<(Vec<f32>, Linear)>,
+    merger: Option<(Norm, Linear)>,
     up: Linear,
     down: Linear,
     /// The embedding of `[IMG_BREAK]`, put after every line but the last.
@@ -124,9 +124,12 @@ impl Pixtral {
         }
         let merger = match file.tensor("mm.patch_merger.weight") {
             Some(_) => {
-                let gains = projector.vector("mm.input_norm.weight", width)?;
+                let norm = Norm {
+                    gain: projector.vector("mm.input_norm.weight", width)?,
+                    bias: Vec::new(),
+                };
                 let map = projector.linear("mm.patch_merger", width, width * merge * merge)?;
-                Some((gains, map))
+                Some((norm, map))
             }
             None => None,
         };
@@ -217,7 +220,7 @@ impl Pixtral {
         let patch = self.common.patch_size;
         let (planes, width, height) = self.prepared(image);
         let (across, down) = (width / patch, height / patch);
-        let mut x = self.patches.apply(projector, &planes, width, height);
+        let x = self.patches.apply(projector, &planes, width, height);
         let d = self.vit.width;
         let rope = two_axis_angles(across, down, d / self.vit.heads, ROPE_BASE, false);
         let pass = Pass {
@@ -225,49 +228,26 @@ impl Pixtral {
             rope_pairs: true,
             ..Pass::default()
         };
-        self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
-
-        // Squares of patches merged into a row: each channel's square in
+        // Squares of patches merged into a row by a map: each channel's square in
         // turn, line by line, as `im2col` lays them out.
         let m = self.merge;
         let (out_across, out_down) = (across / m, down / m);
-        let (x, cols) = match &self.merger {
-            Some((gains, map)) => {
-                for row in x.chunks_mut(d) {
-                    vit::rms_norm(row, gains, self.vit.eps);
-                }
-                let cols = d * m * m;
-                let mut gathered = vec![0.0f32; out_across * out_down * cols];
-                for (index, out) in gathered.chunks_mut(cols).enumerate() {
-                    let (ox, oy) = (index % out_across, index / out_across);
-                    for ky in 0..m {
-                        for kx in 0..m {
-                            let at = ((oy * m + ky) * across + ox * m + kx) * d;
-                            for (c, &value) in x[at..at + d].iter().enumerate() {
-                                out[c * m * m + ky * m + kx] = value;
-                            }
-                        }
-                    }
-                }
-                let mut merged = vec![0.0f32; out_across * out_down * d];
-                vit::multiply(projector, &gathered, cols, &mut [(map, &mut merged)]);
-                (merged, d)
-            }
-            None => (x, d),
-        };
-        let count = x.len() / cols;
-        let mut hidden = vec![0.0f32; count * self.up.rows];
-        vit::multiply(projector, &x, cols, &mut [(&self.up, &mut hidden)]);
-        vit::activate(projector, Activation::Gelu, &mut hidden);
+        let order = vit::squares(across, down, m, 0);
+        let maps = (&self.up, Activation::Gelu, &self.down);
+        let mut end = End::network(self.vit.blocks.len() - 1, 1, maps);
+        if let Some((norm, map)) = &self.merger {
+            end.each = Some(RowNorm {
+                norm,
+                rms: true,
+                eps: self.vit.eps,
+            });
+            (end.joined, end.interleaved) = (m * m, true);
+            end.maps.insert(0, (map, None));
+        }
+        let order = self.merger.as_ref().map(|_| &order[..]);
+        let rows = self.vit.run_to_end(projector, x, &pass, order, end)?;
         let output = self.down.rows;
-        let mut rows = vec![0.0f32; count * output];
-        let hidden_width = self.up.rows;
-        vit::multiply(
-            projector,
-            &hidden,
-            hidden_width,
-            &mut [(&self.down, &mut rows)],
-        );
+        let count = rows.len() / output;
         let (rows, layout) = match &self.line_break {
             Some(line_break) => {
                 let lines = rows.len() / (out_across * output);

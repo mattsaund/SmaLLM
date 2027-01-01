@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 
 use super::bind::{bind_altup, bind_altup_layer, bind_inputs, bind_layer, bind_norm};
 use super::cache::{DeviceCache, LayerShape, SharedDevice, lock};
+use super::ends::{self, DeviceEnd, Made};
 use super::finish_logits;
 use super::load::Loader;
+use super::maps::{SharedHalves, read_tiles};
 use super::mixers::DeviceMamba;
 use super::record::{
     DeviceEmbedding, DeviceFfn, DeviceLayer, DeviceMixer, DeviceModel, DeviceOutput, FEW,
@@ -26,12 +28,14 @@ use crate::error::Result;
 use crate::gguf::Mapping;
 use crate::gpu::program::{Compiled, Place, Program, Span};
 use crate::gpu::{self, Backend, DeviceInfo, DeviceKind, Feature};
+use crate::kernels::Kernels;
 use crate::model::Model;
 use crate::model::config::Config;
 use crate::model::forward::Each;
 use crate::model::media::is_media;
 use crate::model::rope::RopeTables;
 use crate::model::weights::Weights;
+use crate::threads::ThreadPool;
 
 /// Programs that are kept for the next time.
 const KEPT_PROGRAMS: usize = 24;
@@ -305,7 +309,8 @@ impl Buffers {
         // What the CPU reads: what the output makes, or the hidden state itself
         // where other layers follow elsewhere.
         let last = model.output.is_some();
-        let output = when(last, few * config.n_vocab).max(batch * d);
+        let [_, _, ends] = ends::sizes(model, batch);
+        let output = when(last, few * config.n_vocab).max(batch * d).max(ends);
         if last {
             scratch.output = device.allocate(float_bytes(output), Place::Device)?;
             self.blocks.push(scratch.output);
@@ -445,6 +450,7 @@ impl Runner {
             inputs,
             altup,
             precise: false,
+            ends: Vec::new(),
         };
         model.take_norms_apart(device.fuses_recurrent());
         let first_gain = match model.first_gain() {
@@ -462,13 +468,13 @@ impl Runner {
         )
     }
 
-    /// Loads the blocks of an encoder onto a device, with the settings and the
-    /// weights that `blocks.rs` makes of them. `turning` numbers of each head
-    /// rotate.
+    /// Loads the blocks of an encoder and its ends onto a device, with the settings
+    /// and the weights that `blocks.rs` makes of them. `turning` numbers of each
+    /// head rotate.
     pub fn of_blocks(
         (device, info): (SharedDevice, &DeviceInfo),
         map: &Mapping,
-        (config, loader, layers): (Config, Loader, Vec<DeviceLayer>),
+        (config, loader, layers, ends): (Config, Loader, Vec<DeviceLayer>, Vec<DeviceEnd>),
         batch: usize,
         turning: usize,
     ) -> Result<Runner> {
@@ -485,6 +491,7 @@ impl Runner {
             inputs: None,
             altup: None,
             precise: true,
+            ends,
         };
         let nothing = (Vec::new(), layout);
         Runner::with(device, info.clone(), model, batch, &[turning], nothing)
@@ -515,12 +522,13 @@ impl Runner {
 
     /// Writes the rows of an image, `x`, for the blocks of an encoder. `angles`
     /// are those of each row, and `sees` says which rows a row sees in the
-    /// blocks that do not see all of them.
+    /// blocks that do not see all of them. Where `order` is given, it has the row
+    /// for each place.
     pub fn write_rows(
         &self,
         cache: &DeviceCache,
-        x: &[f32],
-        angles: &[f32],
+        (x, angles): (&[f32], &[f32]),
+        order: Option<&[usize]>,
         sees: &dyn Fn(usize) -> Range<usize>,
     ) -> Result<()> {
         let (d, buffers) = (self.model.config.n_embd, &self.buffers);
@@ -554,11 +562,15 @@ impl Runner {
         assert!(angles.len() <= room, "the angles of so many rows");
         let rope: *mut f32 = device.mapped(&buffers.scratch.rope).cast();
         let written: *mut f32 = device.mapped(&buffers.written[0]).cast();
-        // SAFETY: the buffers have room for the angles, and for padded rows.
-        unsafe {
-            std::ptr::copy_nonoverlapping(angles.as_ptr(), rope, angles.len());
-            for (index, row) in x.chunks_exact(d).enumerate() {
-                std::ptr::copy_nonoverlapping(row.as_ptr(), written.add(index * padded(d)), d);
+        let turning = angles.len() / count;
+        for place in 0..count {
+            let row = order.map_or(place, |order| order[place]);
+            let (x, angles) = (&x[row * d..][..d], &angles[row * turning..][..turning]);
+            // SAFETY: the buffers have room for the angles, and for padded rows.
+            unsafe {
+                let (rope, written) = (rope.add(place * turning), written.add(place * padded(d)));
+                std::ptr::copy_nonoverlapping(angles.as_ptr(), rope, turning);
+                std::ptr::copy_nonoverlapping(x.as_ptr(), written, d);
             }
         }
         Ok(())
@@ -567,7 +579,14 @@ impl Runner {
     /// Runs blocks `part` of an encoder on the `rows` rows that were written, or
     /// that the blocks before them left. `ends` says whether they are the first
     /// ones and the last ones, whose rows [`take_rows`](Self::take_rows) gives.
-    pub fn run_part(&mut self, rows: usize, part: Range<usize>, ends: (bool, bool)) -> Result<()> {
+    /// Where `joined` is not zero, those have only what the encoder's ends make of
+    /// the first `joined` rows, which [`take_end`](Self::take_end) gives.
+    pub fn run_part(
+        &mut self,
+        (rows, joined): (usize, usize),
+        part: Range<usize>,
+        ends: (bool, bool),
+    ) -> Result<()> {
         let shape = Shape {
             rows,
             single: rows == 1,
@@ -577,7 +596,8 @@ impl Runner {
             goes_on: !ends.0,
             given: false,
             deepstack: false,
-            wanted: match ends.1 {
+            joined,
+            wanted: match ends.1 && joined == 0 {
                 true => Wanted::Through,
                 false => Wanted::State,
             },
@@ -763,6 +783,7 @@ impl Runner {
             given: self.embeds() && matches!(input, Input::Rows(_)),
             deepstack: deepstack_layers(&self.model).next().is_some()
                 && parts.iter().any(|part| self.deepens(part)),
+            joined: 0,
             wanted: match &goal {
                 Goal::State => Wanted::State,
                 Goal::Logits(rows, _) => Wanted::Logits(count - rows..count),
@@ -854,6 +875,7 @@ impl Runner {
                 goes_on: false,
                 given: false,
                 deepstack: false,
+                joined: 0,
                 wanted: Wanted::Logits(first..first + count),
             };
             let compiled = self.program(&shape)?;
@@ -900,6 +922,27 @@ impl Runner {
         for (index, row) in x.chunks_exact_mut(d).take(self.rows).enumerate() {
             self.read_from(&from, index * padded(d), row);
         }
+    }
+
+    /// What end `number` of an encoder made of the first `joined` rows of the last
+    /// batch. `None` where a number was too large for the device's half floats.
+    pub fn take_end(
+        &self,
+        number: usize,
+        joined: usize,
+        with: (&ThreadPool, &Kernels),
+    ) -> Option<Vec<f32>> {
+        let made: &Made = &ends::made(&self.model, joined)[number];
+        let scratch = &self.buffers.scratch;
+        let from = match self.unified {
+            true => scratch.ends,
+            false => scratch.seen,
+        };
+        let device = lock(&self.device);
+        let halves = SharedHalves(device.mapped(&from.floats(made.start, made.floats)).cast());
+        let mut out = vec![0.0; made.rows * made.width];
+        // The device is done with it.
+        read_tiles(with, halves, (&mut out, made.width)).then_some(out)
     }
 
     /// Writes what the shaders read about a batch.
@@ -1051,6 +1094,7 @@ impl Runner {
             goes_on: false,
             given: false,
             deepstack: false,
+            joined: 0,
             wanted: match all {
                 true => Wanted::Logits(0..rows),
                 false => Wanted::Through,
@@ -1205,7 +1249,7 @@ fn embeds_tokens(config: &Config, weights: &Weights) -> bool {
 /// The sizes of the buffers that layers work in, in floats.
 pub struct Sizes {
     /// Those that hold something all along.
-    common: [usize; 13],
+    common: [usize; 14],
     /// Those of attention, and those of the network after it, with those of
     /// experts. They are in the same place.
     attention: [usize; 6],
@@ -1307,6 +1351,8 @@ impl Sizes {
                 n_ff = n_ff.max(padded(config.n_layer * inputs.width));
             }
         }
+        // What the ends of an encoder read, have between their maps, and make.
+        let [read, between, made] = ends::sizes(model, batch);
         let d = padded(config.n_embd);
         // The matrix units take the rows of whole workgroups, as half floats.
         let rows = match matrices {
@@ -1346,7 +1392,7 @@ impl Sizes {
         }
         Sizes {
             common: [
-                each(d),
+                each(d).max(read),
                 when(matrices, batch.min(FEW) * d),
                 update,
                 when(config.parallel, each(d)),
@@ -1359,6 +1405,7 @@ impl Sizes {
                 predicted,
                 laurel,
                 low,
+                made,
             ],
             attention: [
                 floats(q_dim),
@@ -1368,7 +1415,7 @@ impl Sizes {
                 when(matrices, each(query)),
                 floats(q_dim),
             ],
-            network: experts_sizes(model, batch, matrices, each(n_ff)),
+            network: experts_sizes(model, batch, matrices, each(n_ff).max(between)),
             // Convolutions and scans give rows of floats for every row.
             mixers: [
                 each(mixed[0]),
@@ -1411,6 +1458,7 @@ impl Sizes {
             predicted: a[10],
             laurel: a[11],
             low: a[12],
+            ends: a[13],
             q: b[0],
             k: b[1],
             v: b[2],

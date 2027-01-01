@@ -32,7 +32,7 @@ use std::sync::Arc;
 use super::convolve::{Depthwise, Walk};
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id, read_row};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -65,6 +65,18 @@ enum Projection {
     /// MobileVLM's (`ldp`): a GELU network, then two blocks of MobileNet,
     /// the second of stride two, boxed for their size.
     Ldp(Box<Ldp>),
+}
+
+impl Projection {
+    /// The two maps of the network that it begins with, with GELU between them, where
+    /// it does.
+    fn network(&self) -> Option<(&Linear, &Linear)> {
+        match self {
+            Projection::Mlp { up, down } | Projection::Ldpv2 { up, down, .. } => Some((up, down)),
+            Projection::Ldp(ldp) => Some((&ldp.up, &ldp.down)),
+            Projection::MlpNorm { .. } | Projection::GlmEdge(_) => None,
+        }
+    }
 }
 
 /// MobileVLM's projector after its GELU network.
@@ -372,9 +384,23 @@ impl Llava {
             let input = x.clone();
             vit::layer_norm_rows(projector, &input, norm, self.vit.eps, &mut x);
         }
+        let side = size / self.common.patch_size;
+        let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
+        // The patches' rows, after the class row where there is one.
+        let first = usize::from(self.class.is_some());
+        let depth = self.vit.blocks.len();
+        if let (true, Some((up, down))) = (self.layers.is_empty(), self.projection.network()) {
+            let end = End::network(depth - 1, 1, (up, Activation::Gelu, down));
+            let order: Vec<usize> = (first..first + patches).collect();
+            let pass = Pass::default();
+            let mapped = self
+                .vit
+                .run_to_end(projector, x, &pass, Some(&order), end)?;
+            let (rows, layout) = self.after_network(projector, mapped, side);
+            return Ok(Arc::new(Media::new(rows, self.width(), layout, id)?));
+        }
         // The layers put side by side: the input of each block named, and
         // the output of the last block that runs.
-        let depth = self.vit.blocks.len();
         let mut stack: Vec<Vec<f32>> = Vec::new();
         if self.layers.first() == Some(&0) {
             stack.push(x.clone());
@@ -408,59 +434,22 @@ impl Llava {
                 (joined, cols)
             }
         };
-        // The patches' rows, after the class row where there is one.
-        let first = usize::from(self.class.is_some());
         let x = &x[first * cols..(first + patches) * cols];
-        let side = size / self.common.patch_size;
         let (rows, layout) = self.project(projector, x, cols, side);
-        let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
         Ok(Arc::new(Media::new(rows, self.width(), layout, id)?))
     }
 
-    /// The projector over `x`, rows of `cols` of a square of `side` patches a
-    /// side: the rows, and how they are laid out.
-    fn project(
+    /// What follows the network that a projector begins with, over the rows `mapped`
+    /// that it makes of a square of `side` patches a side.
+    fn after_network(
         &self,
         projector: &Projector,
-        x: &[f32],
-        cols: usize,
+        mapped: Vec<f32>,
         side: usize,
     ) -> (Vec<f32>, Layout) {
-        let n = x.len() / cols;
         match &self.projection {
-            Projection::Mlp { up, down } => {
-                let mut hidden = vec![0.0f32; n * up.rows];
-                vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
-                vit::activate(projector, Activation::Gelu, &mut hidden);
-                let mut out = vec![0.0f32; n * down.rows];
-                vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
-                (out, grid(side))
-            }
-            Projection::MlpNorm {
-                up,
-                first,
-                down,
-                second,
-            } => {
-                let eps = self.vit.eps;
-                let mut hidden = vec![0.0f32; n * up.rows];
-                vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
-                let input = hidden.clone();
-                vit::layer_norm_rows(projector, &input, first, eps, &mut hidden);
-                vit::activate(projector, Activation::Gelu, &mut hidden);
-                let mut out = vec![0.0f32; n * down.rows];
-                vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
-                let input = out.clone();
-                vit::layer_norm_rows(projector, &input, second, eps, &mut out);
-                (out, grid(side))
-            }
-            Projection::Ldpv2 { up, down, around } => {
-                let mut hidden = vec![0.0f32; n * up.rows];
-                vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
-                vit::activate(projector, Activation::Gelu, &mut hidden);
+            Projection::Ldpv2 { down, around, .. } => {
                 let c = down.rows;
-                let mut mapped = vec![0.0f32; n * c];
-                vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut mapped)]);
                 // Squares of 2 by 2 rows averaged.
                 let half = side / 2;
                 let mut pooled = vec![0.0f32; half * half * c];
@@ -480,23 +469,53 @@ impl Llava {
                 (out, grid(half))
             }
             Projection::Ldp(ldp) => {
-                let mut hidden = vec![0.0f32; n * ldp.up.rows];
-                vit::multiply(projector, x, cols, &mut [(&ldp.up, &mut hidden)]);
-                vit::activate(projector, Activation::Gelu, &mut hidden);
-                let c = ldp.down.rows;
-                let mut mapped = vec![0.0f32; n * c];
-                vit::multiply(
-                    projector,
-                    &hidden,
-                    ldp.up.rows,
-                    &mut [(&ldp.down, &mut mapped)],
-                );
                 let eps = self.vit.eps;
                 let (first, _) = mobile_block(projector, &ldp.blocks[0], &mapped, side, 1, eps);
                 let mut x = first;
                 vit::add(&mut x, &mapped);
                 let (out, out_side) = mobile_block(projector, &ldp.blocks[1], &x, side, 2, eps);
                 (out, grid(out_side))
+            }
+            _ => (mapped, grid(side)),
+        }
+    }
+
+    /// The projector over `x`, rows of `cols` of a square of `side` patches a
+    /// side: the rows, and how they are laid out.
+    fn project(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        cols: usize,
+        side: usize,
+    ) -> (Vec<f32>, Layout) {
+        let n = x.len() / cols;
+        if let Some((up, down)) = self.projection.network() {
+            let mut hidden = vec![0.0f32; n * up.rows];
+            vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
+            vit::activate(projector, Activation::Gelu, &mut hidden);
+            let mut mapped = vec![0.0f32; n * down.rows];
+            vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut mapped)]);
+            return self.after_network(projector, mapped, side);
+        }
+        match &self.projection {
+            Projection::MlpNorm {
+                up,
+                first,
+                down,
+                second,
+            } => {
+                let eps = self.vit.eps;
+                let mut hidden = vec![0.0f32; n * up.rows];
+                vit::multiply(projector, x, cols, &mut [(up, &mut hidden)]);
+                let input = hidden.clone();
+                vit::layer_norm_rows(projector, &input, first, eps, &mut hidden);
+                vit::activate(projector, Activation::Gelu, &mut hidden);
+                let mut out = vec![0.0f32; n * down.rows];
+                vit::multiply(projector, &hidden, up.rows, &mut [(down, &mut out)]);
+                let input = out.clone();
+                vit::layer_norm_rows(projector, &input, second, eps, &mut out);
+                (out, grid(side))
             }
             Projection::GlmEdge(adapter) => {
                 let Adapter {
@@ -548,6 +567,9 @@ impl Llava {
                 vit::multiply(projector, &gates, gate_rows, &mut [(down, middle)]);
                 out[(m + 1) * width..].copy_from_slice(close);
                 (out, Layout::Line)
+            }
+            Projection::Mlp { .. } | Projection::Ldpv2 { .. } | Projection::Ldp(_) => {
+                unreachable!("they begin with a network")
             }
         }
     }

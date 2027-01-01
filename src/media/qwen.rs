@@ -44,12 +44,12 @@ use std::sync::Arc;
 
 use super::resize::{self, Filter};
 use super::vision::{Common, bicubic_positions, media_id, read_row};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::gguf::Mapping;
 use crate::image::Image;
-use crate::model::{Layout, Linear, Matrix, Media, Norm};
+use crate::model::{Layout, Linear, Matrix, Media, Norm, RowNorm};
 use crate::tensor::TensorType;
 
 /// Patches merged into one row, per side.
@@ -102,8 +102,8 @@ pub(crate) struct Qwen {
 enum MergerNorm {
     /// A layer norm with the encoder's epsilon (Ling 3 VL).
     Layer(Norm),
-    /// An RMS norm with gains alone (Youtu-VL).
-    Rms(Vec<f32>),
+    /// An RMS norm, which has gains alone (Youtu-VL).
+    Rms(Norm),
 }
 
 /// The most patches Youtu-VL's processor lets an image have.
@@ -288,9 +288,12 @@ impl Qwen {
         let window_size = file.get_usize("clip.vision.window_size").unwrap_or(112);
         let window = (window_size / common.patch_size / MERGE).max(1);
         let mut deepstack = Vec::new();
-        if let Some(flags) = file.get_array("clip.vision.is_deepstack_layers") {
+        // GLM-4V's encoders have none.
+        let flags = file.get_array("clip.vision.is_deepstack_layers");
+        if let Some(flags) = flags.filter(|_| !glm) {
             let merged = width * MERGE * MERGE;
-            for block in (0..flags.len()).filter(|&i| flags.number(i).is_some_and(|v| v != 0.0)) {
+            let blocks = 0..flags.len().min(vit.blocks.len());
+            for block in blocks.filter(|&i| flags.number(i).is_some_and(|v| v != 0.0)) {
                 let name = |part: &str| format!("v.deepstack.{block}.{part}");
                 deepstack.push(Deepstack {
                     block,
@@ -344,9 +347,10 @@ impl Qwen {
             embed_norm,
             merger_norm: match kind {
                 "ling3vl" => Some(MergerNorm::Layer(projector.norm("mm.input_norm", width)?)),
-                "youtuvl" => Some(MergerNorm::Rms(
-                    projector.vector("mm.input_norm.weight", width)?,
-                )),
+                "youtuvl" => Some(MergerNorm::Rms(Norm {
+                    gain: projector.vector("mm.input_norm.weight", width)?,
+                    bias: Vec::new(),
+                })),
                 _ => None,
             },
             youtu,
@@ -460,39 +464,23 @@ impl Qwen {
             ranges.push(at..at + rows);
             at += rows;
         }
-        let taps: Vec<usize> = self.deepstack.iter().map(|stack| stack.block).collect();
         let pass = Pass {
             rope: Some(&rope),
             windows: Some((&ranges, &self.whole)),
-            taps: &taps,
             rope_parts: 1,
             ..Pass::default()
         };
         let merged_rows = order.len();
-        let mut deep: Vec<Vec<f32>> = Vec::new();
-        self.vit.run(projector, &mut x, &pass, |block, rows| {
-            let stack = self.deepstack.iter().find(|stack| stack.block == block);
-            let stack = stack.expect("only the deepstack blocks are tapped");
-            let mut normed = vec![0.0f32; rows.len()];
-            vit::layer_norm_rows(projector, rows, &stack.norm, self.vit.eps, &mut normed);
-            deep.push(self.merge(projector, &normed, &stack.fc1, &stack.fc2));
-            Ok(())
-        })?;
-        match &self.merger_norm {
-            Some(MergerNorm::Layer(norm)) => {
-                let input = x.clone();
-                vit::layer_norm_rows(projector, &input, norm, self.vit.eps, &mut x);
+        let (main, deep) = match &self.merger {
+            Merger::Mlp { up, down } => {
+                let ends = self.ends(up, down);
+                let mut made = self.vit.run_to_ends(projector, x, &pass, None, &ends)?;
+                (made.pop().unwrap_or_default(), made)
             }
-            Some(MergerNorm::Rms(gains)) => {
-                for row in x.chunks_mut(d) {
-                    vit::rms_norm(row, gains, YOUTU_MERGER_EPS);
-                }
+            Merger::Glm(glm) => {
+                self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
+                (glm.run(projector, &x, d), Vec::new())
             }
-            None => {}
-        }
-        let main = match &self.merger {
-            Merger::Mlp { up, down } => self.merge(projector, &x, up, down),
-            Merger::Glm(glm) => glm.run(projector, &x, d),
         };
         // Back from the order of windows to that of the image, the model's
         // rows and the deepstack rows side by side.
@@ -520,17 +508,35 @@ impl Qwen {
         )?))
     }
 
-    /// The merger: four rows side by side through two maps with GELU
-    /// between them.
-    fn merge(&self, projector: &Projector, x: &[f32], up: &Linear, down: &Linear) -> Vec<f32> {
-        let merged = self.vit.width * MERGE * MERGE;
-        let count = x.len() / merged;
-        let mut middle = vec![0.0f32; count * up.rows];
-        vit::multiply(projector, x, merged, &mut [(up, &mut middle)]);
-        vit::activate(projector, Activation::Gelu, &mut middle);
-        let mut out = vec![0.0f32; count * down.rows];
-        vit::multiply(projector, &middle, up.rows, &mut [(down, &mut out)]);
-        out
+    /// The mergers: that of each deepstack block, and the one after the last block,
+    /// which has the maps `up` and `down`. In each, four rows go side by side
+    /// through two maps with GELU between them.
+    fn ends<'a>(&'a self, up: &'a Linear, down: &'a Linear) -> Vec<End<'a>> {
+        let eps = self.vit.eps;
+        let layer = |norm: &'a Norm| RowNorm {
+            norm,
+            rms: false,
+            eps,
+        };
+        let merge = |block, each, whole, up, down| End {
+            each,
+            whole,
+            ..End::network(block, MERGE * MERGE, (up, Activation::Gelu, down))
+        };
+        let deep = self.deepstack.iter().map(|stack| {
+            let whole = Some(layer(&stack.norm));
+            merge(stack.block, None, whole, &stack.fc1, &stack.fc2)
+        });
+        let each = self.merger_norm.as_ref().map(|norm| match norm {
+            MergerNorm::Layer(norm) => layer(norm),
+            MergerNorm::Rms(norm) => RowNorm {
+                norm,
+                rms: true,
+                eps: YOUTU_MERGER_EPS,
+            },
+        });
+        let last = self.vit.blocks.len() - 1;
+        deep.chain([merge(last, each, None, up, down)]).collect()
     }
 
     /// The rows of the patches, in the order of `patches`: the convolution
@@ -727,34 +733,33 @@ fn resized_positions(
     across: usize,
     down: usize,
 ) -> Vec<f32> {
-    let map = projector.gguf().mapping();
-    let row = |at: usize| {
-        let mut out = vec![0.0f32; width];
-        let start = matrix.offset + at * matrix.row_bytes;
-        let bytes = &map.as_slice()[start..start + matrix.row_bytes];
-        crate::tensor::quant::dequantize_row(matrix.ty, bytes, &mut out);
-        out
+    let line = |y: usize| {
+        let mut rows = vec![0.0f32; side * width];
+        for (x, row) in rows.chunks_mut(width).enumerate() {
+            read_row(projector.gguf().mapping(), matrix, y * side + x, row);
+        }
+        rows
     };
-    let table: Vec<Vec<f32>> = (0..side * side).map(row).collect();
     let factor = |out: usize| match out > 1 && side > 1 {
         true => (out - 1) as f32 / (side - 1) as f32,
         false => out as f32 / side as f32,
     };
     let (fx, fy) = (factor(across), factor(down));
     let mut out = vec![0.0f32; across * down * width];
-    for oy in 0..down {
+    // A line of patches at a time, from the two lines of the table around it.
+    vit::in_pieces(projector, &mut out, across * width, &|oy, out| {
         let y = oy as f32 / fy;
         let y0 = (y.floor() as usize).min(side - 1);
         let y1 = (y0 + 1).min(side - 1);
         let dy = (y - y0 as f32).clamp(0.0, 1.0);
-        for ox in 0..across {
+        let (upper, lower) = (line(y0), line(y1));
+        for (ox, target) in out.chunks_mut(width).enumerate() {
             let x = ox as f32 / fx;
             let x0 = (x.floor() as usize).min(side - 1);
             let x1 = (x0 + 1).min(side - 1);
             let dx = (x - x0 as f32).clamp(0.0, 1.0);
-            let (a, b) = (&table[y0 * side + x0], &table[y0 * side + x1]);
-            let (c, d) = (&table[y1 * side + x0], &table[y1 * side + x1]);
-            let target = &mut out[(oy * across + ox) * width..(oy * across + ox + 1) * width];
+            let (a, b) = (&upper[x0 * width..][..width], &upper[x1 * width..][..width]);
+            let (c, d) = (&lower[x0 * width..][..width], &lower[x1 * width..][..width]);
             for i in 0..width {
                 target[i] = a[i] * (1.0 - dx) * (1.0 - dy)
                     + b[i] * dx * (1.0 - dy)
@@ -762,7 +767,7 @@ fn resized_positions(
                     + d[i] * dx * dy;
             }
         }
-    }
+    });
     out
 }
 

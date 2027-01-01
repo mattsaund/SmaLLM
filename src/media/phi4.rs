@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id, read_row, resize_positions};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -131,20 +131,10 @@ impl Phi4 {
         for (row, position) in x.chunks_mut(d).zip(positions.chunks(d)) {
             vit::add(row, position);
         }
-        self.vit
-            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
-        let count = x.len() / d;
-        let mut hidden = vec![0.0f32; count * self.up.rows];
-        vit::multiply(projector, &x, d, &mut [(&self.up, &mut hidden)]);
-        vit::activate(projector, Activation::GeluErf, &mut hidden);
-        let mut rows = vec![0.0f32; count * self.down.rows];
-        let hidden_width = self.up.rows;
-        vit::multiply(
-            projector,
-            &hidden,
-            hidden_width,
-            &mut [(&self.down, &mut rows)],
-        );
+        let maps = (&self.up, Activation::GeluErf, &self.down);
+        let end = End::network(self.vit.blocks.len() - 1, 1, maps);
+        let pass = Pass::default();
+        let rows = self.vit.run_to_end(projector, x, &pass, None, end)?;
         let layout = Layout::Grid {
             width: across,
             height: down,

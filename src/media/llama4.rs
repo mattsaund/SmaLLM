@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id, read_row};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -172,7 +172,6 @@ impl Llama4 {
         let planes = resize::normalize(image, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, size, size);
         let d = self.vit.width;
-        let patches = x.len() / d;
         x.extend_from_slice(&self.class);
         vit::add(&mut x, &self.positions);
         let rope = angles(side, d / self.vit.heads);
@@ -181,44 +180,22 @@ impl Llama4 {
             rope_pairs: true,
             ..Pass::default()
         };
-        self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
-        x.truncate(patches * d);
         // Squares of patches side by side, line by line, as Llama 4's pixel
-        // shuffle orders them.
-        let m = self.merge;
-        let half = side / m;
-        let cols = d * m * m;
-        let mut merged = vec![0.0f32; patches * d];
-        for line in 0..half {
-            for column in 0..half {
-                let out = &mut merged[(line * half + column) * cols..][..cols];
-                for dy in 0..m {
-                    for dx in 0..m {
-                        let patch = (line * m + dy) * side + column * m + dx;
-                        out[(dy * m + dx) * d..][..d].copy_from_slice(&x[patch * d..][..d]);
-                    }
-                }
-            }
-        }
-        let count = patches / (m * m);
-        let mut hidden = vec![0.0f32; count * self.up.rows];
-        vit::multiply(projector, &merged, cols, &mut [(&self.up, &mut hidden)]);
-        vit::activate(projector, Activation::Gelu, &mut hidden);
-        let mut inner = vec![0.0f32; count * self.down.rows];
-        vit::multiply(
-            projector,
-            &hidden,
-            self.up.rows,
-            &mut [(&self.down, &mut inner)],
-        );
-        vit::activate(projector, Activation::Gelu, &mut inner);
-        let mut rows = vec![0.0f32; count * self.projection.rows];
-        vit::multiply(
-            projector,
-            &inner,
-            self.down.rows,
-            &mut [(&self.projection, &mut rows)],
-        );
+        // shuffle orders them. The class row after the patches goes no further.
+        let order = vit::squares(side, side, self.merge, 0);
+        let end = End {
+            block: self.vit.blocks.len() - 1,
+            joined: self.merge * self.merge,
+            maps: vec![
+                (&self.up, Some(Activation::Gelu)),
+                (&self.down, Some(Activation::Gelu)),
+                (&self.projection, None),
+            ],
+            ..End::default()
+        };
+        let rows = self
+            .vit
+            .run_to_end(projector, x, &pass, Some(&order), end)?;
         let id = hash_bytes(&[id.to_le_bytes(), (index as u64).to_le_bytes()].concat());
         Ok(Arc::new(Media::new(rows, self.width(), Layout::Line, id)?))
     }

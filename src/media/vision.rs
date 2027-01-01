@@ -57,7 +57,7 @@ use super::qwen::Qwen;
 use super::resize::{self, Filter};
 use super::sensenova::SenseNova;
 use super::step3::Step3;
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::yasa::Yasa;
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
@@ -500,6 +500,34 @@ impl Siglip {
     /// The rows of the patches of `image`, a square of the size it reads,
     /// after the blocks: a row of patches after another.
     pub(crate) fn rows(&self, projector: &Projector, image: &Image) -> Result<Vec<f32>> {
+        let mut x = self.embed(projector, image);
+        self.vit
+            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
+        Ok(x)
+    }
+
+    /// What an `end` makes of them: `joined` rows side by side in an `order`, through
+    /// its `maps`.
+    fn rows_to_end(
+        &self,
+        projector: &Projector,
+        image: &Image,
+        order: Option<&[usize]>,
+        (joined, maps): (usize, Vec<(&Linear, Option<Activation>)>),
+    ) -> Result<Vec<f32>> {
+        let x = self.embed(projector, image);
+        let end = End {
+            block: self.vit.blocks.len() - 1,
+            joined,
+            maps,
+            ..End::default()
+        };
+        let pass = Pass::default();
+        self.vit.run_to_end(projector, x, &pass, order, end)
+    }
+
+    /// The rows of the patches before the blocks.
+    fn embed(&self, projector: &Projector, image: &Image) -> Vec<f32> {
         let size = self.common.image_size;
         let planes = resize::normalize(image, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, size, size);
@@ -510,9 +538,7 @@ impl Siglip {
             read_row(map, &self.positions, index, &mut row);
             vit::add(patch, &row);
         }
-        self.vit
-            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
-        Ok(x)
+        x
     }
 }
 
@@ -552,15 +578,10 @@ impl Janus {
     fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let size = self.siglip.common.image_size;
         let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, [127, 127, 127]);
-        let x = self.siglip.rows(projector, &square)?;
-        let width = self.siglip.vit.width;
-        let n = x.len() / width;
-        let hidden = self.up.rows;
-        let mut up = vec![0.0f32; n * hidden];
-        vit::multiply(projector, &x, width, &mut [(&self.up, &mut up)]);
-        vit::activate(projector, Activation::Gelu, &mut up);
-        let mut rows = vec![0.0f32; n * self.down.rows];
-        vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
+        let maps = vec![(&self.up, Some(Activation::Gelu)), (&self.down, None)];
+        let rows = self
+            .siglip
+            .rows_to_end(projector, &square, None, (1, maps))?;
         let side = self.siglip.side();
         let layout = Layout::Grid {
             width: side,
@@ -764,17 +785,11 @@ impl Idefics3 {
         index: usize,
     ) -> Result<Arc<Media>> {
         let side = self.siglip.side();
-        let x = self.siglip.rows(projector, image)?;
-        let merged = merge_patches(&x, self.siglip.vit.width, side, side, self.scale);
-        let cols = self.projection.matrix.cols;
-        let count = merged.len() / cols;
-        let mut rows = vec![0.0f32; count * self.projection.rows];
-        vit::multiply(
-            projector,
-            &merged,
-            cols,
-            &mut [(&self.projection, &mut rows)],
-        );
+        let order = vit::squares(side, side, self.scale, 0);
+        let end = (self.scale * self.scale, vec![(&self.projection, None)]);
+        let rows = self
+            .siglip
+            .rows_to_end(projector, image, Some(&order), end)?;
         let grid = side / self.scale;
         let layout = Layout::Grid {
             width: grid,

@@ -32,7 +32,7 @@ use std::sync::Arc;
 use super::qwen::rope_angles;
 use super::resize::{self, Filter};
 use super::vision::{Common, PatchEmbedding, media_id};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -143,7 +143,7 @@ impl DeepseekV4 {
         let mut planes = resize::normalize(&padded, self.common.mean, self.common.std);
         planes.iter_mut().for_each(|value| *value = to_bf16(*value));
         let (across, down) = (width / patch, height / patch);
-        let mut x = self.patches.apply(projector, &planes, width, height);
+        let x = self.patches.apply(projector, &planes, width, height);
         let places: Vec<(usize, usize)> = (0..across * down)
             .map(|index| (index % across, index / across))
             .collect();
@@ -153,42 +153,19 @@ impl DeepseekV4 {
             rope_parts: 1,
             ..Pass::default()
         };
-        self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
         // The aligner: squares of the grid padded with zeros, each channel's
         // values of a square together, a line of the square at a time.
-        let (d, m) = (self.vit.width, self.merge);
+        let m = self.merge;
         let (squares_across, squares_down) = (across.div_ceil(m), down.div_ceil(m));
-        let count = squares_across * squares_down;
-        let cols = d * m * m;
-        let mut squares = vec![0.0f32; count * cols];
-        for (index, out) in squares.chunks_mut(cols).enumerate() {
-            let (sx, sy) = (index % squares_across, index / squares_across);
-            for dy in 0..m {
-                for dx in 0..m {
-                    let (px, py) = (sx * m + dx, sy * m + dy);
-                    if px >= across || py >= down {
-                        continue;
-                    }
-                    let row = &x[(py * across + px) * d..(py * across + px + 1) * d];
-                    for (channel, &value) in row.iter().enumerate() {
-                        out[channel * m * m + dy * m + dx] = value;
-                    }
-                }
-            }
-        }
-        drop(x);
-        let mut hidden = vec![0.0f32; count * self.up.rows];
-        vit::multiply(projector, &squares, cols, &mut [(&self.up, &mut hidden)]);
-        drop(squares);
-        vit::activate(projector, Activation::GeluErf, &mut hidden);
-        let mut grid = vec![0.0f32; count * self.down.rows];
-        let hidden_width = self.up.rows;
-        vit::multiply(
-            projector,
-            &hidden,
-            hidden_width,
-            &mut [(&self.down, &mut grid)],
-        );
+        let maps = (&self.up, Activation::GeluErf, &self.down);
+        let end = End {
+            interleaved: true,
+            ..End::network(self.vit.blocks.len() - 1, m * m, maps)
+        };
+        let order = vit::squares(across, down, m, 0);
+        let grid = self
+            .vit
+            .run_to_end(projector, x, &pass, Some(&order), end)?;
         let out = self.width();
         let mut rows = Vec::with_capacity((squares_down * (squares_across + 1) + 2) * out);
         rows.extend_from_slice(&self.start);

@@ -6,15 +6,17 @@
 //! see one.
 
 use std::ops::Range;
+use std::sync::MutexGuard;
 
 use super::{
-    Activation, Block, Clamp, DOWN, Extras, GATE, K, Network, Norms, OUT, Pass, Q, UP, V, Vit,
+    Activation, Block, Clamp, DOWN, End, Extras, GATE, K, Network, Norms, OUT, Pass, Q, UP, V, Vit,
 };
 use crate::error::Result;
 use crate::gpu::DeviceChoice;
 use crate::media::Projector;
 use crate::model::{
-    self, BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, Limits, Norm, Scaled, Turns,
+    self, BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, EndWeights, Limits, Norm, RowNorm,
+    Scaled, Turns,
 };
 
 /// Rows from which a card runs the blocks. The way to it and back takes longer
@@ -44,17 +46,96 @@ impl Vit {
         tap: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
     ) -> Result<usize> {
         let count = x.len() / self.width;
-        if matches!(projector.device().0, DeviceChoice::Cpu) || count < CARD_FROM {
-            return Ok(range.start);
-        }
-        let Some(turns) = self.on_card(pass, count) else {
+        let Some((mut card, seen)) = self.card_for(projector, pass, count, &[]) else {
             return Ok(range.start);
         };
+        let Card::Runs(blocks) = &mut *card else {
+            return Ok(range.start);
+        };
+        let pass = BlocksPass {
+            blocks: range,
+            angles: pass.rope.unwrap_or_default(),
+            sees: &|row| seen.get(row).cloned().unwrap_or(0..count),
+            taps: pass.taps,
+        };
+        let next = blocks.run(x, &pass, tap);
+        if blocks.has_failed() {
+            *card = Card::None;
+        }
+        next
+    }
+
+    /// Runs all blocks and the `ends` after them on a graphics card. `None` where the
+    /// CPU has to do some of it, or all: then nothing has been done.
+    pub(super) fn run_to_ends_on_card(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        pass: &Pass<'_>,
+        order: Option<&[usize]>,
+        ends: &[End<'_>],
+    ) -> Option<Vec<Vec<f32>>> {
+        let count = x.len() / self.width;
+        let (mut card, seen) = self.card_for(projector, pass, count, ends)?;
+        let Card::Runs(blocks) = &mut *card else {
+            return None;
+        };
+        // The order of all rows: those that no end reads come last. Windows are of
+        // rows that follow each other, so they allow no other order.
+        let order = match order {
+            Some(order) => {
+                let mut read = vec![false; count];
+                for &row in order {
+                    *read.get_mut(row)? = true;
+                }
+                let others = (0..count).filter(|&row| !read[row]);
+                let all: Vec<usize> = order.iter().copied().chain(others).collect();
+                if all.len() != count || !seen.is_empty() {
+                    return None;
+                }
+                Some((all, order.len()))
+            }
+            None => None,
+        };
+        let joined = order.as_ref().map_or(count, |(_, joined)| *joined);
+        let whole = |end: &End<'_>| joined > 0 && joined % (end.averaged.max(1) * end.joined) == 0;
+        if !blocks.has_ends(ends.len()) || !ends.iter().all(whole) {
+            return None;
+        }
+        let pass = BlocksPass {
+            blocks: 0..self.blocks.len(),
+            angles: pass.rope.unwrap_or_default(),
+            sees: &|row| seen.get(row).cloned().unwrap_or(0..count),
+            taps: &[],
+        };
+        let order = order.as_ref().map(|(all, _)| &all[..]);
+        let with = (projector.pool(), projector.kernels());
+        let made = blocks.run_to_ends(x, &pass, (order, joined), with);
+        if blocks.has_failed() {
+            *card = Card::None;
+        }
+        made
+    }
+
+    /// The blocks on a graphics card, if one is asked for and can run them in this
+    /// pass over `count` rows, with the rows that each row sees in the blocks that do
+    /// not see all of them. They are loaded with `ends` when the first pass comes.
+    fn card_for(
+        &self,
+        projector: &Projector,
+        pass: &Pass<'_>,
+        count: usize,
+        ends: &[End<'_>],
+    ) -> Option<(MutexGuard<'_, Card>, Vec<Range<usize>>)> {
+        if matches!(projector.device().0, DeviceChoice::Cpu) || count < CARD_FROM {
+            return None;
+        }
+        let turns = self.on_card(pass, count)?;
         // The blocks that see only a part of the rows, and what each row sees
         // there: its window, or the rows near it.
         let blocks = 0..self.blocks.len();
         let (windowed, seen): (Vec<bool>, Vec<Range<usize>>) = match (pass.windows, pass.band) {
-            (Some((windows, whole)), _) => {
+            (Some((windows, whole)), _) if whole.contains(&false) => {
                 let mut seen: Vec<Range<usize>> = (0..count).map(|row| row..row + 1).collect();
                 for window in windows {
                     seen[window.clone()].fill(window.clone());
@@ -75,7 +156,7 @@ impl Vit {
         let mut card = self.card.lock().unwrap_or_else(|card| card.into_inner());
         if matches!(*card, Card::Untried) {
             let how = (turns.clone(), windowed.clone());
-            *card = match self.load(projector, how, count) {
+            *card = match self.load(projector, how, count, ends) {
                 Ok(Some(blocks)) => {
                     projector.runs_on(&blocks.info().name);
                     Card::Runs(Box::new(blocks))
@@ -84,23 +165,10 @@ impl Vit {
                 _ => Card::None,
             };
         }
-        let Card::Runs(blocks) = &mut *card else {
-            return Ok(range.start);
-        };
-        if !blocks.takes(&turns, &windowed) {
-            return Ok(range.start);
+        match &*card {
+            Card::Runs(blocks) if blocks.takes(&turns, &windowed) => Some((card, seen)),
+            _ => None,
         }
-        let pass = BlocksPass {
-            blocks: range,
-            angles: pass.rope.unwrap_or_default(),
-            sees: &|row| seen.get(row).cloned().unwrap_or(0..count),
-            taps: pass.taps,
-        };
-        let next = blocks.run(x, &pass, tap);
-        if blocks.has_failed() {
-            *card = Card::None;
-        }
-        next
     }
 
     /// How the heads turn in a pass over `count` rows that a graphics card can
@@ -163,17 +231,14 @@ impl Vit {
         projector: &Projector,
         how: (Turns, Vec<bool>),
         count: usize,
+        ends: &[End<'_>],
     ) -> Result<Option<DeviceBlocks>> {
         let activation = match (self.activation, self.swiglu_clamp) {
             (Activation::Silu, Some(limit)) => model::Activation::SiluClamped {
                 gate: limit,
                 up: limit,
             },
-            (Activation::Silu, None) => model::Activation::Silu,
-            (Activation::Gelu, _) => model::Activation::Gelu,
-            (Activation::GeluQuick, _) => model::Activation::GeluQuick,
-            (Activation::GeluErf, _) => model::Activation::GeluExact,
-            (Activation::Relu, _) => model::Activation::Relu,
+            (activation, _) => of_model(activation),
         };
         let shape = BlocksShape {
             width: self.width,
@@ -216,9 +281,54 @@ impl Vit {
             })
         });
         let weights: Vec<BlockWeights<'_>> = weights.collect();
+        let ends = self.ends_on_card(ends).unwrap_or_default();
         let (file, device) = (projector.gguf(), projector.device());
         let opened = &mut projector.opened();
-        DeviceBlocks::open(file, opened, device, &shape, &weights, how, count)
+        DeviceBlocks::open(file, opened, device, &shape, (&weights, &ends), how, count)
+    }
+
+    /// The ends as a card takes them. `None` if it cannot run one of them. The norm
+    /// after the last block is that of each row which the end there reads.
+    fn ends_on_card<'a>(&'a self, ends: &[End<'a>]) -> Option<Vec<EndWeights<'a>>> {
+        let blocks = self.blocks.len();
+        let weights = ends.iter().map(|end| {
+            let after = self.post_norm.as_ref().map(|norm| RowNorm {
+                norm,
+                rms: self.rms,
+                eps: self.eps,
+            });
+            let each = match after.filter(|_| end.block + 1 == blocks) {
+                // That norm comes before an average, and the end's own after it.
+                Some(_) if end.each.is_some() || end.averaged > 1 => return None,
+                Some(after) => Some(after),
+                None => end.each,
+            };
+            let maps = end.maps.iter();
+            let maps = maps.map(|(map, after)| (*map, after.map(of_model)));
+            let end = EndWeights {
+                block: end.block,
+                averaged: end.averaged,
+                each,
+                joined: end.joined,
+                interleaved: end.interleaved,
+                whole: end.whole,
+                maps: maps.collect(),
+            };
+            end.runs(self.width, blocks).then_some(end)
+        });
+        weights.collect()
+    }
+}
+
+/// An activation as the models have it.
+fn of_model(activation: Activation) -> model::Activation {
+    match activation {
+        Activation::Silu => model::Activation::Silu,
+        Activation::Gelu => model::Activation::Gelu,
+        Activation::GeluQuick => model::Activation::GeluQuick,
+        Activation::GeluErf => model::Activation::GeluExact,
+        Activation::Relu => model::Activation::Relu,
+        Activation::ReluSquared => model::Activation::ReluSquared,
     }
 }
 
@@ -252,6 +362,8 @@ fn limits_of(extras: &Extras, gated: bool) -> std::result::Result<Option<Limits>
 
 #[cfg(test)]
 mod tests {
+    use super::super::ends::squares;
+    use super::super::ends::tests::{Bound, Tail, tails};
     use super::*;
     use crate::gguf::testing::Builder;
     use crate::gpu::{self, DeviceInfo};
@@ -334,6 +446,11 @@ mod tests {
         /// The encoder, in a file with that of [`tiny_with`], whose own blocks
         /// have other names.
         fn build(&self) -> (Projector, Vit) {
+            self.build_with(&[])
+        }
+
+        /// The same with the weights of `tails`, each under `a.end` and its number.
+        fn build_with(&self, tails: &[Tail]) -> (Projector, Vit) {
             let mut rng = Rng(17);
             let (heads, kv_heads, head_dim) = self.heads;
             let (inner, kv_inner) = (heads * head_dim, kv_heads * head_dim);
@@ -382,6 +499,10 @@ mod tests {
                         let values = rng.floats(len, 0.5, 1.5);
                         builder.tensor_f32(&name(vector), &[len as u64], &values);
                     }
+                }
+                for (number, tail) in tails.iter().enumerate() {
+                    let name = format!("a.end{number}");
+                    tail.write(builder, &mut rng, (&name, width), self.ty);
                 }
             };
             let projector = tiny_with(2, write);
@@ -646,6 +767,100 @@ mod tests {
         }
     }
 
+    /// What follows the blocks of each encoder runs on the card with them: after the
+    /// last one and after ones in the middle, for rows in another order than that of
+    /// the blocks, and with rows that no end reads.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_card_runs_the_ends_too() {
+        let Some(info) = gpu::test_device(0) else {
+            return;
+        };
+        let forms = [
+            Form::siglip("SigLIP"),
+            Form {
+                ty: TensorType::Q8_0,
+                ..Form::qwen("Qwen")
+            },
+            Form {
+                sees: Sees::Window(24),
+                ..Form::qwen("Qwen with windows")
+            },
+        ];
+        for (number, (name, tails)) in tails().into_iter().enumerate() {
+            let form = &forms[number % 3];
+            let bind = |on_card: bool| {
+                let (projector, vit) = form.build_with(&tails);
+                let choice = match on_card {
+                    true => DeviceChoice::Devices(vec![info.clone()]),
+                    false => DeviceChoice::Cpu,
+                };
+                let projector = projector.run_on(choice, 0);
+                let bound = tails.iter().cloned().enumerate().map(|(number, tail)| {
+                    let name = format!("a.end{number}");
+                    tail.bind(&projector, &name, form.width)
+                });
+                let bound: Vec<Bound> = bound.collect();
+                (projector, vit, bound)
+            };
+            let (cpu, card) = (bind(false), bind(true));
+            let scale = (1..4).find(|scale| scale * scale == tails[0].joined);
+            let scale = scale.expect("a square");
+            // Rows in windows, and pairs of rows, are read in the order they have.
+            let in_order = matches!(form.sees, Sees::Window(_)) || tails[0].averaged > 1;
+            for (across, down) in [(12, 6), (24, 12), (6, 12)] {
+                let before = if in_order { 0 } else { 3 };
+                let count = before + across * down;
+                let order = (!in_order).then(|| squares(across, down, scale, before));
+                let what = format!("{name} after {}, {count} rows", form.name);
+                let (x, rope) = image(form, count);
+                let order = order.as_deref();
+                let run = |(projector, vit, bound): &(Projector, Vit, Vec<Bound>)| {
+                    let ends: Vec<End<'_>> = bound.iter().map(Bound::end).collect();
+                    pass_over(form, count, &rope, |pass| match vit.is_on_card() {
+                        true => vit.run_to_ends_on_card(projector, &x, pass, order, &ends),
+                        false => {
+                            let made = vit.run_to_ends(projector, x.clone(), pass, order, &ends);
+                            Some(made.unwrap())
+                        }
+                    })
+                };
+                let want = run(&cpu).unwrap();
+                // The first image loads the blocks.
+                run(&card);
+                assert!(card.1.is_on_card() && !cpu.1.is_on_card(), "{what}");
+                let got = run(&card).expect("the card runs the ends");
+                assert_eq!((got.len(), want.len()), (tails.len(), tails.len()));
+                for (got, want) in got.iter().zip(&want) {
+                    let off = difference(want, got);
+                    println!("{what}: {off:.6}");
+                    assert!(off < NEAR, "{what}: {off}");
+                }
+            }
+            // A square with a place that no patch fills is left to the CPU.
+            if scale > 1 && !in_order {
+                let order = squares(7, 5, scale, 0);
+                let (x, rope) = image(form, 35);
+                let (projector, vit, bound) = &card;
+                let ends: Vec<End<'_>> = bound.iter().map(Bound::end).collect();
+                let order = Some(&order[..]);
+                let made = pass_over(form, 35, &rope, |pass| {
+                    let on_card = vit.run_to_ends_on_card(projector, &x, pass, order, &ends);
+                    assert!(on_card.is_none(), "{name}: zeros on the card");
+                    vit.run_to_ends(projector, x.clone(), pass, order, &ends)
+                });
+                let (projector, vit, bound) = &cpu;
+                let ends: Vec<End<'_>> = bound.iter().map(Bound::end).collect();
+                let want = pass_over(form, 35, &rope, |pass| {
+                    vit.run_to_ends(projector, x.clone(), pass, order, &ends)
+                });
+                for (got, want) in made.unwrap().iter().zip(&want.unwrap()) {
+                    assert!(difference(want, got) < NEAR, "{name}, with zeros");
+                }
+            }
+        }
+    }
+
     /// Large products go to the card and back, by several maps at once, whatever
     /// their weights are stored as. Each map goes there once.
     #[test]
@@ -712,28 +927,30 @@ mod tests {
         vit.pre_norm = Some(projector.norm("a.blk.0.ln1", form.width).unwrap());
         vit.post_norm = Some(projector.norm("a.blk.0.ln2", form.width).unwrap());
         let (start, rope) = image(&form, 100);
-        let run = |projector: &Projector, parts: &[Range<usize>]| {
-            let mut x = start.clone();
-            for part in parts {
+        // In parts that end before the blocks `ends`.
+        let run = |projector: &Projector, ends: &[usize]| {
+            let (mut x, mut from) = (start.clone(), 0);
+            for &end in ends {
                 pass_over(&form, 100, &rope, |pass| {
                     let pass = Pass {
                         rope: pass.rope,
-                        blocks: Some(part.clone()),
+                        blocks: Some(from..end),
                         ..Pass::default()
                     };
                     vit.run(projector, &mut x, &pass, |_, _| Ok(())).unwrap();
                 });
+                from = end;
             }
             x
         };
-        let cpu = run(&projector, &[0..3]);
-        assert_eq!(cpu, run(&projector, &[0..1, 1..3]));
+        let cpu = run(&projector, &[3]);
+        assert_eq!(cpu, run(&projector, &[1, 3]));
         let projector = projector.run_on(DeviceChoice::Devices(vec![info]), 0);
-        for parts in [vec![0..3], vec![0..1, 1..3], vec![0..2, 2..3]] {
-            let card = run(&projector, &parts);
+        for ends in [&[3][..], &[1, 3], &[2, 3]] {
+            let card = run(&projector, ends);
             assert!(vit.is_on_card());
             let off = difference(&cpu, &card);
-            assert!(off < NEAR, "{parts:?}: {off}");
+            assert!(off < NEAR, "{ends:?}: {off}");
         }
     }
 

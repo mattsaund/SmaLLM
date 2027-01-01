@@ -20,14 +20,12 @@
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
-use super::vision::{
-    Common, PatchEmbedding, bilinear_positions, media_id, merge_patches, read_row,
-};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vision::{Common, PatchEmbedding, bilinear_positions, media_id, read_row};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
-use crate::model::{Layout, Linear, Media};
+use crate::model::{Layout, Linear, Media, Norm, RowNorm};
 
 /// Nemotron's encoder of images.
 pub(crate) struct NemotronVision {
@@ -39,7 +37,7 @@ pub(crate) struct NemotronVision {
     positions: Vec<f32>,
     vit: Vit,
     merge: usize,
-    norm: Vec<f32>,
+    norm: Norm,
     up: Linear,
     down: Linear,
     /// The side of the table of positions.
@@ -127,7 +125,10 @@ impl NemotronVision {
         Ok(NemotronVision {
             side,
             omni,
-            norm: projector.vector("mm.model.mlp.0.weight", merged)?,
+            norm: Norm {
+                gain: projector.vector("mm.model.mlp.0.weight", merged)?,
+                bias: Vec::new(),
+            },
             up: projector.linear("mm.model.mlp.1", hidden, merged)?,
             down: projector.linear("mm.model.mlp.3", output, hidden)?,
             common,
@@ -178,28 +179,24 @@ impl NemotronVision {
         }
         let mut x = self.registers.clone();
         x.extend_from_slice(&patches);
-        self.vit
-            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
-        let merged = merge_patches(&x[self.registers.len()..], d, across, down, self.merge);
-        let cols = d * self.merge * self.merge;
-        let mut normed = merged;
-        let eps = match self.omni {
-            Some(_) => 1e-5,
-            None => 1e-6,
+        let maps = (&self.up, Activation::ReluSquared, &self.down);
+        let end = End {
+            whole: Some(RowNorm {
+                norm: &self.norm,
+                rms: true,
+                eps: match self.omni {
+                    Some(_) => 1e-5,
+                    None => 1e-6,
+                },
+            }),
+            ..End::network(self.vit.blocks.len() - 1, self.merge * self.merge, maps)
         };
-        for row in normed.chunks_mut(cols) {
-            vit::rms_norm(row, &self.norm, eps);
-        }
-        let count = normed.len() / cols;
-        let hidden = self.up.rows;
-        let mut up = vec![0.0f32; count * hidden];
-        vit::multiply(projector, &normed, cols, &mut [(&self.up, &mut up)]);
-        up.iter_mut().for_each(|value| {
-            let relu = value.max(0.0);
-            *value = relu * relu;
-        });
-        let mut rows = vec![0.0f32; count * self.down.rows];
-        vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
+        // The registers go no further.
+        let order = vit::squares(across, down, self.merge, self.registers.len() / d);
+        let pass = Pass::default();
+        let rows = self
+            .vit
+            .run_to_end(projector, x, &pass, Some(&order), end)?;
         let layout = Layout::Grid {
             width: across.div_ceil(self.merge),
             height: down.div_ceil(self.merge),

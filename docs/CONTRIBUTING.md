@@ -246,6 +246,7 @@ SmaLLM/
 │   │   ├── device/latent.rs latent attention as programs
 │   │   ├── device/streams.rs  Gemma 3n's residual streams as programs
 │   │   ├── device/blocks.rs the blocks of an encoder of images or sounds there
+│   │   ├── device/ends.rs   what follows some blocks of an encoder there
 │   │   ├── device/maps.rs   single large products of an encoder there
 │   │   ├── device/runner.rs some layers on one GPU, and how they are run
 │   │   ├── device/tests.rs  models on a GPU against the CPU's exact math
@@ -325,6 +326,7 @@ SmaLLM/
 │   │   ├── paddle.rs        PaddleOCR-VL's and dots.ocr's, with a 2D rope
 │   │   ├── vit.rs           the blocks of a vision transformer, which they share
 │   │   ├── vit/card.rs      those blocks on a graphics card
+│   │   ├── vit/ends.rs      the norms and maps that follow them in most encoders
 │   │   ├── gemm.rs          many rows times a matrix of any format, as good as with floats
 │   │   ├── convolve.rs      convolutions over images and over time, for all encoders
 │   │   ├── resize.rs        images made the size an encoder reads, as Pillow and

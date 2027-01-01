@@ -11,12 +11,12 @@
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
-use super::vision::{Common, PatchEmbedding, media_id, merge_patches, read_row};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vision::{Common, PatchEmbedding, media_id, read_row};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
-use crate::model::{Layout, Linear, Media, Norm};
+use crate::model::{Layout, Linear, Media, Norm, RowNorm};
 
 /// InternVL's encoder.
 pub(crate) struct InternVl {
@@ -178,25 +178,22 @@ impl InternVl {
         for (row, position) in x.chunks_mut(d).zip(self.positions.chunks(d)) {
             vit::add(row, position);
         }
-        self.vit
-            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
+        // The squares of patches side by side. The class row goes no further.
         let side = size / self.common.patch_size;
-        let merged = merge_patches(&x[d..], d, side, side, self.scale);
-        let cols = d * self.scale * self.scale;
-        let mut normed = vec![0.0f32; merged.len()];
-        vit::layer_norm_rows(projector, &merged, &self.norm, 1e-5, &mut normed);
-        let count = merged.len() / cols;
-        let mut hidden = vec![0.0f32; count * self.up.rows];
-        vit::multiply(projector, &normed, cols, &mut [(&self.up, &mut hidden)]);
-        vit::activate(projector, Activation::Gelu, &mut hidden);
-        let mut rows = vec![0.0f32; count * self.down.rows];
-        let hidden_width = self.up.rows;
-        vit::multiply(
-            projector,
-            &hidden,
-            hidden_width,
-            &mut [(&self.down, &mut rows)],
-        );
+        let order = vit::squares(side, side, self.scale, 1);
+        let maps = (&self.up, Activation::Gelu, &self.down);
+        let end = End {
+            whole: Some(RowNorm {
+                norm: &self.norm,
+                rms: false,
+                eps: 1e-5,
+            }),
+            ..End::network(self.vit.blocks.len() - 1, self.scale * self.scale, maps)
+        };
+        let pass = Pass::default();
+        let rows = self
+            .vit
+            .run_to_end(projector, x, &pass, Some(&order), end)?;
         let grid = side / self.scale;
         let layout = Layout::Grid {
             width: grid,

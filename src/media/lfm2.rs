@@ -12,12 +12,12 @@
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
-use super::vision::{Common, PatchEmbedding, media_id, merge_patches, read_row, resize_positions};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vision::{Common, PatchEmbedding, media_id, read_row, resize_positions};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Piece, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
-use crate::model::{Layout, Linear, Media, Norm};
+use crate::model::{Layout, Linear, Media, Norm, RowNorm};
 
 /// How large images are cut into tiles: the file's settings, or those of
 /// `Lfm2VlImageProcessor` for files made before they were written.
@@ -303,35 +303,26 @@ impl Lfm2 {
         for (row, position) in x.chunks_mut(d).zip(positions.chunks(d)) {
             vit::add(row, position);
         }
-        self.vit
-            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
-        let merged = merge_patches(&x, d, across, down, self.scale);
-        let cols = d * self.scale * self.scale;
         // The norm where the file has one, as llama.cpp: the gains with it,
         // and the bias where there is one.
-        let mut normed = vec![0.0f32; merged.len()];
-        match self.norm.gain.is_empty() {
-            false => vit::layer_norm_rows(projector, &merged, &self.norm, 1e-5, &mut normed),
-            true => {
-                normed.copy_from_slice(&merged);
-                if !self.norm.bias.is_empty() {
-                    for row in normed.chunks_mut(self.norm.bias.len()) {
-                        vit::add(row, &self.norm.bias);
-                    }
-                }
-            }
-        }
-        let count = merged.len() / cols;
-        let mut hidden = vec![0.0f32; count * self.up.rows];
-        vit::multiply(projector, &normed, cols, &mut [(&self.up, &mut hidden)]);
+        let has_norm = !(self.norm.gain.is_empty() && self.norm.bias.is_empty());
         let activation = match self.d1 {
             true => Activation::GeluErf,
             false => Activation::Gelu,
         };
-        vit::activate(projector, activation, &mut hidden);
-        let mut rows = vec![0.0f32; count * self.down.rows];
-        let width_in = self.up.rows;
-        vit::multiply(projector, &hidden, width_in, &mut [(&self.down, &mut rows)]);
+        let maps = (&self.up, activation, &self.down);
+        let end = End {
+            whole: has_norm.then_some(RowNorm {
+                norm: &self.norm,
+                rms: false,
+                eps: 1e-5,
+            }),
+            ..End::network(self.vit.blocks.len() - 1, self.scale * self.scale, maps)
+        };
+        let (pass, order) = (Pass::default(), vit::squares(across, down, self.scale, 0));
+        let rows = self
+            .vit
+            .run_to_end(projector, x, &pass, Some(&order), end)?;
         let layout = Layout::Grid {
             width: across.div_ceil(self.scale),
             height: down.div_ceil(self.scale),

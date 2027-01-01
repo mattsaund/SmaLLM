@@ -86,8 +86,9 @@ The leads in speed, memory and size have to hold. These come first:
 - [ ] The rest of those others on GPUs: the Conformers of most encoders of sounds, SAM's attention with relative
       positions (DeepSeek-OCR), Gemma 3n's MobileNetV5, Mage-VL's two angles, LFM3's gated convolutions and the
       Q-Formers of Granite. Synthesizers. Everything on Apple's GPUs.
-- [ ] What comes before and after the blocks of an encoder in the same program as those: the patches, the positions,
-      the last norm and the projector. Several tiles of an image at once.
+- [x] What follows the blocks of most encoders in the same program as those: the last norm and the projector.
+- [ ] What comes before them there too: the patches and the positions. Several tiles of an image at once. The ends
+      with parts of their own: a norm after the projector, averages of four squares, gates.
 - [ ] What an encoder makes of an image, without a question and an answer: its rows as numbers, in a file or from a
       server, for programs that compare images or have a model of their own.
 - [ ] CogVLM's blocks and DeepSeek V4's choice of experts for the rows of images on GPUs, which keep both on the CPU when

@@ -17,10 +17,8 @@
 use std::sync::Arc;
 
 use super::resize::{self, Filter};
-use super::vision::{
-    Common, PatchEmbedding, bilinear_positions, media_id, merge_patches, read_row,
-};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vision::{Common, PatchEmbedding, bilinear_positions, media_id, read_row};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
@@ -169,22 +167,13 @@ impl Inkling {
             rope_pairs: true,
             ..Pass::default()
         };
-        self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
-        let merged = merge_patches(&x[d..], d, across, down, self.merge);
-        drop(x);
-        let cols = d * self.merge * self.merge;
-        let count = merged.len() / cols;
-        let mut hidden = vec![0.0f32; count * self.up.rows];
-        vit::multiply(projector, &merged, cols, &mut [(&self.up, &mut hidden)]);
-        vit::activate(projector, Activation::GeluErf, &mut hidden);
-        let mut rows = vec![0.0f32; count * self.down.rows];
-        let hidden_width = self.up.rows;
-        vit::multiply(
-            projector,
-            &hidden,
-            hidden_width,
-            &mut [(&self.down, &mut rows)],
-        );
+        let maps = (&self.up, Activation::GeluErf, &self.down);
+        let end = End::network(self.vit.blocks.len() - 1, self.merge * self.merge, maps);
+        // The patches come after one other row.
+        let order = vit::squares(across, down, self.merge, 1);
+        let rows = self
+            .vit
+            .run_to_end(projector, x, &pass, Some(&order), end)?;
         let layout = Layout::Grid {
             width: across / self.merge,
             height: down / self.merge,

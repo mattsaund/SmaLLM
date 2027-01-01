@@ -10,6 +10,7 @@ use crate::gpu::pack::{Format, pack_row};
 use crate::gpu::program::{Place, Span};
 use crate::model::weights::{Linear, Matrix};
 use crate::tensor::TensorType;
+use crate::tensor::f16::f32_to_f16;
 use crate::tensor::quant::DecodedRow;
 
 /// Every tensor starts at a multiple of this, which covers what devices ask
@@ -19,6 +20,9 @@ const ALIGNMENT: u64 = 256;
 /// The most bytes of one block of weights. Memory is easier to find in
 /// pieces.
 const BLOCK: u64 = 1 << 30;
+
+/// Bytes of a matrix that are packed and written at a time.
+const AT_ONCE: usize = 8 << 20;
 
 /// Rows that shaders read past the end of a matrix. They compute a few rows
 /// at a time, and what the ones past the end give is not used.
@@ -73,6 +77,9 @@ enum Item {
     /// The matrices of some heads, each turned over, as one matrix of floats
     /// whose rows are whole groups of 32.
     Turned(Turned),
+    /// A linear map whose columns are for the numbers of so many rows in turn. They
+    /// are loaded as half floats, those of one row after those of another.
+    Apart(Linear, usize),
 }
 
 /// Matrices of `heads` heads that are loaded turned over: in the file, each
@@ -221,6 +228,20 @@ impl Loader {
         Loaded(self.items.len() - 1)
     }
 
+    /// Adds a linear map that reads `joined` rows with their numbers interleaved:
+    /// the first of each, then the second of each. It is loaded as one that reads
+    /// the rows one after the other, in half floats, which matrix units compute with
+    /// in any case. Its columns have to be whole groups of 32.
+    pub fn apart(&mut self, linear: &Linear, joined: usize) -> Loaded {
+        debug_assert_eq!(linear.matrix.cols % 32, 0, "rows that are whole groups");
+        self.items.push(Item::Apart(linear.clone(), joined));
+        let number = self.items.len() - 1;
+        if let Some(bias) = &linear.bias {
+            self.items.push(Item::Floats(bias.clone()));
+        }
+        Loaded(number)
+    }
+
     /// Adds every row of a matrix as floats, each padded to whole groups of
     /// 32: the biases of experts, one row for each.
     pub fn rows(&mut self, matrix: &Matrix) -> Loaded {
@@ -243,6 +264,10 @@ impl Loader {
             Item::Turned(turned) => {
                 let row = turned.row_bytes() as u64;
                 (row * turned.count() as u64, row * PADDING_ROWS)
+            }
+            Item::Apart(linear, _) => {
+                let row = 2 * linear.matrix.cols as u64;
+                (row * linear.rows as u64, row * PADDING_ROWS)
             }
         }
     }
@@ -376,12 +401,35 @@ impl Loader {
                         bias: None,
                     })
                 }
+                Item::Apart(linear, joined) => {
+                    let row = 2 * linear.matrix.cols;
+                    let at_once = (AT_ONCE / row).max(1);
+                    for first in (0..linear.rows).step_by(at_once) {
+                        let rows = first..(first + at_once).min(linear.rows);
+                        let halves = apart_halves(map, linear, rows, *joined);
+                        let to = span.slice((first * row) as u64, halves.len() as u64);
+                        device.write(&to, &halves)?;
+                    }
+                    Some(DeviceMatrix {
+                        span,
+                        format: Format::F16,
+                        rows: linear.rows,
+                        cols: linear.matrix.cols,
+                        row_bytes: row,
+                        in_bytes: native,
+                        bias: None,
+                    })
+                }
             });
         }
         device.end_writes();
         // A bias follows its matrix in the list.
         for (number, item) in self.items.iter().enumerate() {
-            if let Item::Matrix(Linear { bias: Some(_), .. }, _) = item {
+            let map = match item {
+                Item::Matrix(map, _) | Item::Apart(map, _) => map,
+                _ => continue,
+            };
+            if map.bias.is_some() {
                 let bias = weights.spans[number + 1];
                 if let Some(matrix) = &mut weights.matrices[number] {
                     matrix.bias = Some(bias);
@@ -449,14 +497,11 @@ fn upload(
     format: Format,
     span: &Span,
 ) -> Result<()> {
-    const AT_ONCE: usize = 8 << 20;
     let matrix = &picked.0.matrix;
     let count = row_count(picked.0, picked.1);
     let words = 4 * format.row_quads(matrix.cols);
     let rows_at_once = (AT_ONCE / (4 * words)).max(1);
-    let threads = thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .min(8);
+    let threads = load_threads();
     let mut packed: Vec<u32> = Vec::new();
     let mut first = 0;
     while first < count {
@@ -499,6 +544,38 @@ fn turned_floats(map: &Mapping, turned: &Turned) -> Vec<u8> {
         .collect()
 }
 
+/// The bytes of `rows` of a linear map that reads `joined` rows with their numbers
+/// interleaved, as [`Loader::apart`] loads it.
+fn apart_halves(map: &Mapping, linear: &Linear, rows: Range<usize>, joined: usize) -> Vec<u8> {
+    let cols = linear.matrix.cols;
+    let width = cols / joined;
+    let mut bytes = vec![0u8; 2 * rows.len() * cols];
+    let share = rows.len().div_ceil(load_threads());
+    let first = linear.first_row + rows.start;
+    thread::scope(|scope| {
+        for (index, out) in bytes.chunks_mut(share * 2 * cols).enumerate() {
+            scope.spawn(move || {
+                let mut row = vec![0.0; cols];
+                for (number, out) in out.chunks_exact_mut(2 * cols).enumerate() {
+                    let number = first + index * share + number;
+                    linear.matrix.read(map, number, &mut row);
+                    for (place, out) in out.chunks_exact_mut(2).enumerate() {
+                        let value = row[place % width * joined + place / width];
+                        out.copy_from_slice(&f32_to_f16(value).to_le_bytes());
+                    }
+                }
+            });
+        }
+    });
+    bytes
+}
+
+/// Threads that decode and pack matrices.
+fn load_threads() -> usize {
+    let threads = thread::available_parallelism();
+    threads.map_or(4, |n| n.get()).min(8)
+}
+
 /// Packs `rows` of a loaded matrix into `out` in a format, on a few threads.
 fn pack(
     map: &Mapping,
@@ -531,4 +608,46 @@ fn pack(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::Gguf;
+    use crate::gguf::testing::Builder;
+    use crate::model::weights;
+    use crate::tensor::f16::f16_to_f32;
+
+    /// A map that reads the numbers of three rows in turn gets its columns in the
+    /// order of the rows.
+    #[test]
+    fn columns_of_interleaved_rows_are_put_one_row_after_another() {
+        let (joined, width, rows) = (3, 32, 11);
+        let cols = joined * width;
+        // Each weight says its row and its column.
+        let weight = |row: usize, col: usize| (100 * row + col) as f32;
+        let values: Vec<f32> = (0..rows * cols)
+            .map(|at| weight(at / cols, at % cols))
+            .collect();
+        let mut builder = Builder::new();
+        builder.tensor_f32("map.weight", &[cols as u64, rows as u64], &values);
+        let file = Gguf::from_bytes(builder.build()).unwrap();
+        // The first row belongs to another map.
+        let linear = Linear {
+            matrix: weights::matrix(&file, "map.weight", rows, cols).unwrap(),
+            first_row: 1,
+            rows: rows - 1,
+            bias: None,
+        };
+        // In two pieces, as a large map is loaded.
+        let mut bytes = apart_halves(file.mapping(), &linear, 0..4, joined);
+        bytes.extend(apart_halves(file.mapping(), &linear, 4..rows - 1, joined));
+        assert_eq!(bytes.len(), 2 * (rows - 1) * cols);
+        for (at, half) in bytes.chunks_exact(2).enumerate() {
+            let (row, place) = (at / cols + 1, at % cols);
+            let (source, number) = (place / width, place % width);
+            let got = f16_to_f32(u16::from_le_bytes([half[0], half[1]]));
+            assert_eq!(got, weight(row, number * joined + source));
+        }
+    }
 }

@@ -8,6 +8,8 @@
 //! - The angles of the rope are given for each row, since the rows of an image
 //!   turn by their line and by their column.
 //! - In some blocks a row sees only a window of the image.
+//! - Maps that follow some of the blocks may be steps of the same programs
+//!   (`ends.rs`).
 //! - The rows of an image come and go in one batch, as many as it has patches.
 //!   The buffers grow with the images. The blocks run a few at a time, so that
 //!   no program keeps a slow device for long.
@@ -19,6 +21,7 @@ use std::ops::Range;
 
 use super::bind::bind_norm;
 use super::cache::DeviceCache;
+use super::ends::EndWeights;
 use super::fresh;
 use super::load::{Loaded, Loader};
 use super::maps::{Opened, able};
@@ -30,8 +33,10 @@ use super::runner::Runner;
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 use crate::gpu::{DeviceChoice, DeviceInfo};
+use crate::kernels::Kernels;
 use crate::model::config::{Activation, Config, LayerSpec, Rope};
 use crate::model::weights::{Linear, Norm};
+use crate::threads::ThreadPool;
 
 /// Products of two numbers that one program does at most, unless a single
 /// block has more. An RTX 4070 does so many in 40 milliseconds, and a card that is
@@ -155,28 +160,32 @@ pub(crate) struct DeviceBlocks {
     windowed: Vec<bool>,
     /// The widest network of a block.
     n_ff: usize,
+    /// The ends, and how many numbers they make of each row that they read.
+    ends: usize,
+    made: usize,
     /// Bytes that have to stay free on the device.
     spare: u64,
     /// Whether the device failed in the middle of a run.
     failed: bool,
 }
 
-/// Bytes that the buffers for `rows` rows take, reckoned from the widest of
-/// them.
-fn row_bytes(rows: usize, width: usize, n_ff: usize) -> u64 {
-    (4 * rows * (10 * width + 3 * n_ff)) as u64
+/// Bytes that the buffers for `rows` rows take, reckoned from the widest of them
+/// and from what the ends make of each row, which is there twice.
+fn row_bytes(rows: usize, width: usize, n_ff: usize, made: usize) -> u64 {
+    (4 * rows * (10 * width + 3 * n_ff + 2 * made)) as u64
 }
 
 impl DeviceBlocks {
-    /// Loads the blocks onto a device of `choice` that has room for them, for
-    /// images of `rows` rows, and for `spare` bytes more. `None` where there is
-    /// none.
+    /// Loads the blocks and the ends after some of them onto a device of `choice`
+    /// that has room for them, for images of `rows` rows, and for `spare` bytes
+    /// more. `None` where there is none. All ends have to be ones that
+    /// [run](EndWeights::runs) there.
     pub fn open(
         file: &Gguf,
         opened: &mut Opened,
         (choice, spare): &(DeviceChoice, u64),
         shape: &BlocksShape,
-        blocks: &[BlockWeights<'_>],
+        (blocks, ends): (&[BlockWeights<'_>], &[EndWeights<'_>]),
         (turns, windowed): (Turns, Vec<bool>),
         rows: usize,
     ) -> Result<Option<DeviceBlocks>> {
@@ -214,11 +223,14 @@ impl DeviceBlocks {
         });
         let layers: Vec<DeviceLayer> = layers.collect();
         let n_ff = blocks.iter().map(|w| w.up.rows).max().unwrap_or(0);
+        let made = ends.iter().map(EndWeights::made).sum();
+        let count = ends.len();
+        let ends = ends.iter().map(|end| end.bind(&mut loader)).collect();
 
         let rows = rows.next_multiple_of(ROWS);
         let fits = |info: &DeviceInfo| {
             let weights = loader.total(BLOCK, info.backend == "Metal");
-            weights + row_bytes(rows, shape.width, n_ff) + spare <= budget(info)
+            weights + row_bytes(rows, shape.width, n_ff, made) + spare <= budget(info)
         };
         let Some(info) = devices.iter().find(|info| fits(info)) else {
             return Ok(None);
@@ -226,7 +238,8 @@ impl DeviceBlocks {
         let map = file.mapping();
         let turning = spec.rope_dims;
         let device = (opened.device(info)?, info);
-        let runner = Runner::of_blocks(device, map, (config, loader, layers), rows, turning)?;
+        let parts = (config, loader, layers, ends);
+        let runner = Runner::of_blocks(device, map, parts, rows, turning)?;
         // What was read of the file to copy it is not needed here any more.
         map.forget();
         Ok(Some(DeviceBlocks {
@@ -235,6 +248,8 @@ impl DeviceBlocks {
             turns,
             windowed,
             n_ff,
+            ends: count,
+            made,
             spare: *spare,
             failed: false,
         }))
@@ -244,6 +259,11 @@ impl DeviceBlocks {
     /// only a part of the rows.
     pub fn takes(&self, turns: &Turns, windowed: &[bool]) -> bool {
         self.turns == *turns && self.windowed == windowed
+    }
+
+    /// Whether they were loaded with so many ends, and can run those.
+    pub fn has_ends(&self, count: usize) -> bool {
+        self.ends == count
     }
 
     /// The device that they run on.
@@ -267,7 +287,7 @@ impl DeviceBlocks {
         tap: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
     ) -> Result<usize> {
         let blocks = pass.blocks.clone();
-        let Ok(at_once) = self.start(x, pass) else {
+        let Ok(at_once) = self.start(x, pass, None) else {
             return Ok(blocks.start);
         };
         let count = x.len() / self.runner.config().n_embd;
@@ -279,7 +299,7 @@ impl DeviceBlocks {
             let part = first..(first + at_once).min(stop);
             let ends = (first == blocks.start, part.end == stop);
             first = part.end;
-            if self.runner.run_part(count, part, ends).is_err() {
+            if self.runner.run_part((count, 0), part, ends).is_err() {
                 self.failed = true;
                 return Ok(taken);
             }
@@ -294,9 +314,49 @@ impl DeviceBlocks {
         Ok(taken)
     }
 
-    /// Makes room for the rows `x` and writes them to the device. Returns how
-    /// many blocks a program is to run.
-    fn start(&mut self, x: &[f32], pass: &BlocksPass<'_>) -> Result<usize> {
+    /// Runs all blocks over `x`, the rows of an image, and returns what each of the
+    /// ends made of them. `order` has all rows in the order in which they stand
+    /// side by side there. The ends read the first `joined` of them.
+    ///
+    /// `None` where the device failed, has no room for so many rows, or cannot hold
+    /// one of the results. Then the CPU has to begin anew.
+    pub fn run_to_ends(
+        &mut self,
+        x: &[f32],
+        pass: &BlocksPass<'_>,
+        (order, joined): (Option<&[usize]>, usize),
+        with: (&ThreadPool, &Kernels),
+    ) -> Option<Vec<Vec<f32>>> {
+        let at_once = self.start(x, pass, order).ok()?;
+        let count = x.len() / self.runner.config().n_embd;
+        let (mut first, end) = (pass.blocks.start, pass.blocks.end);
+        while first < end {
+            let part = first..(first + at_once).min(end);
+            let ends = (first == pass.blocks.start, part.end == end);
+            first = part.end;
+            if self.runner.run_part((count, joined), part, ends).is_err() {
+                self.failed = true;
+                return None;
+            }
+        }
+        let ends = 0..self.ends;
+        let made = ends.map(|number| self.runner.take_end(number, joined, with));
+        let made: Option<Vec<Vec<f32>>> = made.collect();
+        if made.is_none() {
+            // The CPU does the ends from now on.
+            self.ends = 0;
+        }
+        made
+    }
+
+    /// Makes room for the rows `x` and writes them to the device, in an `order`
+    /// where one is given. Returns how many blocks a program is to run.
+    fn start(
+        &mut self,
+        x: &[f32],
+        pass: &BlocksPass<'_>,
+        order: Option<&[usize]>,
+    ) -> Result<usize> {
         let config = self.runner.config();
         let spec = &config.layers[0];
         let (width, turning) = (config.n_embd, spec.rope_dims);
@@ -310,7 +370,7 @@ impl DeviceBlocks {
         let room = self.runner.batch();
         if count > room {
             let more = count.next_multiple_of(ROWS);
-            let bytes = |rows: usize| row_bytes(rows, width, self.n_ff);
+            let bytes = |rows: usize| row_bytes(rows, width, self.n_ff, self.made);
             let taken = bytes(more) - bytes(room) + self.spare;
             let now = fresh(std::slice::from_ref(self.runner.info()));
             if now.first().is_none_or(|info| taken > budget(info)) {
@@ -320,7 +380,7 @@ impl DeviceBlocks {
         }
         self.cache.reserve(0, count)?;
         self.runner
-            .write_rows(&self.cache, x, pass.angles, pass.sees)?;
+            .write_rows(&self.cache, (x, pass.angles), order, pass.sees)?;
         Ok(at_once)
     }
 }

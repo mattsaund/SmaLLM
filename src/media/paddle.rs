@@ -25,12 +25,12 @@ use std::sync::Arc;
 
 use super::lfm3vl::vision_rope_angles;
 use super::resize::{self, Filter};
-use super::vision::{Common, PatchEmbedding, media_id, merge_patches, read_row, resize_positions};
-use super::vit::{self, Activation, Pass, Vit};
+use super::vision::{Common, PatchEmbedding, media_id, read_row, resize_positions};
+use super::vit::{self, Activation, End, Pass, Vit};
 use super::{Kind, Projector};
 use crate::error::{Error, Result};
 use crate::image::Image;
-use crate::model::{Layout, Linear, Media, Norm};
+use crate::model::{Layout, Linear, Media, Norm, RowNorm};
 
 /// The base of the rotary angles.
 const ROPE_BASE: f32 = 10_000.0;
@@ -191,18 +191,19 @@ impl PaddleVision {
             rope_parts: 1,
             ..Pass::default()
         };
-        self.vit.run(projector, &mut x, &pass, |_, _| Ok(()))?;
-        let mut normed = vec![0.0f32; x.len()];
-        vit::layer_norm_rows(projector, &x, &self.norm, self.norm_eps, &mut normed);
-        let merged = merge_patches(&normed, d, across, down, self.merge);
-        let cols = d * self.merge * self.merge;
-        let count = merged.len() / cols;
-        let hidden = self.up.rows;
-        let mut up = vec![0.0f32; count * hidden];
-        vit::multiply(projector, &merged, cols, &mut [(&self.up, &mut up)]);
-        vit::activate(projector, self.activation, &mut up);
-        let mut rows = vec![0.0f32; count * self.down.rows];
-        vit::multiply(projector, &up, hidden, &mut [(&self.down, &mut rows)]);
+        let maps = (&self.up, self.activation, &self.down);
+        let end = End {
+            each: Some(RowNorm {
+                norm: &self.norm,
+                rms: false,
+                eps: self.norm_eps,
+            }),
+            ..End::network(self.vit.blocks.len() - 1, self.merge * self.merge, maps)
+        };
+        let order = vit::squares(across, down, self.merge, 0);
+        let rows = self
+            .vit
+            .run_to_end(projector, x, &pass, Some(&order), end)?;
         let layout = Layout::Grid {
             width: across.div_ceil(self.merge),
             height: down.div_ceil(self.merge),
