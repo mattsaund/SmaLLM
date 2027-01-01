@@ -12,13 +12,12 @@
 //! reads, 98 MB for 30 seconds of sound in some. So a band of lines at a time goes through
 //! all of them ([`for_lines`]).
 
-use std::ops::Range;
-
 use super::Projector;
 use super::vision::read_row;
 use super::vit::{self, Activation};
 use crate::error::{Error, Result};
-use crate::model::Linear;
+use crate::model::{self, FrontWeights, Halving, Linear};
+pub(crate) use crate::walk::{Step, Walk, for_lines, halvings};
 
 /// Floats of patches that a convolution gathers at once.
 const PATCH_FLOATS: usize = 1 << 21;
@@ -32,69 +31,6 @@ pub(crate) const BAND_FLOATS: usize = if cfg!(test) { 1 << 9 } else { 1 << 20 };
 
 /// Rows that the map after those takes at a time, at least. It unpacks its weights each time.
 const MAPPED_ROWS: usize = if cfg!(test) { 9 } else { 128 };
-
-/// How a convolution walks: its step, the zeros before the first column and
-/// before the first line, and the columns and lines it makes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Walk {
-    pub stride: usize,
-    pub before: (usize, usize),
-    pub out: (usize, usize),
-}
-
-impl Walk {
-    /// The walk of PyTorch's `Conv2d` for a kernel of `size` by `size` over
-    /// `width` by `height` places with `pad` zeros on every side.
-    pub fn padded((width, height): (usize, usize), size: usize, stride: usize, pad: usize) -> Walk {
-        let out = |side: usize| (side + 2 * pad - size) / stride + 1;
-        Walk {
-            stride,
-            before: (pad, pad),
-            out: (out(width), out(height)),
-        }
-    }
-
-    /// Over `n` rows of time, a row for each. The first tap reads the row
-    /// `before` rows back, and what lies past either end is zeros.
-    pub fn over_time(n: usize, before: usize) -> Walk {
-        Walk {
-            stride: 1,
-            before: (before, 0),
-            out: (n, 1),
-        }
-    }
-}
-
-/// One of several convolutions, each of which reads what the one before it made.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Step {
-    pub walk: Walk,
-    /// The lines of its kernel, and those of the picture that it reads.
-    pub taps: usize,
-    pub lines: usize,
-}
-
-/// What each of `steps` has to do for the lines `made` of what the last one makes: the lines
-/// that it reads, and its walk over those alone.
-pub(crate) fn for_lines<const N: usize>(
-    steps: &[Step; N],
-    mut made: Range<usize>,
-) -> [(Range<usize>, Walk); N] {
-    let mut parts = steps.map(|step| (0..step.lines, step.walk));
-    for (part, &Step { walk, taps, lines }) in parts.iter_mut().zip(steps).rev() {
-        let (stride, before) = (walk.stride, walk.before.1);
-        let first = (made.start * stride).saturating_sub(before);
-        let end = ((made.end - 1) * stride + taps).saturating_sub(before);
-        let walk = Walk {
-            before: (walk.before.0, before + first - made.start * stride),
-            out: (walk.out.0, made.len()),
-            ..walk
-        };
-        made = first..end.min(lines);
-        *part = (made.clone(), walk);
-    }
-    parts
-}
 
 /// The first `len` floats of `buffer`, which grows where it has fewer. What is in them is left
 /// over from before.
@@ -283,6 +219,11 @@ impl Depthwise {
         self.across
     }
 
+    /// A row of every channel's weight for each tap, and the biases.
+    fn parts(&self) -> (&[f32], Option<&[f32]>) {
+        (&self.weights, self.bias.as_deref())
+    }
+
     /// The taps and the biases where each channel is multiplied by `scale` and added `shift`
     /// after it was convolved: a row of every channel's weight for each tap.
     pub fn scaled(&self, scale: &[f32], shift: &[f32]) -> (Vec<f32>, Vec<f32>) {
@@ -376,6 +317,31 @@ impl Subsampling {
         self.first.kernels.rows
     }
 
+    /// The same as [`rows`](Self::rows) for a graphics card, for spectrograms of `bands`.
+    pub fn described<'a>(
+        &'a self,
+        bands: usize,
+        activation: model::Activation,
+        input: &'a Linear,
+    ) -> FrontWeights<'a> {
+        let halving = |own, map| Halving {
+            own,
+            map,
+            norm: None,
+        };
+        let mut halvings = vec![halving(None, &self.first.kernels)];
+        for (depthwise, map) in &self.pairs {
+            halvings.push(halving(Some(depthwise.parts()), map));
+        }
+        FrontWeights {
+            bands,
+            halvings,
+            activation,
+            by_channel: true,
+            map: input,
+        }
+    }
+
     /// The rows that `input` makes of a picture of one channel and of these `sides`, a row of
     /// bands for each frame: one for every eight frames, of all channels of its places. Comes
     /// with their count. `activation` follows the first convolution and each pair.
@@ -388,18 +354,8 @@ impl Subsampling {
         input: &Linear,
     ) -> (Vec<f32>, usize) {
         let channels = self.channels();
-        let mut reads = sides;
-        let steps = [(); 3].map(|()| {
-            let walk = Walk::padded(reads, 3, 2, 1);
-            let lines = reads.1;
-            reads = walk.out;
-            Step {
-                walk,
-                taps: 3,
-                lines,
-            }
-        });
-        let (bands, count) = reads;
+        let steps = halvings(sides, 1 + self.pairs.len());
+        let (bands, count) = steps[steps.len() - 1].walk.out;
         let (mut out, wide) = (vec![0.0f32; count * input.rows], bands * channels);
         // Each line that comes out needs four of what the first one makes.
         let line = 4 * steps[0].walk.out.0 * channels;
@@ -715,7 +671,7 @@ mod tests {
                         taps,
                         lines: height,
                     };
-                    let [(read, walk)] = for_lines(&[step], made.clone());
+                    let (read, walk) = for_lines(&[step], made.clone()).remove(0);
                     assert!(read.len() <= made.len() * walk.stride + taps);
                     (read, walk)
                 };

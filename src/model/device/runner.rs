@@ -12,11 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::adapters::{Adding, room_between};
+use super::blocks::Given;
 use super::bind::{bind_altup, bind_altup_layer, bind_inputs, bind_layer, bind_norm};
 use super::cache::{DeviceCache, LayerShape, SharedDevice, lock};
 use super::conformer::Sines;
 use super::ends::{self, DeviceEnd, Made};
 use super::finish_logits;
+use super::front::DeviceFront;
 use super::load::Loader;
 use super::maps::{SharedHalves, read_tiles};
 use super::mixers::DeviceMamba;
@@ -285,6 +287,7 @@ impl Buffers {
             when(!layout.is_empty(), part_floats),
             batch * given_inputs(model),
             batch * d * deepstack_layers(model).count(),
+            model.front.as_ref().map_or(0, |front| front.floats_for(batch)),
         ];
         let upload = device.allocate(total_bytes(&upload_sizes), Place::Upload)?;
         self.blocks.push(upload);
@@ -298,11 +301,12 @@ impl Buffers {
             parts,
             embedded,
             deepstack,
+            lines,
         ] = cut(&upload, upload_sizes);
         (scratch.rows, scratch.windows) = (rows, windows);
         (scratch.tokens, scratch.rope) = (tokens, tables);
         (scratch.parts, scratch.embedded) = (parts, embedded);
-        scratch.deepstack = deepstack;
+        (scratch.deepstack, scratch.lines) = (deepstack, lines);
         scratch.layer_rows = batch;
         let copied = embeds || !device.upload_is_local();
         match copied {
@@ -428,6 +432,8 @@ pub struct Runner {
     clock: u64,
     /// Rows of the last batch, and the scales that adapters had in it.
     rows: usize,
+    /// Lines of a spectrogram that were written in place of rows.
+    lines: usize,
     scales: Vec<f32>,
     /// The timing of steps of one row in each shape, until it ends.
     tuning: Option<Tuning>,
@@ -512,6 +518,7 @@ impl Runner {
             precise: false,
             ends: Vec::new(),
             sines: None,
+            front: None,
         };
         model.take_norms_apart(device.fuses_recurrent());
         let first_gain = match model.first_gain() {
@@ -530,13 +537,13 @@ impl Runner {
     }
 
     /// Loads the blocks of an encoder and its ends onto a device, with the settings
-    /// and the weights that `blocks.rs` makes of them. `turning` numbers of each
-    /// head rotate.
+    /// and the weights that `blocks.rs` makes of them. `front` are the convolutions before
+    /// them, and `turning` numbers of each head rotate.
     pub fn of_blocks(
         (device, info): (SharedDevice, &DeviceInfo),
         map: &Mapping,
         (config, loader, layers, ends): (Config, Loader, Vec<DeviceLayer>, Vec<DeviceEnd>),
-        sines: Option<Sines>,
+        (sines, front): (Option<Sines>, Option<DeviceFront>),
         (batch, turning): (usize, usize),
     ) -> Result<Runner> {
         let weights = loader.load(&mut **lock(&device), map)?;
@@ -555,6 +562,7 @@ impl Runner {
             precise: true,
             ends,
             sines,
+            front,
         };
         let nothing = (Vec::new(), layout);
         let rows = (batch, batch);
@@ -585,20 +593,31 @@ impl Runner {
         Ok(())
     }
 
-    /// Writes the rows of an image, `x`, for the blocks of an encoder. `angles`
-    /// are those of each row, and `sees` says which rows a row sees in the
-    /// blocks that do not see all of them. Where `order` is given, it has the row
-    /// for each place.
+    /// How many rows that is, or becomes, and the lines of a spectrogram. No rows where
+    /// nothing here makes any of those.
+    pub fn counts(&self, given: Given<'_>) -> (usize, usize) {
+        match (given, &self.model.front) {
+            (Given::Rows(x), _) => (x.len() / self.model.config.n_embd, 0),
+            (Given::Lines(x), Some(front)) => front.rows_of(x.len()),
+            (Given::Lines(_), None) => (0, 0),
+        }
+    }
+
+    /// Writes the rows of an image for the blocks of an encoder, or the spectrogram that
+    /// its convolutions make rows of. `angles` are those of each row, and `sees` says
+    /// which rows a row sees in the blocks that do not see all of them. Where `order` is
+    /// given, it has the row for each place.
     pub fn write_rows(
-        &self,
+        &mut self,
         cache: &DeviceCache,
-        (x, angles): (&[f32], &[f32]),
+        (given, angles): (Given<'_>, &[f32]),
         order: Option<&[usize]>,
         sees: &dyn Fn(usize) -> Range<usize>,
     ) -> Result<()> {
         let (d, buffers) = (self.model.config.n_embd, &self.buffers);
-        let count = x.len() / d;
+        let (count, lines) = self.counts(given);
         assert!(count <= buffers.batch, "rows that fit");
+        self.lines = lines;
         let mut device = lock(&self.device);
         device.wait()?;
         let (table, pages) = cache.table();
@@ -630,12 +649,22 @@ impl Runner {
         let turning = angles.len() / count;
         for place in 0..count {
             let row = order.map_or(place, |order| order[place]);
-            let (x, angles) = (&x[row * d..][..d], &angles[row * turning..][..turning]);
+            let angles = &angles[row * turning..][..turning];
             // SAFETY: the buffers have room for the angles, and for padded rows.
             unsafe {
-                let (rope, written) = (rope.add(place * turning), written.add(place * padded(d)));
-                std::ptr::copy_nonoverlapping(angles.as_ptr(), rope, turning);
-                std::ptr::copy_nonoverlapping(x.as_ptr(), written, d);
+                std::ptr::copy_nonoverlapping(angles.as_ptr(), rope.add(place * turning), turning);
+                if let Given::Rows(x) = given {
+                    let (x, written) = (&x[row * d..][..d], written.add(place * padded(d)));
+                    std::ptr::copy_nonoverlapping(x.as_ptr(), written, d);
+                }
+            }
+        }
+        if let Given::Lines(x) = given {
+            let to = &buffers.scratch.lines;
+            assert!(x.len() <= to.bytes as usize / 4, "lines that fit");
+            // SAFETY: there is room for them.
+            unsafe {
+                std::ptr::copy_nonoverlapping(x.as_ptr(), device.mapped(to).cast(), x.len());
             }
         }
         Ok(())
@@ -662,6 +691,7 @@ impl Runner {
             given: false,
             deepstack: false,
             joined,
+            lines: if ends.0 { self.lines } else { 0 },
             scales: Vec::new(),
             wanted: match ends.1 && joined == 0 {
                 true => Wanted::Through,
@@ -730,6 +760,7 @@ impl Runner {
             programs: HashMap::new(),
             clock: 0,
             rows: 0,
+            lines: 0,
             scales: Vec::new(),
             tuning,
         };
@@ -860,6 +891,7 @@ impl Runner {
             deepstack: deepstack_layers(&self.model).next().is_some()
                 && parts.iter().any(|part| self.deepens(part)),
             joined: 0,
+            lines: 0,
             scales: bits_of(scales),
             wanted: match &goal {
                 Goal::State => Wanted::State,
@@ -955,6 +987,7 @@ impl Runner {
                 given: false,
                 deepstack: false,
                 joined: 0,
+            lines: 0,
                 scales: bits_of(&self.scales),
                 wanted: Wanted::Logits(first..first + count),
             };
@@ -1182,6 +1215,7 @@ impl Runner {
             given: false,
             deepstack: false,
             joined: 0,
+            lines: 0,
             scales: bits_of(&self.scales),
             wanted: match all {
                 true => Wanted::Logits(0..rows),
@@ -1284,7 +1318,8 @@ impl Runner {
         // In tests, a step that reads what no step before it has written gives no numbers.
         #[cfg(test)]
         recorder.program.spoil(self.buffers.blocks[0]);
-        if (self.buffers.copied || shape.given) && shape.layers && !shape.goes_on {
+        let copied = self.buffers.copied || shape.given;
+        if copied && shape.layers && !shape.goes_on && shape.lines == 0 {
             let [x, gained] = self.buffers.written;
             let floats = shape.rows * padded(self.model.config.n_embd);
             recorder
@@ -1365,6 +1400,9 @@ pub struct Sizes {
     /// attention: their projections, what their convolutions and scans
     /// give, and what their output projections read.
     mixers: [usize; 7],
+    /// What the convolutions before an encoder's blocks take, in the same place as
+    /// attention and the networks, which come after them.
+    front: usize,
 }
 
 impl Sizes {
@@ -1545,11 +1583,16 @@ impl Sizes {
                 batch * mixed[5],
                 each(mixed[6]),
             ],
+            front: model
+                .front
+                .as_ref()
+                .map_or(0, |front| front.scratch_floats(batch)),
         }
     }
 
     pub fn bytes(&self) -> u64 {
         let either = total_bytes(&self.attention).max(total_bytes(&self.network));
+        let either = either.max(float_bytes(self.front));
         total_bytes(&self.common) + total_bytes(&self.mixers) + either
     }
 
@@ -1599,6 +1642,7 @@ impl Sizes {
             tile_expert: c[11],
             routed: c[12],
             shared_gates: c[13],
+            front: rest.floats(0, self.front),
             ..Scratch::default()
         }
     }
@@ -1668,7 +1712,7 @@ fn total_bytes(sizes: &[usize]) -> u64 {
 }
 
 /// Buffers of these sizes in a block, one after another.
-fn cut<const N: usize>(block: &Span, sizes: [usize; N]) -> [Span; N] {
+pub(super) fn cut<const N: usize>(block: &Span, sizes: [usize; N]) -> [Span; N] {
     let mut at = 0;
     sizes.map(|floats| {
         let span = block.slice(at, float_bytes(floats));

@@ -249,7 +249,8 @@ fn source(kernel: Kernel) -> [&'static str; 5] {
         | Kernel::Pack
         | Kernel::Turn
         | Kernel::Relative
-        | Kernel::Convolve => [COMMON, "", "", "", ""],
+        | Kernel::Convolve
+        | Kernel::Places => [COMMON, "", "", "", ""],
     }
 }
 

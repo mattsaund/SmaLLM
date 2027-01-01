@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use super::conformer::{self, even_bands, lines_of_bands, nemo_logs, nemo_mel};
-use super::conformers::{Described, OnCard};
+use super::conformers::{Described, Heard, OnCard};
 use super::convolve::{Depthwise, Subsampling, Walk};
 use super::hearing::name_of_piece;
 use super::scribe::{self, Desk, Until, likeliest};
@@ -259,25 +259,28 @@ impl CohereAsr {
         let (mut mel, frames) = nemo_logs(&self.mel, samples, projector.pool());
         even_bands(&mut mel, frames, whole);
         let lines = lines_of_bands(&mel, frames, whole);
-        let sides = (self.bands, whole);
-        let (h, _) = self
-            .subsampling
-            .rows(projector, &lines, sides, Activation::Silu, &self.input);
-        self.run(projector, h)
+        self.run(projector, &lines, whole)
     }
 
-    /// The blocks, the norm and the map after them, over the rows `h`.
-    fn run(&self, projector: &Projector, mut h: Vec<f32>) -> Vec<f32> {
-        let d = self.width;
-        let n = h.len() / d;
+    /// The rows of a spectrogram of `frames` frames, a line of bands each.
+    fn run(&self, projector: &Projector, lines: &[f32], frames: usize) -> Vec<f32> {
+        let (d, n) = (self.width, conformer::rows_of(frames));
         let rope = vit::line_angles(n, d / self.heads, ROPE_BASE);
-        let (sees, described) = (|_| 0..n, || Some(self.described()));
-        let made = self
-            .card
-            .run_to_ends(projector, &h, &rope, &sees, &described);
+        let heard = Heard {
+            given: Given::Lines(lines),
+            rows: n,
+            angles: &rope,
+            sees: &|_| 0..n,
+        };
+        let described = || Some(self.described());
+        let made = self.card.run_to_ends(projector, &heard, &described);
         if let Some(out) = made.and_then(|mut made| made.pop()) {
             return out;
         }
+        let sides = (self.bands, frames);
+        let (mut h, _) = self
+            .subsampling
+            .rows(projector, lines, sides, Activation::Silu, &self.input);
         for block in &self.blocks {
             self.half_step(projector, &block.first, &mut h);
             self.attend(projector, block, &rope, &mut h);

@@ -90,7 +90,7 @@ impl Card {
             &mut Opened::default(),
             &(choice.clone(), 0),
             &parts.shape,
-            (&parts.blocks, &[]),
+            Stages::blocks(&parts.blocks),
             (parts.turns, parts.windowed),
             1,
         )?;

@@ -34,7 +34,7 @@
 
 use std::sync::Arc;
 
-use super::conformers::{Described, OnCard};
+use super::conformers::{Described, Heard, OnCard};
 use super::convolve::{Depthwise, Subsampling, Walk};
 use super::vit::{self, Activation};
 use super::{Kind, Projector};
@@ -474,10 +474,7 @@ impl Conformer {
 
     /// The rows of a spectrogram of `frames` frames, each a line of bands.
     fn rows(&self, projector: &Projector, lines: &[f32], frames: usize) -> Vec<f32> {
-        let sides = (self.bands, frames);
-        let (h, n) = self
-            .subsampling
-            .rows(projector, lines, sides, Activation::Relu, &self.input);
+        let n = rows_of(frames);
         // Parakeet attends to a window of rows either side of each past
         // 8,192 rows, and to every row before.
         let reach = match self.flavor == Flavor::Parakeet && n > LOCAL_FROM {
@@ -485,11 +482,23 @@ impl Conformer {
             false => n - 1,
         };
         let sees = |row: usize| row.saturating_sub(reach)..(row + reach + 1).min(n);
+        let heard = Heard {
+            given: Given::Lines(lines),
+            rows: n,
+            angles: &[],
+            sees: &sees,
+        };
         let on_card = || Some(self.described());
-        let made = self.card.run_to_ends(projector, &h, &[], &sees, &on_card);
+        let made = self.card.run_to_ends(projector, &heard, &on_card);
         let mut out = match made.and_then(|mut made| made.pop()) {
             Some(out) => out,
-            None => self.run(projector, h, reach),
+            None => {
+                let sides = (self.bands, frames);
+                let (h, _) = self
+                    .subsampling
+                    .rows(projector, lines, sides, Activation::Relu, &self.input);
+                self.run(projector, h, reach)
+            }
         };
         if let Some((norm, up_map, down_map)) = &self.residual {
             let width = down_map.rows;
@@ -506,7 +515,7 @@ impl Conformer {
         out
     }
 
-    /// The blocks and the adapter as a graphics card takes them.
+    /// The convolutions, the blocks and the adapter as a graphics card takes them.
     fn described(&self) -> Described<'_> {
         let (width, head_dim) = (self.width, self.width / self.heads);
         let scale = 1.0 / (head_dim as f32).sqrt();

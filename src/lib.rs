@@ -82,6 +82,7 @@ pub mod speech;
 pub mod tensor;
 pub mod threads;
 pub mod tokenizer;
+pub(crate) mod walk;
 
 #[cfg(test)]
 mod testing;

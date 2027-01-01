@@ -193,7 +193,7 @@ struct DeviceConvolution {
 
 /// Adds rows of `width` numbers to what is to be loaded, each padded as rows in device memory
 /// are.
-fn padded_rows(loader: &mut Loader, rows: &[f32], width: usize) -> Loaded {
+pub(super) fn padded_rows(loader: &mut Loader, rows: &[f32], width: usize) -> Loaded {
     let mut all = vec![0.0; rows.len() / width * padded(width)];
     for (to, row) in all.chunks_mut(padded(width)).zip(rows.chunks(width)) {
         to[..width].copy_from_slice(row);

@@ -442,7 +442,7 @@ impl GraniteSpeech {
         if blocks.is_empty()
             || self
                 .card
-                .run(projector, h, blocks.clone(), &sees, &described)
+                .run(projector, (&mut *h, n), blocks.clone(), &sees, &described)
         {
             return;
         }

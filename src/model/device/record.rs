@@ -27,6 +27,7 @@ use std::ops::Range;
 use super::adapters::Adding;
 use super::conformer::{DeviceConformer, Sines};
 use super::ends::DeviceEnd;
+use super::front::DeviceFront;
 pub use super::latent::DeviceLatent;
 use super::load::{DeviceMatrix, Loaded, Weights};
 use super::mixers::{DeviceConv, DeviceDelta, DeviceLightning, DeviceMamba, MixerOut, Source};
@@ -374,6 +375,8 @@ pub struct DeviceModel {
     pub ends: Vec<DeviceEnd>,
     /// The sines that maps of a Conformer make the rows for its distances of.
     pub sines: Option<Sines>,
+    /// The convolutions that make the rows of a spectrogram.
+    pub front: Option<DeviceFront>,
 }
 
 /// Buffers for a batch, in device memory. Rows are padded to whole groups.
@@ -469,6 +472,9 @@ pub struct Scratch {
     pub ends: Span,
     /// The sines of the distances between as many rows as a batch has, as tiles.
     pub sines: Span,
+    /// The spectrogram that the CPU wrote, and where the convolutions over it work.
+    pub lines: Span,
+    pub front: Span,
 }
 
 /// Width of a row of `width` floats with its padding.
@@ -734,6 +740,9 @@ pub struct Shape {
     pub deepstack: bool,
     /// The first rows that the ends of an encoder read. None have run with zero.
     pub joined: usize,
+    /// The lines of the spectrogram that the first rows are made of. The CPU gives the rows
+    /// with zero.
+    pub lines: usize,
     /// The bits of the scales that the model's adapters have.
     pub scales: Vec<u32>,
     pub wanted: Wanted,
@@ -912,7 +921,7 @@ fn gating_code(gating: Gating) -> u32 {
 }
 
 /// The number of an activation in the shaders, and its parameters.
-fn activation_code(activation: Activation) -> (u32, [f32; 4]) {
+pub(super) fn activation_code(activation: Activation) -> (u32, [f32; 4]) {
     match activation {
         Activation::Silu => (0, [0.0; 4]),
         Activation::Gelu => (1, [0.0; 4]),
@@ -1012,6 +1021,10 @@ impl Recorder<'_> {
     /// Records a whole pass.
     pub fn pass(&mut self, shape: &Shape) {
         (self.single, self.whole) = (shape.single, shape.whole);
+        let model = self.model;
+        if let Some(front) = model.front.as_ref().filter(|_| shape.lines > 0) {
+            self.front(front, shape.lines);
+        }
         if shape.layers {
             self.layers(shape);
         }

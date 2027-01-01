@@ -87,6 +87,9 @@ pub enum Kernel {
     /// The gates and the convolution between the two maps of a Conformer's convolution
     /// module.
     Convolve,
+    /// What the convolutions before the blocks of an encoder of sounds do besides their
+    /// products.
+    Places,
     /// Chooses the experts of each row from its router's scores.
     Choose,
     /// Sorts the pairs of a row and an expert by expert, for the matrix

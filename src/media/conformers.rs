@@ -1,4 +1,4 @@
-//! The blocks of a Conformer on a graphics card.
+//! The blocks of a Conformer on a graphics card, and the convolutions before them.
 //!
 //! Each encoder of sounds that is a Conformer has code of its own for the CPU. What a card
 //! has to know of their blocks is alike, and `model/device/conformer.rs` runs them there.
@@ -12,15 +12,44 @@ use super::Projector;
 use super::vit::card::{CARD_FROM, Card};
 use crate::error::Result;
 use crate::gpu::DeviceChoice;
-use crate::model::{BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, EndWeights, Turns};
+use crate::model::{
+    BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, EndWeights, FrontWeights, Given, Stages,
+    Turns,
+};
 
-/// The blocks of a Conformer as a card takes them, and what follows the last one.
+/// The blocks of a Conformer as a card takes them, with what comes before the first one and
+/// after the last one.
 pub(super) struct Described<'a> {
     pub shape: BlocksShape,
     /// How the numbers of a head turn by the angles of their row.
     pub turns: Turns,
+    /// The convolutions that make the rows of a spectrogram, where a card does those, too.
+    pub front: Option<FrontWeights<'a>>,
     pub blocks: Vec<BlockWeights<'a>>,
     pub ends: Vec<EndWeights<'a>>,
+}
+
+/// What a card is given of a sound.
+pub(super) struct Heard<'a> {
+    pub given: Given<'a>,
+    /// How many rows that is, or becomes.
+    pub rows: usize,
+    /// The angles of the rows' rope, if the heads turn by one.
+    pub angles: &'a [f32],
+    /// The rows that a row attends to.
+    pub sees: &'a dyn Fn(usize) -> Range<usize>,
+}
+
+impl Heard<'_> {
+    /// A pass over all of `blocks`.
+    fn pass(&self, blocks: &DeviceBlocks) -> BlocksPass<'_> {
+        BlocksPass {
+            blocks: 0..blocks.count(),
+            angles: self.angles,
+            sees: self.sees,
+            taps: &[],
+        }
+    }
 }
 
 /// The blocks of a Conformer on a graphics card, once a sound came and if one runs them.
@@ -28,27 +57,19 @@ pub(super) struct Described<'a> {
 pub(super) struct OnCard(Mutex<Card>);
 
 impl OnCard {
-    /// Runs all blocks over `x`, and then the ends. Returns what each of those makes, or
-    /// `None` where the CPU has to do it all. `angles` are those of the rows' rope, if the
-    /// heads turn by one, and `sees` has the rows that a row attends to. `describe` is asked
-    /// for the blocks when the first sound comes.
+    /// Runs all blocks over what was `heard`, and then the ends. Returns what each of those
+    /// makes, or `None` where the CPU has to do it all. `describe` is asked for the blocks
+    /// when the first sound comes.
     pub fn run_to_ends<'a>(
         &self,
         projector: &Projector,
-        x: &[f32],
-        angles: &[f32],
-        sees: &dyn Fn(usize) -> Range<usize>,
+        heard: &Heard<'_>,
         describe: &dyn Fn() -> Option<Described<'a>>,
     ) -> Option<Vec<Vec<f32>>> {
-        let made = self.with(projector, x.len(), describe, |blocks, count| {
-            let pass = BlocksPass {
-                blocks: 0..blocks.count(),
-                angles,
-                sees,
-                taps: &[],
-            };
+        let made = self.with(projector, heard.rows, describe, |blocks| {
+            let pass = heard.pass(blocks);
             let with = (projector.pool(), projector.kernels());
-            blocks.run_to_ends(x, &pass, (None, count), with)
+            blocks.run_to_ends(heard.given, &pass, (None, heard.rows), with)
         })?;
         if made.is_none() {
             // What the ends made did not fit into half floats, or there was no room for so
@@ -61,18 +82,31 @@ impl OnCard {
         made
     }
 
-    /// Runs some of the blocks over `x` in place. `false` where the CPU has to do it. `x` is
-    /// what it was then.
+    /// The same for the rows that come out of the last block.
+    pub fn run_through<'a>(
+        &self,
+        projector: &Projector,
+        heard: &Heard<'_>,
+        describe: &dyn Fn() -> Option<Described<'a>>,
+    ) -> Option<Vec<f32>> {
+        self.with(projector, heard.rows, describe, |blocks| {
+            let pass = heard.pass(blocks);
+            blocks.run_through(heard.given, &pass)
+        })?
+    }
+
+    /// Runs some of the blocks over `x` in place, so many rows. `false` where the CPU has to
+    /// do it. `x` is what it was then.
     pub fn run<'a>(
         &self,
         projector: &Projector,
-        x: &mut [f32],
+        (x, rows): (&mut [f32], usize),
         blocks: Range<usize>,
         sees: &dyn Fn(usize) -> Range<usize>,
         describe: &dyn Fn() -> Option<Described<'a>>,
     ) -> bool {
-        let (len, end) = (x.len(), blocks.end);
-        let ran = self.with(projector, len, describe, |card, _| {
+        let end = blocks.end;
+        let ran = self.with(projector, rows, describe, |card| {
             let pass = BlocksPass {
                 blocks,
                 angles: &[],
@@ -84,27 +118,20 @@ impl OnCard {
         ran.is_some_and(|next| next.is_ok_and(|next| next == end))
     }
 
-    /// Has `run` run the blocks, for `len` numbers of rows, if a card does. It is given how
-    /// many rows those are.
+    /// Has `run` run the blocks over `count` rows, if a card does.
     fn with<'a, T>(
         &self,
         projector: &Projector,
-        len: usize,
+        count: usize,
         describe: &dyn Fn() -> Option<Described<'a>>,
-        run: impl FnOnce(&mut DeviceBlocks, usize) -> T,
+        run: impl FnOnce(&mut DeviceBlocks) -> T,
     ) -> Option<T> {
-        if matches!(projector.device().0, DeviceChoice::Cpu) {
+        if count < CARD_FROM || matches!(projector.device().0, DeviceChoice::Cpu) {
             return None;
         }
         let mut card = self.lock();
         if matches!(*card, Card::Untried) {
-            let described = describe();
-            let rows = |described: &Described<'_>| len / described.shape.width;
-            if described.as_ref().is_some_and(|it| rows(it) < CARD_FROM) {
-                return None;
-            }
-            let opened = described.map(|it| load(projector, &it, rows(&it)));
-            *card = match opened {
+            *card = match describe().map(|it| load(projector, &it, count)) {
                 Some(Ok(Some(blocks))) => {
                     projector.runs_on(&blocks.info().name);
                     Card::Runs(Box::new(blocks))
@@ -116,11 +143,7 @@ impl OnCard {
         let Card::Runs(blocks) = &mut *card else {
             return None;
         };
-        let count = len / blocks.width();
-        if count < CARD_FROM {
-            return None;
-        }
-        let made = run(blocks, count);
+        let made = run(blocks);
         if blocks.has_failed() {
             *card = Card::None;
         }
@@ -146,7 +169,8 @@ fn load(projector: &Projector, it: &Described<'_>, count: usize) -> Result<Optio
         .blocks
         .iter()
         .filter_map(|block| block.conformer.as_ref());
-    if !conformers.all(|block| block.runs(head_dim))
+    if !it.front.as_ref().is_none_or(FrontWeights::runs)
+        || !conformers.all(|block| block.runs(head_dim))
         || !it.ends.iter().all(|end| end.runs(it.shape.width, blocks))
     {
         return Ok(None);
@@ -155,8 +179,12 @@ fn load(projector: &Projector, it: &Described<'_>, count: usize) -> Result<Optio
     let how = (it.turns.clone(), vec![true; blocks]);
     let (file, device) = (projector.gguf(), projector.device());
     let opened = &mut projector.opened();
-    let weights = (&it.blocks[..], &it.ends[..]);
-    DeviceBlocks::open(file, opened, device, &it.shape, weights, how, count)
+    let stages = Stages {
+        front: it.front.as_ref(),
+        blocks: &it.blocks,
+        ends: &it.ends,
+    };
+    DeviceBlocks::open(file, opened, device, &it.shape, stages, how, count)
 }
 
 #[cfg(test)]

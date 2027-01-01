@@ -40,7 +40,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use super::conformers::{Described, OnCard};
+use super::conformers::{Described, Heard, OnCard};
 use super::convolve::{BAND_FLOATS, Conv, Depthwise, Step, Walk, for_lines, room};
 use super::hearing::name_of_piece;
 use super::vit::{self, Activation, Clamp};
@@ -624,10 +624,13 @@ impl Gemma4Audio {
     /// the sound: Gemma 3n's first row is then no key, reads nothing into
     /// its convolutions and becomes the padding's row.
     fn rows(&self, projector: &Projector, x: Vec<f32>, frames: usize, masked: bool) -> Vec<f32> {
-        let (x, time) = self.subsampled(projector, x, frames);
         let d = self.width;
-        let mut h = self.input.apply(projector, &x, x.len() / time);
-        self.run(projector, &mut h, masked);
+        let mut h = self.run_through(projector, &x, frames).unwrap_or_else(|| {
+            let (x, time) = self.subsampled(projector, x, frames);
+            let mut h = self.input.apply(projector, &x, x.len() / time);
+            self.run(projector, &mut h, masked);
+            h
+        });
         // Gemma 3n keeps every fourth row.
         if self.three_n.is_some() {
             h = h
@@ -658,6 +661,23 @@ impl Gemma4Audio {
             }
         }
         rows
+    }
+
+    /// The rows that come out of the last block, if a graphics card does the convolutions
+    /// and the blocks. The CPU does those convolutions for Gemma 3n, whose norms after them
+    /// go over all lines so far.
+    fn run_through(&self, projector: &Projector, lines: &[f32], frames: usize) -> Option<Vec<f32>> {
+        if self.three_n.is_some() {
+            return None;
+        }
+        let heard = Heard {
+            given: Given::Lines(lines),
+            rows: rows_of(frames),
+            angles: &[],
+            sees: &|row| (row + 1).saturating_sub(self.keys)..row + 1,
+        };
+        let described = || self.described(projector);
+        self.card.run_through(projector, &heard, &described)
     }
 
     /// What the two convolutions make of a spectrogram of `frames` frames, a line of bands
@@ -692,11 +712,12 @@ impl Gemma4Audio {
         for (band, out) in out.chunks_mut(lines * places(1)).enumerate() {
             let first = band * lines;
             let made_here = first..first + out.len() / places(1);
-            let [(read, walk), (_, second)] = for_lines(&steps, made_here);
+            let parts = for_lines(&steps, made_here);
+            let ((read, walk), second) = (&parts[0], parts[1].1);
             let x = &x[read.start * self.bands..read.end * self.bands];
             let sides = (self.bands, read.len());
             let y = room(&mut made, walk.out.1 * places(0));
-            self.convolved(projector, 0, (x, sides), walk, &mut raw, y);
+            self.convolved(projector, 0, (x, sides), *walk, &mut raw, y);
             self.convolved(projector, 1, (y, walk.out), second, &mut raw, out);
         }
         (out, time)
@@ -727,7 +748,7 @@ impl Gemma4Audio {
         vit::activate(projector, Activation::Relu, out);
     }
 
-    /// Runs the blocks, on a graphics card where one does.
+    /// Runs the blocks over rows, those of Gemma 3n on a graphics card where one does.
     fn run(&self, projector: &Projector, h: &mut [f32], masked: bool) {
         let d = self.width;
         let n = h.len() / d;
@@ -737,10 +758,12 @@ impl Gemma4Audio {
         let mut maps = self.blocks.iter().map(|block| &block.convolution.pw1);
         let skipped = usize::from(masked) * d;
         let plain = !masked || maps.all(|map| map.linear.bias.is_none());
+        let alone = plain && self.three_n.is_some();
         let sees = |row: usize| (row + 1).saturating_sub(self.keys)..row + 1;
         let described = || self.described(projector);
         let (all, rows) = (0..self.blocks.len(), &mut h[skipped..]);
-        if plain && self.card.run(projector, rows, all, &sees, &described) {
+        let rows = (rows, n - usize::from(masked));
+        if alone && self.card.run(projector, rows, all, &sees, &described) {
             return;
         }
         let sines = sines(d);
@@ -758,8 +781,10 @@ impl Gemma4Audio {
         }
     }
 
-    /// The blocks as a graphics card takes them. `None` where one lacks a part that those of
-    /// all known files have, or where maps that read the same rows clamp them differently.
+    /// The blocks as a graphics card takes them, and Gemma 4's convolutions before them.
+    /// `None` where a block lacks a part that those of all known files have, where maps that
+    /// read the same rows clamp them differently, or where the map before the blocks clamps
+    /// any.
     fn described(&self, projector: &Projector) -> Option<Described<'_>> {
         let (width, head_dim) = (self.width, self.width / self.heads);
         let (q_scale, k_scale) = self.scales();

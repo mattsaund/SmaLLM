@@ -101,8 +101,8 @@ pub use cross::{CrossStack, CrossWeights};
 pub use decide::{Asked, DecisionHead, Labeled, Marked, Packed, QuestionKind};
 pub(crate) use device::{
     BlockWeights, BlocksPass, BlocksShape, ConformerWeights, ConvolutionWeights, DeviceBlocks,
-    DeviceMaps, DistanceRows, Distances, EndWeights, HalfWeights, Limits, Opened, RowNorm, Scaled,
-    Sines, Turns,
+    DeviceMaps, DistanceRows, Distances, EndWeights, FrontWeights, Given, HalfWeights, Halving,
+    Limits, Opened, RowNorm, Scaled, Sines, Stages, Turns,
 };
 pub use draft::{DraftWeights, Next, Pick, Place};
 pub use embed::{Embedder, Pooling, normalize};

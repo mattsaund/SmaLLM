@@ -1,0 +1,177 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "workgroup.glsl"
+#include "activation.glsl"
+#include "tiles.glsl"
+
+// What the convolutions before the blocks of an encoder of sounds do besides their products.
+//
+// They read and make pictures. A picture has a line for each step of time, which is a few
+// places side by side, and every place has a number for each channel. The first one is the
+// spectrogram, lines of floats with one channel. In all others a place is a row of tiles.
+
+// The row of a place gets what the kernels read there: of each channel all taps, side by
+// side. The matrix with the kernels of all channels multiplies those.
+const uint PATCHES = 0;
+// Each channel is convolved with taps of its own.
+const uint CONVOLVED = 1;
+// The places of a line become one row, which the map after the convolutions reads.
+const uint JOINED = 2;
+// LayerNorm over the channels of each place, where they are.
+const uint NORMED = 3;
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint WORK = PATCHES;
+// 1: it reads the spectrogram. 2: there is an activation, before all else or after a norm.
+// 4: there is a bias. 8: a joined row has the places of a channel side by side, and not the
+// channels of a place.
+layout(constant_id = 2) const uint PARTS = 0;
+layout(constant_id = 3) const uint ACTIVATION = RELU;
+// Taps of a kernel across and down, and places from one that it reads to the next.
+layout(constant_id = 4) const uint SIZE = 3;
+layout(constant_id = 5) const uint STRIDE = 2;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict buffer PairsOut {
+    uvec2 at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Pairs picture;
+    PairsOut result;
+    // Or the gains of the norm.
+    Vecs taps;
+    Vecs bias;
+    // Places in a line of what it reads, and the lines of that.
+    uvec2 sides;
+    // Places that the kernel reads before the first one, where there are zeros.
+    uvec2 before;
+    // Places in a line of what it makes.
+    uint across;
+    uint channels;
+    // Elements from one row to the next of what it reads, and of the taps and the result.
+    uint read_width;
+    uint width;
+    float eps;
+};
+
+const uint NOWHERE = 0xffffffff;
+
+// The place that a tap reads for the place `at` of the result.
+uint read_by(uvec2 at, uint tap) {
+    // Those before the first one are past the last one, too.
+    uvec2 from = at * STRIDE + uvec2(tap % SIZE, tap / SIZE) - before;
+    return from.x < sides.x && from.y < sides.y ? from.y * sides.x + from.x : NOWHERE;
+}
+
+// A number of the picture. Products are 16 times smaller than they are.
+float number(uint place, uint channel) {
+    if ((PARTS & 1) != 0) {
+        return Floats(picture).at[place];
+    }
+    uint at = tile_at(place, channel, read_width);
+    return 16.0 * unpackHalf2x16(Words(picture).at[at / 2])[at % 2];
+}
+
+vec4 activated(vec4 values) {
+    return (PARTS & 2) != 0 ? activate(ACTIVATION, values, vec4(1.0), vec4(0.0)) : values;
+}
+
+// Four of the elements of the row of place `at`, from `column` on.
+vec4 patch_of(uvec2 at, uint column) {
+    vec4 values = vec4(0.0);
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        uint channel = (column + k) / (SIZE * SIZE);
+        uint from = read_by(at, (column + k) % (SIZE * SIZE));
+        if (channel < channels && from != NOWHERE) {
+            values[k] = number(from, channel);
+        }
+    }
+    return activated(values);
+}
+
+// Group `i` of four channels of the place `at`.
+vec4 convolved(uvec2 at, uint i) {
+    if (4 * i >= channels) {
+        return vec4(0.0);
+    }
+    vec4 sum = (PARTS & 4) != 0 ? bias.at[i] : vec4(0.0);
+    for (uint tap = 0; tap < SIZE * SIZE; tap++) {
+        uint from = read_by(at, tap);
+        if (from != NOWHERE) {
+            vec4 values = 16.0 * halves4(picture.at[tile_of_four(from, i, read_width)]);
+            sum = fma(taps.at[tap * (width / 4) + i], activated(values), sum);
+        }
+    }
+    return sum;
+}
+
+// Four elements of the row that a line becomes, from `column` on.
+vec4 joined(uint line, uint column) {
+    vec4 values = vec4(0.0);
+    [[unroll]] for (uint k = 0; k < 4; k++) {
+        bool by_channel = (PARTS & 8) != 0;
+        uint side = by_channel ? sides.x : channels;
+        uint first = (column + k) / side;
+        uint second = (column + k) % side;
+        uint place = by_channel ? second : first;
+        uint channel = by_channel ? first : second;
+        if (place < sides.x && channel < channels) {
+            values[k] = number(line * sides.x + place, channel);
+        }
+    }
+    return activated(values);
+}
+
+// The norm of a place. Its channels are whole groups of four.
+void normalize(uint row) {
+    uint count = channels / 4;
+    vec4 sum = vec4(0.0);
+    for (uint i = gl_LocalInvocationIndex; i < count; i += gl_WorkGroupSize.x) {
+        sum += 16.0 * halves4(result.at[tile_of_four(row, i, width)]);
+    }
+    float mean = workgroup_add(sum_of(sum)) / float(channels);
+    vec4 spread = vec4(0.0);
+    for (uint i = gl_LocalInvocationIndex; i < count; i += gl_WorkGroupSize.x) {
+        vec4 value = 16.0 * halves4(result.at[tile_of_four(row, i, width)]) - mean;
+        spread = fma(value, value, spread);
+    }
+    float scale = inversesqrt(workgroup_add(sum_of(spread)) / float(channels) + eps);
+    // Every invocation reads back only what it writes itself.
+    for (uint i = gl_LocalInvocationIndex; i < count; i += gl_WorkGroupSize.x) {
+        uint at = tile_of_four(row, i, width);
+        vec4 value = (16.0 * halves4(result.at[at]) - mean) * scale * taps.at[i];
+        if ((PARTS & 4) != 0) {
+            value += bias.at[i];
+        }
+        // What reads it takes it for a product.
+        result.at[at] = packed4(activated(value) / 16.0);
+    }
+}
+
+void main() {
+    uint line = gl_WorkGroupID.y;
+    if (WORK == NORMED) {
+        normalize(line * sides.x + gl_WorkGroupID.x);
+        return;
+    }
+    // The groups of four elements of a line, one place after another.
+    uint index = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+    uint place = index / (width / 4);
+    uint i = index % (width / 4);
+    if (place >= across) {
+        return;
+    }
+    vec4 values;
+    if (WORK == PATCHES) {
+        values = patch_of(uvec2(place, line), 4 * i);
+    } else if (WORK == CONVOLVED) {
+        values = convolved(uvec2(place, line), i);
+    } else {
+        values = joined(line, 4 * i);
+    }
+    result.at[tile_of_four(line * across + place, i, width)] = packed4(values);
+}

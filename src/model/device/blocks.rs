@@ -9,7 +9,8 @@
 //!   turn by their line and by their column.
 //! - In some blocks a row sees only a window of the image.
 //! - Maps that follow some of the blocks may be steps of the same programs
-//!   (`ends.rs`).
+//!   (`ends.rs`), and so may the convolutions before those of an encoder of sounds
+//!   (`front.rs`).
 //! - The rows of an image come and go in one batch, as many as it has patches.
 //!   The buffers grow with the images. The blocks run a few at a time, so that
 //!   no program keeps a slow device for long.
@@ -24,6 +25,7 @@ use super::cache::{DeviceCache, lock};
 use super::conformer::{ConformerWeights, DeviceConformer, Sines, bind_after};
 use super::ends::{DeviceEnd, EndWeights};
 use super::fresh;
+use super::front::{DeviceFront, FrontWeights};
 use super::load::{Loaded, Loader};
 use super::maps::{Opened, able};
 use super::plan::{BLOCK, budget};
@@ -106,6 +108,36 @@ pub(crate) struct BlockWeights<'a> {
     /// What it has besides where it is a block of a Conformer. Attention and the network
     /// above are then what comes between the other parts.
     pub conformer: Option<ConformerWeights<'a>>,
+}
+
+/// What an encoder has besides its blocks, and those.
+#[derive(Clone, Copy)]
+pub(crate) struct Stages<'a> {
+    /// The convolutions that make rows of a spectrogram.
+    pub front: Option<&'a FrontWeights<'a>>,
+    pub blocks: &'a [BlockWeights<'a>],
+    /// What the rows go through after some of the blocks.
+    pub ends: &'a [EndWeights<'a>],
+}
+
+impl<'a> Stages<'a> {
+    /// Blocks with nothing before or after them.
+    pub fn blocks(blocks: &'a [BlockWeights<'a>]) -> Stages<'a> {
+        Stages {
+            front: None,
+            blocks,
+            ends: &[],
+        }
+    }
+}
+
+/// What the blocks run over.
+#[derive(Clone, Copy)]
+pub(crate) enum Given<'a> {
+    /// Rows.
+    Rows(&'a [f32]),
+    /// The lines of a spectrogram, for the convolutions before the blocks.
+    Lines(&'a [f32]),
 }
 
 /// How the numbers of a head turn by the angles of their row.
@@ -201,13 +233,17 @@ struct Widths {
     made: usize,
     /// Numbers of a row that the other parts of a Conformer's block have at once.
     more: usize,
+    /// Numbers that the convolutions before the blocks have at once, however many rows
+    /// there are.
+    fixed: usize,
 }
 
 impl Widths {
     /// Bytes that the buffers for `count` rows take, reckoned from the widest of them
     /// and from what the ends make of each row, which is there twice.
     fn bytes(&self, count: usize) -> u64 {
-        (4 * count * (10 * self.rows + 3 * self.n_ff + 2 * self.made + self.more)) as u64
+        let row = 10 * self.rows + 3 * self.n_ff + 2 * self.made + self.more;
+        4 * (count * row + self.fixed) as u64
     }
 }
 
@@ -221,6 +257,7 @@ struct Bound {
     layers: Vec<DeviceLayer>,
     ends: Vec<DeviceEnd>,
     sines: Option<Sines>,
+    front: Option<DeviceFront>,
     widths: Widths,
 }
 
@@ -228,7 +265,11 @@ impl Bound {
     fn new(
         file: &Gguf,
         shape: &BlocksShape,
-        (blocks, ends): (&[BlockWeights<'_>], &[EndWeights<'_>]),
+        Stages {
+            front,
+            blocks,
+            ends,
+        }: Stages<'_>,
         (turns, windowed): (&Turns, &[bool]),
     ) -> Bound {
         let mut spec = LayerSpec::plain(shape.heads, shape.kv_heads, shape.head_dim);
@@ -264,17 +305,21 @@ impl Bound {
         let layers: Vec<DeviceLayer> = layers.collect();
         let conformers = layers.iter().filter_map(|layer| layer.conformer.as_deref());
         let more = conformers.map(|conformer| conformer.widths(spec.q_dim(), ROWS).iter().sum());
+        let front = front.map(|front| DeviceFront::bind(&mut loader, front));
+        let (fixed, before) = front.as_ref().map_or((0, 0), DeviceFront::widths);
         let widths = Widths {
+            fixed,
             rows: shape.width,
             n_ff: blocks.iter().map(BlockWeights::n_ff).max().unwrap_or(0),
             made: ends.iter().map(EndWeights::made).sum(),
-            more: more.max().unwrap_or(0) + shape.sines.map_or(0, |sines| sines.width),
+            more: more.max().unwrap_or(0) + shape.sines.map_or(0, |sines| sines.width) + before,
         };
         Bound {
             layers,
             turning: spec.rope_dims,
             ends: ends.iter().map(|end| end.bind(&mut loader)).collect(),
             sines: shape.sines,
+            front,
             widths,
             config,
             loader,
@@ -305,20 +350,20 @@ impl DeviceBlocks {
         if devices.is_empty() {
             return None;
         }
-        let bound = Bound::new(file, shape, (blocks, &[]), (turns, windowed));
+        let bound = Bound::new(file, shape, Stages::blocks(blocks), (turns, windowed));
         Some(devices.iter().any(|info| bound.fits(info, rows, spare)))
     }
 
-    /// Loads the blocks and the ends after some of them onto a device of `choice`
-    /// that has matrix units and room for them, for images of `rows` rows, and for
-    /// `spare` bytes more. `None` where there is none. All ends have to be ones that
-    /// [run](EndWeights::runs) there.
+    /// Loads the `stages` of an encoder onto a device of `choice` that has matrix units
+    /// and room for them, for images of `rows` rows, and for `spare` bytes more. `None`
+    /// where there is none. All of them have to be ones that [run](EndWeights::runs)
+    /// there.
     pub fn open(
         file: &Gguf,
         opened: &mut Opened,
         (choice, spare): &(DeviceChoice, u64),
         shape: &BlocksShape,
-        (blocks, ends): (&[BlockWeights<'_>], &[EndWeights<'_>]),
+        stages: Stages<'_>,
         (turns, windowed): (Turns, Vec<bool>),
         rows: usize,
     ) -> Result<Option<DeviceBlocks>> {
@@ -326,7 +371,7 @@ impl DeviceBlocks {
         if devices.is_empty() {
             return Ok(None);
         }
-        let bound = Bound::new(file, shape, (blocks, ends), (&turns, &windowed));
+        let bound = Bound::new(file, shape, stages, (&turns, &windowed));
         let rows = rows.next_multiple_of(ROWS);
         let fits = |info: &&DeviceInfo| bound.fits(info, rows, *spare);
         // Whether a device has matrix units is known once it is open. An image is
@@ -345,7 +390,8 @@ impl DeviceBlocks {
         let map = file.mapping();
         let (turning, widths) = (bound.turning, bound.widths);
         let parts = (bound.config, bound.loader, bound.layers, bound.ends);
-        let runner = Runner::of_blocks(device, map, parts, bound.sines, (rows, turning))?;
+        let made = (bound.sines, bound.front);
+        let runner = Runner::of_blocks(device, map, parts, made, (rows, turning))?;
         // What was read of the file to copy it is not needed here any more.
         map.forget();
         Ok(Some(DeviceBlocks {
@@ -354,7 +400,7 @@ impl DeviceBlocks {
             turns,
             windowed,
             widths,
-            ends: ends.len(),
+            ends: stages.ends.len(),
             spare: *spare,
             failed: false,
         }))
@@ -401,10 +447,9 @@ impl DeviceBlocks {
         tap: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
     ) -> Result<usize> {
         let blocks = pass.blocks.clone();
-        let Ok(at_once) = self.start(x, pass, None) else {
+        let Ok((count, at_once)) = self.start(Given::Rows(x), pass, None) else {
             return Ok(blocks.start);
         };
-        let count = x.len() / self.runner.config().n_embd;
         // The block that runs next, and the one that `x` is for.
         let (mut first, mut taken) = (blocks.start, blocks.start);
         while first < blocks.end {
@@ -428,31 +473,20 @@ impl DeviceBlocks {
         Ok(taken)
     }
 
-    /// Runs all blocks over `x`, the rows of an image, and returns what each of the
-    /// ends made of them. `order` has all rows in the order in which they stand
-    /// side by side there. The ends read the first `joined` of them.
+    /// Runs all blocks over what an encoder is given, and returns what each of the ends
+    /// made of the rows. `order` has all rows in the order in which they stand side by
+    /// side there. The ends read the first `joined` of them.
     ///
     /// `None` where the device failed, has no room for so many rows, or cannot hold
     /// one of the results. Then the CPU has to begin anew.
     pub fn run_to_ends(
         &mut self,
-        x: &[f32],
+        given: Given<'_>,
         pass: &BlocksPass<'_>,
         (order, joined): (Option<&[usize]>, usize),
         with: (&ThreadPool, &Kernels),
     ) -> Option<Vec<Vec<f32>>> {
-        let at_once = self.start(x, pass, order).ok()?;
-        let count = x.len() / self.runner.config().n_embd;
-        let (mut first, end) = (pass.blocks.start, pass.blocks.end);
-        while first < end {
-            let part = first..(first + at_once).min(end);
-            let ends = (first == pass.blocks.start, part.end == end);
-            first = part.end;
-            if self.runner.run_part((count, joined), part, ends).is_err() {
-                self.failed = true;
-                return None;
-            }
-        }
+        self.run_all(given, pass, (order, joined))?;
         let ends = 0..self.ends;
         let made = ends.map(|number| self.runner.take_end(number, joined, with));
         let made: Option<Vec<Vec<f32>>> = made.collect();
@@ -463,18 +497,52 @@ impl DeviceBlocks {
         made
     }
 
-    /// Makes room for the rows `x` and writes them to the device, in an `order`
-    /// where one is given. Returns how many blocks a program is to run.
+    /// The same for the rows that come out of the last block.
+    pub fn run_through(&mut self, given: Given<'_>, pass: &BlocksPass<'_>) -> Option<Vec<f32>> {
+        let count = self.run_all(given, pass, (None, 0))?;
+        let mut rows = vec![0.0; count * self.width()];
+        self.runner.take_rows(&mut rows);
+        Some(rows)
+    }
+
+    /// Runs all blocks of `pass`, and the ends where they read some of the rows. Returns how
+    /// many rows there are, or `None` where it did not go to the end.
+    fn run_all(
+        &mut self,
+        given: Given<'_>,
+        pass: &BlocksPass<'_>,
+        (order, joined): (Option<&[usize]>, usize),
+    ) -> Option<usize> {
+        let (count, at_once) = self.start(given, pass, order).ok()?;
+        let (mut first, end) = (pass.blocks.start, pass.blocks.end);
+        while first < end {
+            let part = first..(first + at_once).min(end);
+            let ends = (first == pass.blocks.start, part.end == end);
+            first = part.end;
+            if self.runner.run_part((count, joined), part, ends).is_err() {
+                self.failed = true;
+                return None;
+            }
+        }
+        Some(count)
+    }
+
+    /// Makes room for what is given and writes it to the device, rows in an `order` where
+    /// there is one. Returns how many rows it is or becomes, and how many blocks a program
+    /// is to run.
     fn start(
         &mut self,
-        x: &[f32],
+        given: Given<'_>,
         pass: &BlocksPass<'_>,
         order: Option<&[usize]>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
+        let (count, _) = self.runner.counts(given);
+        if count == 0 {
+            return Err(Error::unsupported("this input, on a GPU"));
+        }
         let config = self.runner.config();
         let spec = &config.layers[0];
         let (width, turning) = (config.n_embd, spec.rope_dims);
-        let count = x.len() / width;
         // What a block takes: its maps for every row, and a score and a sum for
         // every two rows and every number of the queries and values.
         let maps = width * (2 * spec.q_dim() + 2 * spec.kv_dim() + 3 * self.widths.n_ff);
@@ -494,8 +562,8 @@ impl DeviceBlocks {
         }
         self.cache.reserve(0, count)?;
         self.runner
-            .write_rows(&self.cache, (x, pass.angles), order, pass.sees)?;
-        Ok(at_once)
+            .write_rows(&self.cache, (given, pass.angles), order, pass.sees)?;
+        Ok((count, at_once))
     }
 }
 

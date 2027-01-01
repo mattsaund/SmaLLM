@@ -110,7 +110,7 @@ impl Vit {
         };
         let order = order.as_ref().map(|(all, _)| &all[..]);
         let with = (projector.pool(), projector.kernels());
-        let made = blocks.run_to_ends(x, &pass, (order, joined), with);
+        let made = blocks.run_to_ends(Given::Rows(x), &pass, (order, joined), with);
         if blocks.has_failed() {
             *card = Card::None;
         }
@@ -288,7 +288,11 @@ impl Vit {
         let ends = self.ends_on_card(ends).unwrap_or_default();
         let (file, device) = (projector.gguf(), projector.device());
         let opened = &mut projector.opened();
-        DeviceBlocks::open(file, opened, device, &shape, (&weights, &ends), how, count)
+        let stages = Stages {
+            ends: &ends,
+            ..Stages::blocks(&weights)
+        };
+        DeviceBlocks::open(file, opened, device, &shape, stages, how, count)
     }
 
     /// The ends as a card takes them. `None` if it cannot run one of them. The norm

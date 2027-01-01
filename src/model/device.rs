@@ -16,6 +16,7 @@
 //! | `device/runner.rs`   | Some layers on one GPU, and how they are run.  |
 //! | `device/blocks.rs`   | The blocks of an encoder of images or sounds.  |
 //! | `device/conformer.rs` | What blocks of a Conformer have besides.      |
+//! | `device/front.rs`    | The convolutions before those of sounds there. |
 //! | `device/ends.rs`     | What follows some blocks of an encoder there.  |
 //! | `device/maps.rs`     | Single maps of an encoder, for large products. |
 //!
@@ -29,6 +30,7 @@ mod blocks;
 mod cache;
 mod conformer;
 mod ends;
+mod front;
 mod latent;
 mod load;
 mod maps;
@@ -52,12 +54,15 @@ use super::rope::RopeTables;
 use super::session::SessionConfig;
 use crate::error::{Error, Result};
 use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
-pub(crate) use blocks::{BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, Scaled, Turns};
+pub(crate) use blocks::{
+    BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, Given, Scaled, Stages, Turns,
+};
 pub use cache::DeviceCache;
 pub(crate) use conformer::{
     ConformerWeights, ConvolutionWeights, DistanceRows, Distances, HalfWeights, Sines,
 };
 pub(crate) use ends::{EndWeights, RowNorm};
+pub(crate) use front::{FrontWeights, Halving};
 pub(crate) use maps::{DeviceMaps, Opened};
 pub use plan::Share;
 use plan::Wanted;
