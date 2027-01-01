@@ -1751,15 +1751,23 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// The client's end of a new connection, and the server's. The client's comes first. A
+    /// thread that waits for a connection would wait forever if that failed, and hide why.
+    fn connected(listener: &TcpListener) -> (TcpStream, TcpStream) {
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // The server would wait for longer than this for what never comes.
+        client.set_read_timeout(Some(READ_TIMEOUT / 3)).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+
     #[test]
     fn a_request_that_is_too_large_is_told_so() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
         let open = Box::new(|_: &str, _: &Hub| Err(String::new()));
-        let hub = Arc::new(Hub::new(Vec::new(), open, 1, Vec::new()));
+        let hub = &Arc::new(Hub::new(Vec::new(), open, 1, Vec::new()));
+        let (mut client, server) = connected(&listener);
         std::thread::scope(|scope| {
-            scope.spawn(|| hub.connection(listener.accept().unwrap().0));
-            let mut client = TcpStream::connect(address).unwrap();
+            scope.spawn(move || hub.connection(server));
             let length = http::MAX_BODY + 1;
             let head = format!("POST /v1/completions HTTP/1.1\r\ncontent-length: {length}\r\n\r\n");
             client.write_all(head.as_bytes()).unwrap();
@@ -1777,16 +1785,13 @@ mod tests {
     #[test]
     fn nothing_is_read_from_those_who_have_no_key() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
         let open = Box::new(|_: &str, _: &Hub| Err(String::new()));
         let names = vec![("a".to_string(), "a".to_string())];
-        let hub = Arc::new(Hub::new(names, open, 1, vec!["key".to_string()]));
+        let hub = &Arc::new(Hub::new(names, open, 1, vec!["key".to_string()]));
         let send = |head: &str| {
+            let (mut client, server) = connected(&listener);
             std::thread::scope(|scope| {
-                scope.spawn(|| hub.connection(listener.accept().unwrap().0));
-                let mut client = TcpStream::connect(address).unwrap();
-                // The server would wait for longer than this for what never comes.
-                client.set_read_timeout(Some(READ_TIMEOUT / 3)).unwrap();
+                scope.spawn(move || hub.connection(server));
                 write!(client, "{head}\r\n").unwrap();
                 let mut response = String::new();
                 client.read_to_string(&mut response).unwrap();
@@ -1830,16 +1835,15 @@ mod tests {
     #[test]
     fn a_file_comes_in_on_a_connection() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
         let folder = testing::folder("connection", &[]);
         let open = Box::new(|_: &str, _: &Hub| Err(String::new()));
         let keys = vec!["key".to_string()];
-        let hub = Arc::new(Hub::of_folder(folder.clone(), open, 1, keys, false));
+        let hub = &Arc::new(Hub::of_folder(folder.clone(), open, 1, keys, false));
         let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         let send = |headers: &str, body: &str| {
+            let (mut client, server) = connected(&listener);
             std::thread::scope(|scope| {
-                scope.spawn(|| hub.connection(listener.accept().unwrap().0));
-                let mut client = TcpStream::connect(address).unwrap();
+                scope.spawn(move || hub.connection(server));
                 let line = format!("POST /api/blobs/sha256:{hash} HTTP/1.1");
                 write!(client, "{line}\r\n{headers}\r\n{body}").unwrap();
                 let mut response = String::new();
