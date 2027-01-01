@@ -42,6 +42,8 @@ pub struct Answer<'a, W> {
     sent: SentCalls,
     /// What the client wants to find in the response, whatever it means.
     metadata: Option<Json>,
+    /// Whether someone began to speak, which ends it.
+    interrupted: bool,
 }
 
 /// An item of a conversation as the API shows it. `members` are those of its
@@ -119,6 +121,7 @@ impl<'a, W: Write> Answer<'a, W> {
             calls: Vec::new(),
             sent: SentCalls::default(),
             metadata: metadata.cloned(),
+            interrupted: false,
         };
         let response = answer.response("in_progress", Json::Null, false, None);
         out.send("response.created", [("response", response)]);
@@ -287,6 +290,11 @@ impl<'a, W: Write> Answer<'a, W> {
         object(members.into_iter().chain(metadata).chain(usage))
     }
 
+    /// Notes that the response ends because someone began to speak.
+    pub fn interrupt(&mut self) {
+        self.interrupted = true;
+    }
+
     /// Ends the response, for the reason `finish`. It took `usage`.
     pub fn end(&mut self, finish: Finish, usage: Usage) {
         // A client looks for a message in every answer, even in an empty one.
@@ -299,6 +307,10 @@ impl<'a, W: Write> Answer<'a, W> {
         // llama.cpp calls one that ran into its limit completed. OpenAI's
         // API has a status for that, which is in the details here.
         let (status, details) = match finish {
+            Finish::Canceled if self.interrupted => (
+                "cancelled",
+                [("type", "cancelled"), ("reason", "turn_detected")],
+            ),
             Finish::Canceled => (
                 "cancelled",
                 [("type", "cancelled"), ("reason", "client_cancelled")],
@@ -378,10 +390,15 @@ impl<'a, W: Write> Answer<'a, W> {
         self.out.send("response.done", [("response", response)]);
     }
 
+    /// The name of its message, if it has one.
+    pub fn message_item(&self) -> Option<&str> {
+        (!self.parts.is_empty()).then_some(&self.item[..])
+    }
+
     /// The name of its last item, if it has any.
     pub fn last_item(&self) -> Option<&str> {
-        let message = (!self.parts.is_empty()).then_some(&self.item[..]);
-        self.calls.last().map(|(item, _)| &item[..]).or(message)
+        let call = self.calls.last().map(|(item, _)| &item[..]);
+        call.or(self.message_item())
     }
 }
 

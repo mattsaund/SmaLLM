@@ -179,7 +179,7 @@ impl Mail {
     }
 
     /// Adds an event of `size` bytes, once there is room for it.
-    fn take_in(&self, name: Option<String>, event: Event, size: usize) {
+    pub(super) fn take_in(&self, name: Option<String>, event: Event, size: usize) {
         let mut waiting = self.lock();
         while waiting.held > MOST_WAITING && !self.is_over() {
             waiting = self.wait(waiting);
@@ -222,8 +222,9 @@ impl Mail {
     }
 
     /// Adds to `samples` the sound that waits already, up to the next event of
-    /// another kind.
-    pub fn add_sound(&self, samples: &mut Vec<f32>) {
+    /// another kind. Returns the number of the last event it was in, if any.
+    pub fn add_sound(&self, samples: &mut Vec<f32>) -> Option<u64> {
+        let mut last = None;
         let mut waiting = self.lock();
         let is_sound = |(letter, _): &mut (Letter, usize)| matches!(letter.event, Event::Sound(_));
         while waiting.letters.front_mut().is_some_and(is_sound) {
@@ -231,12 +232,16 @@ impl Mail {
                 break;
             };
             waiting.held -= size;
+            last = Some(letter.number);
             if let Event::Sound(more) = letter.event {
                 samples.extend(more);
             }
         }
         drop(waiting);
-        self.changed.notify_all();
+        if last.is_some() {
+            self.changed.notify_all();
+        }
+        last
     }
 
     /// Ends the session: no event is answered any more. Waits a moment for the

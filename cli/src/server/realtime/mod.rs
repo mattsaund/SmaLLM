@@ -5,14 +5,17 @@
 //! WebSocket. The client sends sound as it is recorded, says when a turn is
 //! over (`input_audio_buffer.commit`) and asks for an answer
 //! (`response.create`), which comes back as it is made: text, or speech and its
-//! text from a model that answers aloud. With `?intent=transcription` each
-//! sound is written down instead, and by a model that learned it while the
-//! sound still comes.
+//! text from a model that answers aloud. A client that wants it
+//! (`turn_detection`) only sends its sound: the server finds out when someone
+//! speaks and when they are done. With `?intent=transcription` each sound is
+//! written down instead, and by a model that learned it while the sound still
+//! comes.
 //!
 //! | File          | What is in it                                        |
 //! |---------------|------------------------------------------------------|
 //! | `events.rs`   | Events both ways, and those that wait for an answer. |
 //! | `settings.rs` | What `session.update` changes.                       |
+//! | `intake.rs`   | The sound that comes in, and the turns in it.        |
 //! | `talk.rs`     | The conversation, or the writing down of sounds.     |
 //! | `answer.rs`   | The events of a response.                            |
 //! | `duplex.rs`   | A model that speaks while it listens.                |
@@ -21,12 +24,14 @@
 //! Two threads serve a connection. One reads the client's events, so that a
 //! `response.cancel` counts at once, and the other answers them in order.
 //!
-//! What the API has and this does not: the server does not find out by itself
-//! when a turn is over (`turn_detection`), and WebRTC is no way to connect.
+//! What the API has and this does not: a turn is over after a silence, and
+//! never by what was said (`semantic_vad`), nobody is asked whether they are
+//! still there (`idle_timeout_ms`), and WebRTC is no way to connect.
 
 mod answer;
 mod duplex;
 mod events;
+mod intake;
 mod live;
 mod settings;
 mod talk;
@@ -256,6 +261,92 @@ mod tests {
         let done = line.until("response.done").pop().unwrap();
         assert_eq!(text(&done, "response.status"), "cancelled");
         assert_eq!(text(&done, "response.output.0.status"), "cancelled");
+    }
+
+    #[test]
+    fn the_server_finds_the_turns_of_a_conversation() {
+        let Some((server, question)) = omni("What is the capital of Germany?") else {
+            return;
+        };
+        let line = &mut Line::open(listen(server, None), "/v1/realtime", &[]);
+        line.until("session.created");
+        let session = r#""session":{"output_modalities":["audio"],"max_output_tokens":80,
+            "audio":{"input":{"format":{"type":"audio/pcm","rate":24000},
+                              "turn_detection":{"type":"server_vad"}}}}"#;
+        line.send("session.update", session);
+        line.until("session.updated");
+
+        // The client sends nothing but its sound.
+        let pause = vec![0.0; 24_000];
+        let ask = |line: &mut Line| {
+            for sound in [&pause, &question, &pause] {
+                append(line, sound);
+            }
+        };
+        ask(line);
+        let events = line.until("response.done");
+        let turn = [
+            "input_audio_buffer.speech_started",
+            "input_audio_buffer.speech_stopped",
+            "input_audio_buffer.committed",
+            "conversation.item.added",
+            "conversation.item.done",
+            "response.created",
+        ];
+        assert_eq!(kinds(&events)[..6], turn);
+        let item = text(&events[0], "item_id");
+        let is_it = |event: &Json| text(event, "item_id") == item;
+        assert!(events[1..3].iter().all(is_it));
+        let start: usize = text(&events[0], "audio_start_ms").parse().unwrap();
+        assert!((600..1_000).contains(&start), "{start}");
+        let transcript = |events: &[Json]| {
+            let done = events.last().unwrap();
+            assert_eq!(text(done, "response.status"), "completed");
+            text(done, "response.output.0.content.0.transcript")
+        };
+        let answer = transcript(&events);
+        assert!(answer.contains("Berlin"), "{answer}");
+
+        // Someone who speaks up ends an answer, and gets one of their own.
+        say(line, "Tell me a long story about the sea.");
+        let long = r#""response":{"max_output_tokens":1000}"#;
+        line.send("response.create", long);
+        // By the fourth piece half a second of it was said.
+        for _ in 0..4 {
+            line.until("response.output_audio.delta");
+        }
+        ask(line);
+        let events = line.until("response.done");
+        assert!(kinds(&events).contains(&turn[0].to_string()));
+        let done = events.last().unwrap();
+        assert_eq!(text(done, "response.status"), "cancelled");
+        let reason = text(done, "response.status_details.reason");
+        assert_eq!(reason, "turn_detected");
+        let story = text(done, "response.output.0.id");
+        let events = line.until("response.done");
+        assert_eq!(kinds(&events)[..5], turn[1..]);
+        let answer = transcript(&events);
+        assert!(answer.contains("Berlin"), "{answer}");
+
+        // The client says how much of the story was heard.
+        let mut cut = |end: &str, answer: &str| {
+            let members = format!(r#""item_id":"{story}","content_index":0,"audio_end_ms":{end}"#);
+            line.send("conversation.item.truncate", &members);
+            line.until(answer).pop().unwrap()
+        };
+        let whole = cut("600000", "error");
+        assert!(text(&whole, "error.message").contains("after the end of the audio"));
+        for end in ["400", "0"] {
+            let shown = cut(end, "conversation.item.truncated");
+            assert_eq!(text(&shown, "item_id"), story);
+            assert_eq!(text(&shown, "audio_end_ms"), end);
+        }
+        let gone = cut("0", "error");
+        assert!(text(&gone, "error.message").contains("no spoken answer"));
+        say(line, "What is the capital of France?");
+        line.send("response.create", "");
+        let answer = transcript(&line.until("response.done"));
+        assert!(answer.contains("Paris"), "{answer}");
     }
 
     #[test]

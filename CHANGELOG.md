@@ -35,6 +35,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   the oldest messages go when the context is full, and `logprobs` asks how likely each
   token was. `/api/embed` cuts texts that are too long for the model, where it refused
   them, and `/api/show` has all that a model's file says.
+- **The server finds the turns of a spoken conversation** at `/v1/realtime`, for clients
+  that send `turn_detection` (`server_vad`) as in OpenAI's API. They only send their
+  sound. The server tells when someone begins and stops to speak, answers after half a
+  second of silence, and ends its answer when someone speaks up. With
+  `conversation.item.truncate` a client says how much of an answer was heard.
 - **`/health` needs no API key**, as in llama.cpp, so a watcher does not have to know one.
   `HEAD` requests are answered, as `wget --spider` sends them. A request without the key is
   refused before its body is read. Before, it could take 32 MB of memory first.

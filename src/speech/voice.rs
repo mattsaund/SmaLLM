@@ -15,6 +15,7 @@
 //! family refuses what it cannot change.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::chatterbox::Chatterbox;
 use super::drama3::Drama3;
@@ -24,7 +25,7 @@ use super::lfm3::Lfm3;
 use super::music3::Music3;
 use super::pocket::Pocket;
 use super::qwen3tts::Qwen3Tts;
-use super::reply::{Form, Reply};
+use super::reply::{self, Form, Reply};
 use super::reverb::Reverb;
 use super::soprano::Soprano;
 use super::tinyvoca::TinyVoca;
@@ -35,8 +36,8 @@ use super::{Options, Progress, Reporter, Spoken};
 use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::generate::{self, Piece};
-use crate::media::Projector;
 use crate::media::synth::Synth;
+use crate::media::{Attachment, Projector};
 use crate::model::{Model, Prompt, Session};
 
 /// The most steps that a synthesizer may take, as in llama.cpp. VoxCPM2's
@@ -429,6 +430,15 @@ impl Voice {
         };
         let orator = orator.ok_or_else(|| self.refuse("answers in a conversation"))?;
         orator.answer(session, prompt, options, &mut on_piece)
+    }
+
+    /// What of an answer was heard, if only the first `time` of its speech was:
+    /// `said` ([`Reply::said`]) without what comes later. That is how an answer
+    /// goes on in the conversation when someone stopped it, since most of it is
+    /// made long before it is heard. `None` if its speech is not as long.
+    pub fn heard(&self, said: &Attachment, time: Duration) -> Option<Attachment> {
+        let frames = time.as_secs_f64() / self.seconds_per_token();
+        reply::first_frames(said, (frames - 1e-6).ceil() as usize)
     }
 
     /// Speaks `text` without a session, for a voice that needs none. `listen`

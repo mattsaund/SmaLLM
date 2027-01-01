@@ -159,8 +159,10 @@ The leads in speed, memory and size have to hold. These come first:
 - [ ] The sound of a conversation read while it still comes in, as llama.cpp's server reads it. The encoder and the
       model start after the commit here, so the first word of an answer to a long question comes later. That counts
       most on boards.
-- [ ] Turn detection in realtime sessions (`server_vad`): the server notices that someone stopped speaking, and answers.
-      llama.cpp's server does not, but many clients of OpenAI's count on it.
+- [x] Turn detection in realtime sessions (`server_vad`): the server notices that someone stopped speaking, and answers.
+      llama.cpp's server does not, but many clients of OpenAI's count on it. Someone who speaks up ends an answer.
+- [ ] A turn that is over by what was said and not by a silence alone (`semantic_vad`), which needs a small model. A
+      silence of a length that goes with `eagerness` stands in for it.
 - [x] Fish S2 Pro's and Drama 3's other way to clone a voice, which also reads what is said in the recording:
       `--voice-text`.
 - [x] The same for Qwen3-TTS, with the `mmproj` files that have the encoder of its codes.

@@ -398,17 +398,36 @@ context is full.
 Hibiki and Moshi speak while they listen: the first sound opens a response, and
 every 80 ms heard brings 80 ms of speech until `response.cancel`.
 
+A client can leave the turns to the server, and only send its sound:
+
+```json
+{"type": "session.update", "session": {
+  "audio": {"input": {"turn_detection": {"type": "server_vad"}}}}}
+```
+
+The server tells when someone begins to speak and when they are done
+(`input_audio_buffer.speech_started` and `speech_stopped`), and answers after half
+a second of silence. Someone who speaks up ends the answer. The client stops
+playing it then, and says with `conversation.item.truncate` how much was heard, so
+that the conversation goes on from there. `threshold`, `silence_duration_ms`,
+`prefix_padding_ms`, `create_response` and `interrupt_response` are those of
+OpenAI's API. `semantic_vad` goes by silence here too: 0.5, 0.8 or 1.5 seconds for
+a high, medium or low `eagerness`. The server listens for a voice that stands out
+from the noise of the room. It does not notice a whisper, and the voices of a
+television count as speech. A client that hears its own loudspeaker should set
+`interrupt_response` to false.
+
 With `?intent=transcription` every sound is written down instead. Voxtral
 Realtime and LFM3-Audio do that while it comes in, with
 `conversation.item.input_audio_transcription.delta` events. A commit completes a
 part of the transcript, and one with `"final": true` ends the session. Other
-models write a sound down after its commit. A session with Voxtral Realtime or
-Cohere Transcribe is of this kind without being asked.
+models write a sound down after its commit. With `turn_detection` the end of a turn
+is a commit. A session with Voxtral Realtime or Cohere Transcribe is of this kind
+without being asked.
 
-Sound comes in at 16 kHz unless the client says otherwise. The server does not
-find out by itself when someone stops speaking (`turn_detection`), so the client
-has to. A page of another site may only connect to a server with an API key,
-which a browser sends as the protocol `openai-insecure-api-key.` and the key.
+Sound comes in at 16 kHz unless the client says otherwise. A page of another site
+may only connect to a server with an API key, which a browser sends as the
+protocol `openai-insecure-api-key.` and the key.
 
 **Seeing.** A model that sees does it through its encoder of images, an
 `mmproj` file too, which `smallm pull` fetches with the model and which is

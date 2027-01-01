@@ -134,6 +134,9 @@ impl<'a, W: Write> Duplex<'a, W> {
         if settings.rate != self.settings.rate && self.open.is_some() {
             return Err("the rate of the sound cannot change in the middle of it".to_string());
         }
+        if settings.detection.is_some() {
+            return Err("the model answers while it listens, there are no turns".to_string());
+        }
         // It writes and speaks, whatever is asked for.
         settings.output = Output::Both;
         self.settings = settings;

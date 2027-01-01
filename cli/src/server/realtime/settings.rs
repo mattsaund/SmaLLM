@@ -1,6 +1,9 @@
 //! What a realtime session is set to: what `session.update` changes, and what
 //! the client is shown of it.
 
+use std::time::Duration;
+
+use smallm::audio::vad::Rules;
 use smallm::chat::Message;
 use smallm::grammar::Grammar;
 use smallm::json::Json;
@@ -79,6 +82,119 @@ impl Output {
     }
 }
 
+/// The longest time that turns may be set to wait, in milliseconds.
+const LONGEST: usize = 10_000;
+
+/// How the server finds out that someone's turn is over (`turn_detection`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Detection {
+    pub rules: Rules,
+    /// How much of the sound before the first word belongs to a turn.
+    pub padding: Duration,
+    /// Whether each turn is answered.
+    pub answers: bool,
+    /// Whether an answer ends when someone begins to speak.
+    pub interrupts: bool,
+    /// The name of how soon a turn is over, for `semantic_vad`. OpenAI has a
+    /// model that looks at what was said for that. Here it is a time.
+    eagerness: Option<&'static str>,
+}
+
+/// The names of how soon a turn may be over, each with the silence that ends
+/// it, in milliseconds.
+const EAGERNESS: [(&str, u64); 4] = [("auto", 800), ("low", 1500), ("medium", 800), ("high", 500)];
+
+impl Detection {
+    fn read(json: &Json) -> Result<Option<Detection>, String> {
+        let kind = match json {
+            Json::Null => return Ok(None),
+            json => json.get("type").and_then(Json::as_str),
+        };
+        let given = |name: &str| json.get(name).filter(|&value| *value != Json::Null);
+        let flag = |name: &str| match given(name) {
+            None => Ok(true),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("{name} must be true or false")),
+        };
+        let time = |name: &str, default: u64| match given(name) {
+            None => Ok(Duration::from_millis(default)),
+            Some(value) => value
+                .as_usize()
+                .filter(|&time| time <= LONGEST)
+                .map(|time| Duration::from_millis(time as u64))
+                .ok_or_else(|| format!("{name} must be between 0 and {LONGEST}")),
+        };
+        let mut found = Detection {
+            rules: Rules::default(),
+            padding: time("prefix_padding_ms", 300)?,
+            answers: flag("create_response")?,
+            interrupts: flag("interrupt_response")?,
+            eagerness: None,
+        };
+        match kind {
+            Some("server_vad") => {
+                if given("idle_timeout_ms").is_some() {
+                    return Err("idle_timeout_ms is not supported".to_string());
+                }
+                if let Some(threshold) = given("threshold") {
+                    let threshold = threshold.as_f64().filter(|t| (0.0..=1.0).contains(t));
+                    let message = "threshold must be between 0 and 1";
+                    found.rules.threshold = threshold.ok_or(message)? as f32;
+                }
+                found.rules.silence = time("silence_duration_ms", 500)?;
+            }
+            Some("semantic_vad") => {
+                let name = match given("eagerness") {
+                    None => "auto",
+                    Some(name) => name.as_str().unwrap_or_default(),
+                };
+                let known = EAGERNESS.iter().find(|(known, _)| *known == name);
+                let message = "eagerness must be \"low\", \"medium\", \"high\" or \"auto\"";
+                let (name, silence) = known.ok_or(message)?;
+                found.eagerness = Some(name);
+                found.rules.silence = Duration::from_millis(*silence);
+            }
+            _ => {
+                let message =
+                    "its type must be \"server_vad\" or \"semantic_vad\", or all of it null";
+                return Err(message.to_string());
+            }
+        }
+        Ok(Some(found))
+    }
+
+    /// The detection as the client is shown it. In a session that only writes
+    /// down nothing is answered.
+    fn to_json(self, purpose: Purpose) -> Json {
+        let time = |time: Duration| Json::Number(time.as_millis() as f64);
+        let mut members = match self.eagerness {
+            Some(name) => vec![
+                ("type", Json::string("semantic_vad")),
+                ("eagerness", Json::string(name)),
+            ],
+            None => {
+                // As the client wrote it, and not as 32 bits hold it.
+                let threshold = (f64::from(self.rules.threshold) * 1e6).round() / 1e6;
+                vec![
+                    ("type", Json::string("server_vad")),
+                    ("threshold", Json::Number(threshold)),
+                    ("prefix_padding_ms", time(self.padding)),
+                    ("silence_duration_ms", time(self.rules.silence)),
+                    ("idle_timeout_ms", Json::Null),
+                ]
+            }
+        };
+        if purpose == Purpose::Talk {
+            members.extend([
+                ("create_response", Json::Bool(self.answers)),
+                ("interrupt_response", Json::Bool(self.interrupts)),
+            ]);
+        }
+        object(members)
+    }
+}
+
 /// What a session is set to.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -92,6 +208,8 @@ pub struct Settings {
     tool_choice: Json,
     /// The samples a second of the sound that comes in.
     pub rate: u32,
+    /// Who finds out when a turn is over: the server, or `None` for the client.
+    pub detection: Option<Detection>,
     /// The language that the model is to answer in.
     pub language: Option<String>,
     /// The language of the sounds to write down, and what to know about them.
@@ -109,6 +227,7 @@ impl Settings {
             tools: Vec::new(),
             tool_choice: Json::string("auto"),
             rate,
+            detection: None,
             language: None,
             spoken: String::new(),
             hint: String::new(),
@@ -205,6 +324,10 @@ impl Settings {
                 self.rate = rate.ok_or(message)? as u32;
             }
         }
+        if let Some(detection) = input.get("turn_detection") {
+            let detection = Detection::read(detection);
+            self.detection = detection.map_err(|error| format!("turn_detection: {error}"))?;
+        }
         if let Some(wanted) = input.get("transcription") {
             let text = |name: &str| wanted.get(name).and_then(Json::as_str);
             if let Some(language) = text("language") {
@@ -228,9 +351,10 @@ impl Settings {
             "" => Json::Null,
             text => Json::string(text),
         };
+        let detection = self.detection.map(|found| found.to_json(self.purpose));
         let mut input = vec![
             ("format", format(self.rate)),
-            ("turn_detection", Json::Null),
+            ("turn_detection", detection.unwrap_or(Json::Null)),
         ];
         let id = ("id", Json::string(id));
         if self.purpose == Purpose::Dictation {
@@ -388,6 +512,95 @@ mod tests {
         settings.update(&other, false).unwrap();
         let shown = settings.to_json("sess_1", "model", None).to_text();
         assert!(shown.contains("realtime.transcription_session"), "{shown}");
+    }
+
+    #[test]
+    fn turns_are_detected_as_the_client_says() {
+        let mut settings = Settings::new(Purpose::Talk, 16_000);
+        let mut set = |detection: &str| {
+            let change = format!(r#"{{"audio": {{"input": {{"turn_detection": {detection}}}}}}}"#);
+            update(&mut settings, &change)?;
+            let shown = settings.to_json("sess_1", "model", None);
+            let path = ["audio", "input", "turn_detection"];
+            let shown = path.iter().try_fold(&shown, |json, name| json.get(name));
+            Ok::<_, String>((settings.detection, shown.unwrap().to_text()))
+        };
+        // OpenAI's defaults.
+        let (detection, shown) = set(r#"{"type": "server_vad"}"#).unwrap();
+        let detection = detection.unwrap();
+        assert_eq!(detection.rules, Rules::default());
+        assert_eq!(detection.padding, Duration::from_millis(300));
+        assert!(detection.answers && detection.interrupts);
+        let expected = r#"{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":500,"idle_timeout_ms":null,"create_response":true,"interrupt_response":true}"#;
+        assert_eq!(shown, expected);
+
+        let own = r#"{"type": "server_vad", "threshold": 0.7, "prefix_padding_ms": 0,
+            "silence_duration_ms": 200, "create_response": false, "idle_timeout_ms": null}"#;
+        let (detection, shown) = set(own).unwrap();
+        let detection = detection.unwrap();
+        assert_eq!(detection.rules.silence, Duration::from_millis(200));
+        assert_eq!(
+            (detection.padding, detection.answers),
+            (Duration::ZERO, false)
+        );
+        assert!(
+            shown.contains(r#""threshold":0.7,"prefix_padding_ms":0,"#),
+            "{shown}"
+        );
+
+        let (detection, shown) = set(r#"{"type": "semantic_vad", "eagerness": "low"}"#).unwrap();
+        assert_eq!(
+            detection.unwrap().rules.silence,
+            Duration::from_millis(1500)
+        );
+        let expected = r#"{"type":"semantic_vad","eagerness":"low","create_response":true,"interrupt_response":true}"#;
+        assert_eq!(shown, expected);
+
+        for (detection, message) in [
+            (r#"{}"#, "its type must be"),
+            (r#"true"#, "its type must be"),
+            (r#"{"type": "client_vad"}"#, "its type must be"),
+            (
+                r#"{"type": "server_vad", "threshold": 2}"#,
+                "between 0 and 1",
+            ),
+            (
+                r#"{"type": "server_vad", "silence_duration_ms": -1}"#,
+                "silence_duration_ms must be between 0 and 10000",
+            ),
+            (
+                r#"{"type": "server_vad", "prefix_padding_ms": 60000}"#,
+                "prefix_padding_ms must be between",
+            ),
+            (
+                r#"{"type": "server_vad", "create_response": 1}"#,
+                "create_response must be true or false",
+            ),
+            (
+                r#"{"type": "server_vad", "idle_timeout_ms": 6000}"#,
+                "not supported",
+            ),
+            (
+                r#"{"type": "semantic_vad", "eagerness": "much"}"#,
+                "eagerness",
+            ),
+        ] {
+            let error = set(detection).unwrap_err();
+            assert!(error.starts_with("turn_detection: "), "{error}");
+            assert!(error.contains(message), "{error}");
+        }
+        // None of these changed anything.
+        assert_eq!(set("null").unwrap(), (None, "null".to_string()));
+        set(r#"{"type": "server_vad"}"#).unwrap();
+
+        // Nothing is answered where sounds are only written down.
+        let change = r#"{"type": "transcription"}"#;
+        update(&mut settings, change).unwrap();
+        let shown = settings.to_json("sess_1", "model", None).to_text();
+        assert!(
+            shown.contains("server_vad") && !shown.contains("create_response"),
+            "{shown}"
+        );
     }
 
     #[test]

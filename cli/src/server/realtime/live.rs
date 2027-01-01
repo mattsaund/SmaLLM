@@ -6,19 +6,23 @@
 //! second. Cohere Transcribe's comes with a commit, or after 35 seconds without
 //! one. A commit completes an item of the transcript: the model writes what it
 //! still holds back, as if silence followed. One with `"final": true` is the
-//! last, and ends the session. The model goes on from what it heard, so the
-//! session keeps a context of the server's from its first sound to its end.
+//! last, and ends the session. With turn detection the end of a turn is a
+//! commit. The model hears the silence between turns too. It goes on from what
+//! it heard, so the session keeps a context of the server's from its first
+//! sound to its end.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
 
 use smallm::audio::resample::Resampler;
+use smallm::audio::vad::Turn;
 use smallm::json::Json;
 use smallm::media::{Projector, Scribe, Until};
 
 use super::super::api::Server;
 use super::super::pool::{Pool, Taken};
 use super::events::{Event, Fault, Mail, Outbox};
+use super::intake::Ear;
 use super::settings::{Purpose, Settings};
 use crate::commands::sound::{Transcript, language_code};
 
@@ -31,6 +35,8 @@ pub struct Live<'a, W> {
     out: &'a Outbox<'a, W>,
     id: String,
     settings: Settings,
+    /// What listens for turns.
+    ear: Ear,
     /// What writes, from the first sound on.
     desk: Option<Desk<'a>>,
     item: Item,
@@ -104,6 +110,7 @@ impl<'a, W: Write> Live<'a, W> {
             out,
             id: out.id("sess"),
             settings: Settings::new(Purpose::Dictation, Scribe::RATE),
+            ear: Ear::new(Scribe::RATE),
             desk: None,
             item: Item::new(out.id("item"), None),
             over: false,
@@ -145,11 +152,13 @@ impl<'a, W: Write> Live<'a, W> {
         let result = match kind {
             "session.update" | "transcription_session.update" => self.update(body),
             "input_audio_buffer.commit" => {
+                self.ear.forget();
                 let last = body.get("final").and_then(Json::as_bool);
                 self.commit(last.unwrap_or(false))
             }
             // What was heard is written down already.
             "input_audio_buffer.clear" => {
+                self.ear.forget();
                 self.out.send("input_audio_buffer.cleared", []);
                 Ok(())
             }
@@ -158,14 +167,14 @@ impl<'a, W: Write> Live<'a, W> {
         result.map_err(|fault| Fault::new(fault.kind, format!("{kind}: {}", fault.message)))
     }
 
-    /// Takes new settings, of which only the rate of the sound counts, and the
-    /// language for a model that can be told. The others find it out by
-    /// themselves. None was told of names that come up.
+    /// Takes new settings, of which only the sound counts, its rate and its
+    /// turns, and the language for a model that can be told. The others find it
+    /// out by themselves. None was told of names that come up.
     fn update(&mut self, body: &Json) -> Result<(), Fault> {
         let change = body.get("session").ok_or("session must be an object")?;
         let mut settings = self.settings.clone();
         settings.update(change, false)?;
-        let (rate, spoken) = (settings.rate, settings.spoken);
+        let (rate, spoken) = (settings.rate, settings.spoken.clone());
         if spoken != self.settings.spoken {
             // A scribe that is not at work yet is told when it begins.
             let mut idle;
@@ -180,6 +189,8 @@ impl<'a, W: Write> Live<'a, W> {
                 self.settings.spoken = spoken;
             }
         }
+        self.ear.set(&settings);
+        self.settings.detection = settings.detection;
         if rate != self.settings.rate {
             self.settings.rate = rate;
             if let Some(desk) = &mut self.desk {
@@ -194,10 +205,31 @@ impl<'a, W: Write> Live<'a, W> {
 
     /// Has the model hear `samples`, and with them all the sound that came
     /// while it was busy. A model that lags behind catches up that way, since
-    /// it hears much at once in less time than a little after another.
+    /// it hears much at once in less time than a little after another. The item
+    /// is complete where a turn ends.
     fn listen(&mut self, mut samples: Vec<f32>) -> Result<(), Fault> {
         self.mail.add_sound(&mut samples);
-        self.item.begun |= !samples.is_empty();
+        let (first, mut passed) = (self.ear.heard(), 0);
+        for turn in self.ear.hear(&samples) {
+            if let Turn::Ended(at) = turn {
+                let end = at.saturating_sub(first).clamp(passed, samples.len());
+                self.pass_on(&samples[passed..end])?;
+                passed = end;
+            }
+            self.ear.tell(self.out, turn, &self.item.name);
+            if let Turn::Ended(_) = turn {
+                self.commit(false)?;
+            }
+        }
+        self.pass_on(&samples[passed..])
+    }
+
+    /// Has the model hear `samples`.
+    fn pass_on(&mut self, samples: &[f32]) -> Result<(), Fault> {
+        if samples.is_empty() || self.over {
+            return Ok(());
+        }
+        self.item.begun = true;
         let desk = match &mut self.desk {
             Some(desk) => desk,
             none => {
@@ -214,7 +246,7 @@ impl<'a, W: Write> Live<'a, W> {
                 })
             }
         };
-        let heard = desk.ear.push(&samples);
+        let heard = desk.ear.push(samples);
         self.write(&heard, Until::More)
     }
 
@@ -394,6 +426,43 @@ mod tests {
             }
             // That was the end.
             assert!(line.next().is_none());
+        }
+    }
+
+    #[test]
+    fn a_turn_completes_an_item() {
+        let mut speech = wav::read(SPEECH).unwrap().samples;
+        speech.resize(6 * 16_000, 0.0);
+        let detection = r#""session":{"audio":{"input":{"turn_detection":{"type":"server_vad"}}}}"#;
+        for (model, is_real) in REAL
+            .map(|model| (model, true))
+            .into_iter()
+            .chain(TINY.map(|model| (model, false)))
+        {
+            let Some(server) = listener(model, 1024) else {
+                continue;
+            };
+            let line = &mut Line::open(listen(server, None), model[2], &[]);
+            line.until("session.created");
+            line.send("session.update", detection);
+            line.until("session.updated");
+            append(line, &speech);
+            let mut items = Vec::new();
+            for words in ["fellow americans", "ask not"] {
+                let events = line.until(COMPLETED);
+                let item = text(events.last().unwrap(), "item_id");
+                // All of them are about the same item.
+                assert!(events.iter().all(|event| text(event, "item_id") == item));
+                let found =
+                    |kind: &str| events.iter().position(|event| text(event, "type") == kind);
+                let found = ["speech_started", "speech_stopped", "committed"]
+                    .map(|kind| found(&format!("input_audio_buffer.{kind}")).unwrap());
+                assert!(found.is_sorted(), "{found:?}");
+                let written = transcript(&events).to_lowercase();
+                assert!(!is_real || written.contains(words), "{written}");
+                items.push(item);
+            }
+            assert_ne!(items[0], items[1]);
         }
     }
 

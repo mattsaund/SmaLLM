@@ -6,14 +6,20 @@
 //! for as long as it is written. So a client that says nothing holds none, and
 //! one that goes on finds what the model has read of it, unless another took
 //! the context meanwhile.
+//!
+//! With turn detection ([`Intake`]) the end of a turn does what a commit and
+//! `response.create` do otherwise. While an answer is written, the sound that
+//! comes in is listened to after every token, so that the answer ends when
+//! someone speaks up. The client says how much of it was heard by then.
 
 use std::io::Write;
+use std::time::Duration;
 
 use smallm::audio::wav::{self, Sound};
 use smallm::chat::{Format, Message, Role, ToolCall};
 use smallm::generate::{self, Overflow};
 use smallm::json::Json;
-use smallm::media::{Attachment, File, Kind as MediaKind, Piece};
+use smallm::media::{Attachment, File, Kind as MediaKind, Piece, Projector};
 use smallm::model::Prompt;
 use smallm::request::{Input, Job, Kind};
 use smallm::speech::Voice;
@@ -25,6 +31,7 @@ use super::super::response::{object, to_base64};
 use super::super::speech::Speaking;
 use super::answer::{Answer, Usage, call_item, item};
 use super::events::{Event, Fault, Mail, Outbox, samples};
+use super::intake::Intake;
 use super::settings::{Output, Purpose, Settings};
 use crate::commands::sound::Recording;
 
@@ -58,14 +65,22 @@ pub struct Talk<'a, W> {
     id: String,
     settings: Settings,
     /// The sound that came in and is no message yet.
-    sound: Sound,
+    intake: Intake,
     /// The messages, one for each item, whose texts have the markers of `media`.
     messages: Vec<Message>,
     media: Vec<Attachment>,
+    /// The spoken answers, which the client may shorten.
+    spoken: Vec<Spoken>,
     /// The name of the last item.
     last: Option<String>,
     /// Whether there is anything to answer.
     asked: bool,
+}
+
+/// An answer in speech: the name of its item, and the marker of what was said.
+struct Spoken {
+    item: String,
+    marker: String,
 }
 
 impl<'a, W: Write> Talk<'a, W> {
@@ -94,9 +109,10 @@ impl<'a, W: Write> Talk<'a, W> {
             out,
             id: out.id("sess"),
             settings,
-            sound: Sound::default(),
+            intake: Intake::new(RATE),
             messages: Vec::new(),
             media: Vec::new(),
+            spoken: Vec::new(),
             last: None,
             asked: false,
         })
@@ -107,7 +123,7 @@ impl<'a, W: Write> Talk<'a, W> {
         self.show("session.created");
         while let Some(letter) = self.mail.next() {
             let result = match letter.event {
-                Event::Sound(samples) => self.listen(samples),
+                Event::Sound(samples) => self.listen(samples, letter.number),
                 // What it was meant for has ended by now.
                 Event::Cancel => Ok(()),
                 Event::Other(kind, body) => self.handle(&kind, &body, letter.number),
@@ -115,6 +131,7 @@ impl<'a, W: Write> Talk<'a, W> {
             if let Err(fault) = result {
                 self.out.error(&fault, letter.name.as_deref());
             }
+            self.take_turns();
         }
     }
 
@@ -132,11 +149,12 @@ impl<'a, W: Write> Talk<'a, W> {
             "session.update" | "transcription_session.update" => self.update(body),
             "input_audio_buffer.commit" => self.commit(number),
             "input_audio_buffer.clear" => {
-                self.sound.samples.clear();
+                self.intake.clear();
                 self.out.send("input_audio_buffer.cleared", []);
                 Ok(())
             }
             "conversation.item.create" => self.add(body),
+            "conversation.item.truncate" => self.shorten(body),
             "response.create" => self.respond(body, number),
             other => return Err(format!("unknown event type: {other}").into()),
         };
@@ -147,14 +165,15 @@ impl<'a, W: Write> Talk<'a, W> {
     fn update(&mut self, body: &Json) -> Result<(), Fault> {
         let change = body.get("session").ok_or("session must be an object")?;
         let mut settings = self.settings.clone();
-        let begun = self.last.is_some() || !self.sound.samples.is_empty();
+        let begun = self.last.is_some() || !self.intake.is_empty();
         settings.update(change, begun)?;
-        if settings.rate != self.settings.rate && !self.sound.samples.is_empty() {
+        if settings.rate != self.settings.rate && !self.intake.is_empty() {
             let message = "the rate of the sound cannot change in the middle of it. Commit it or \
                            clear it first";
             return Err(message.into());
         }
         self.check(&settings)?;
+        self.intake.set(&settings);
         self.settings = settings;
         self.show("session.updated");
         Ok(())
@@ -182,34 +201,81 @@ impl<'a, W: Write> Talk<'a, W> {
     }
 
     /// Adds to the sound of the next message. One that could never be read is
-    /// refused as it comes, so that it does not fill the memory.
-    fn listen(&mut self, samples: Vec<f32>) -> Result<(), Fault> {
+    /// refused as it comes, so that it does not fill the memory. A turn that
+    /// the server finds ends before it is as long.
+    fn listen(&mut self, samples: Vec<f32>, number: u64) -> Result<(), Fault> {
         let kind = "input_audio_buffer.append";
-        let encoders = self.server.encoders.as_ref();
-        let ears = encoders.filter(|encoders| encoders.reads(MediaKind::Sound));
+        let ears = self.ears();
         let ears = ears.ok_or_else(|| format!("{kind}: the model does not hear sounds"))?;
-        self.sound.rate = self.settings.rate;
-        let before = self.sound.samples.len();
-        self.sound.samples.extend(samples);
-        if let Err(message) = ears.fits([&self.sound], self.pool.n_ctx()) {
-            self.sound.samples.truncate(before);
+        let count = samples.len();
+        self.intake.hear(samples, number);
+        if self.settings.detection.is_some() {
+            return Ok(());
+        }
+        if let Err(message) = ears.fits([self.intake.sound()], self.pool.n_ctx()) {
+            self.intake.undo(count);
             return Err(format!("{kind}: {message}").into());
         }
         Ok(())
     }
 
+    /// The encoder of sounds, if the model hears.
+    fn ears(&self) -> Option<&'a Projector> {
+        let encoders = self.server.encoders.as_deref();
+        encoders.filter(|encoders| encoders.reads(MediaKind::Sound))
+    }
+
+    /// Makes a message of each turn that is over, and answers it if the client
+    /// wants that. Someone who goes on by then is heard out first, and gets one
+    /// answer to all of it.
+    fn take_turns(&mut self) {
+        let detection = self.settings.detection;
+        let answers =
+            self.settings.purpose == Purpose::Talk && detection.is_some_and(|d| d.answers);
+        while !self.mail.is_over() {
+            let Some((name, sound)) = self.intake.next_turn(self.out) else {
+                if !self.is_long() {
+                    return;
+                }
+                self.intake.break_off();
+                continue;
+            };
+            let number = self.intake.number();
+            let mut result = self.add_sound(name, sound, number);
+            if result.is_ok() && answers && !self.intake.is_interrupted(self.mail, self.out) {
+                result = self.respond(&Json::Null, number);
+            }
+            if let Err(fault) = result {
+                self.out.error(&fault, None);
+            }
+        }
+    }
+
+    /// Whether someone speaks for so long that there is just room left in the
+    /// context for what goes before and after it.
+    fn is_long(&self) -> bool {
+        let fits = |ears: &Projector| ears.fits([self.intake.sound()], self.pool.n_ctx() / 2);
+        self.intake.is_speaking() && self.ears().is_some_and(|ears| fits(ears).is_err())
+    }
+
     /// Makes a message of the sound so far, or writes it down.
     fn commit(&mut self, number: u64) -> Result<(), Fault> {
-        if self.sound.samples.is_empty() {
-            let kind = "input_audio_buffer_commit_empty";
-            return Err(Fault::new(kind, "the buffer is empty"));
+        match self.intake.take(self.out) {
+            Some((name, sound)) => self.add_sound(name, sound, number),
+            None => {
+                let kind = "input_audio_buffer_commit_empty";
+                Err(Fault::new(kind, "the buffer is empty"))
+            }
         }
-        let sound = std::mem::take(&mut self.sound);
+    }
+
+    /// Makes the message `name` of `sound`, or writes it down. The event
+    /// `number` asked for that.
+    fn add_sound(&mut self, name: String, sound: Sound, number: u64) -> Result<(), Fault> {
         let seconds = sound.seconds();
         let heard = [File::Sound(sound)];
         let heard = self.server.attachments(&heard, self.pool.n_ctx())?;
         let content = vec![Json::object([("type", Json::string("input_audio"))])];
-        let name = self.out.id("item");
         let previous = self.last.replace(name.clone());
         let committed = [
             ("previous_item_id", or_null(previous.as_deref())),
@@ -320,9 +386,58 @@ impl<'a, W: Write> Talk<'a, W> {
         // Nothing answers a question that is gone.
         let user = self.messages.iter().position(|m| m.role == Role::User);
         self.messages.drain(..user.unwrap_or_default());
+        self.drop_media();
+    }
+
+    /// Drops the sounds and images that no message has any more.
+    fn drop_media(&mut self) {
         let messages = &self.messages;
-        self.media
-            .retain(|media| messages.iter().any(|m| m.content.contains(media.marker())));
+        let is_there = |marker: &str| messages.iter().any(|m| m.content.contains(marker));
+        self.media.retain(|media| is_there(media.marker()));
+        self.spoken.retain(|spoken| is_there(&spoken.marker));
+    }
+
+    /// Takes back what of a spoken answer was not heard, since someone spoke up
+    /// and the client stopped playing it (`conversation.item.truncate`).
+    fn shorten(&mut self, body: &Json) -> Result<(), Fault> {
+        let item = body.get("item_id").and_then(Json::as_str);
+        let item = item.ok_or("item_id is missing")?;
+        let end = body.get("audio_end_ms").and_then(Json::as_usize);
+        let end = end.ok_or("audio_end_ms must be a number of milliseconds")?;
+        let unknown = || format!("{item} is no spoken answer of this conversation");
+        let mut spoken = self.spoken.iter_mut();
+        let spoken = spoken.find(|spoken| spoken.item == item);
+        let spoken = spoken.ok_or_else(unknown)?;
+        let said = self
+            .media
+            .iter()
+            .find(|said| said.marker() == spoken.marker);
+        let message = (self.messages.iter()).position(|message| message.content == spoken.marker);
+        let message = message.ok_or_else(unknown)?;
+        let (said, voice) = said.zip(self.voice).ok_or_else(unknown)?;
+        let heard = voice.heard(said, Duration::from_millis(end as u64));
+        let heard = heard.ok_or("audio_end_ms is after the end of the audio")?;
+        if !heard.pieces().is_empty() {
+            spoken.marker = heard.marker().to_string();
+            self.messages[message].content = spoken.marker.clone();
+            self.media.push(heard);
+        } else if self.messages[message].tool_calls.is_empty() {
+            // An answer that nobody heard is none.
+            self.messages.remove(message);
+            let last = self.messages.last().map(|message| message.role);
+            self.asked |= last == Some(Role::User);
+        } else {
+            self.messages[message].content.clear();
+        }
+        self.drop_media();
+        let place = body.get("content_index").cloned();
+        let members = [
+            ("item_id", Json::string(item)),
+            ("content_index", place.unwrap_or(Json::Number(0.0))),
+            ("audio_end_ms", Json::Number(end as f64)),
+        ];
+        self.out.send("conversation.item.truncated", members);
+        Ok(())
     }
 
     /// The conversation as templates take it: what the user said before an
@@ -529,8 +644,9 @@ impl<'a, W: Write> Talk<'a, W> {
         let mut settings = self.settings.clone();
         settings.update_answers(own)?;
         self.check(&settings)?;
-        // What was said last may not be committed.
-        if !self.sound.samples.is_empty() {
+        // What was said last may not be committed. A turn that the server
+        // listens for is once it is over.
+        if settings.detection.is_none() && !self.intake.is_empty() {
             self.commit(number)?;
         }
         if !self.asked {
@@ -543,13 +659,20 @@ impl<'a, W: Write> Talk<'a, W> {
         let mut answer = Answer::begin(self.out, settings.output, own.get("metadata"));
         let mut session = self.pool.take(prompt.tokens(), None);
         let form = settings.output.form();
+        // An answer on the side is no part of the conversation.
+        let aside = own.get("conversation").and_then(Json::as_str) == Some("none");
+        let (intake, mail, out) = (&mut self.intake, self.mail, self.out);
         let on_piece = |piece: generate::Piece<'_>| {
             let text = if piece.reasoning { "" } else { piece.text };
             let mut open = answer.write(text) && answer.say(piece.samples);
             for calls in [piece.begun, piece.calls] {
                 open &= answer.call_tools(job.allowed_calls(calls));
             }
-            open && !self.mail.is_canceled(number)
+            if !aside && intake.is_interrupted(mail, out) {
+                answer.interrupt();
+                open = false;
+            }
+            open && !mail.is_canceled(number)
         };
         let result = match &voice {
             Some(voice) => voice
@@ -568,8 +691,7 @@ impl<'a, W: Write> Talk<'a, W> {
         };
         answer.end(stats.finish, Usage::from(&stats));
         self.server.log(&answer.id, &stats);
-        // An answer on the side is no part of the conversation.
-        if own.get("conversation").and_then(Json::as_str) != Some("none") {
+        if !aside {
             self.keep(&answer, said);
         }
         Ok(())
@@ -641,6 +763,12 @@ impl<'a, W: Write> Talk<'a, W> {
         self.asked = false;
         let mut message = Message::new(Role::Assistant, content);
         message.tool_calls = calls;
+        if let Some((item, said)) = answer.message_item().zip(said.as_ref()) {
+            self.spoken.push(Spoken {
+                item: item.to_string(),
+                marker: said.marker().to_string(),
+            });
+        }
         self.media.extend(said);
         self.push(message);
     }

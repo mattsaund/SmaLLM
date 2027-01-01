@@ -161,6 +161,7 @@ SmaLLM/
 │   │   ├── wav.rs           WAV files and raw samples, read and written
 │   │   ├── resample.rs      sound at another rate, through a windowed sinc
 │   │   ├── loudness.rs      how loud speech is (BS.1770), and where it starts and ends
+│   │   ├── vad.rs           when someone begins to speak in a stream, and when they stop
 │   │   ├── mel.rs           the log-mel spectrograms of Whisper's encoders
 │   │   └── fbank.rs         Kaldi's filter banks, which speaker encoders read
 │   ├── tokenizer/           text to tokens and back
@@ -533,6 +534,7 @@ SmaLLM/
 │       │   │   ├── mod.rs       a connection and its two threads
 │       │   │   ├── events.rs    the events both ways, and those that wait
 │       │   │   ├── settings.rs  what session.update changes
+│       │   │   ├── intake.rs    the sound that comes in, and the turns in it
 │       │   │   ├── talk.rs      the conversation, or the writing down of sounds
 │       │   │   ├── answer.rs    the events of a response
 │       │   │   ├── live.rs      transcripts while someone still speaks

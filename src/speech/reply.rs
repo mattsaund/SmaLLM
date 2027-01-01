@@ -93,6 +93,23 @@ pub struct Reply {
     pub said: Attachment,
 }
 
+/// What an answer has up to its first `frames` frames of speech, or all of it
+/// if that is all of them. The text of a turn comes before its speech, so the
+/// last words may be a second ahead. `None` if there are not as many frames.
+pub(super) fn first_frames(said: &Attachment, frames: usize) -> Option<Attachment> {
+    let all = said.media().count();
+    if frames >= all {
+        return (frames == all).then(|| said.clone());
+    }
+    let mut left = frames;
+    let heard = said.pieces().iter().take_while(|piece| {
+        let more = left > 0;
+        left -= usize::from(more && matches!(piece, Piece::Media(_)));
+        more
+    });
+    Some(Attachment::new(heard.cloned().collect()))
+}
+
 /// The tokens that switch between text and speech.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Switches {
@@ -392,6 +409,22 @@ mod tests {
         // One that says it already, in either of the card's ways.
         let own = "Respond in interleaved text and audio.";
         assert_eq!(system_prompt(own, None, Form::Speech), own);
+    }
+
+    #[test]
+    fn an_answer_is_cut_after_a_frame() {
+        let frame = |id| {
+            let row = Media::new(vec![0.0], 1, Layout::Line, id).unwrap();
+            Piece::Media(Arc::new(row))
+        };
+        let said = [Piece::Token(1), frame(1), frame(2), Piece::Token(2)];
+        let said = Attachment::new([&said[..], &[frame(3), Piece::Token(3)]].concat());
+        let count = |frames| first_frames(&said, frames).map(|cut| cut.pieces().len());
+        let counts = [0, 1, 2, 3, 4].map(count);
+        assert_eq!(counts, [Some(0), Some(2), Some(3), Some(6), None]);
+        // A part is an attachment of its own.
+        let is_same = |frames| first_frames(&said, frames).unwrap().marker() == said.marker();
+        assert!(is_same(3) && !is_same(2));
     }
 
     #[test]

@@ -1704,6 +1704,20 @@ model, and the older half of it goes when it alone is too long. Messages that
 could not fit beside the newer ones are forgotten as those come in, so a client
 that never asks for an answer fills no memory.
 
+A client may leave the turns to the server (`turn_detection`). Then the sound that
+comes in goes through `audio/vad.rs` of the engine, which measures two things of
+each hundredth of a second: how far ten bands of frequencies stand out from the
+noise of the room, and how well the sound repeats itself as a voice does, 75 to 400
+times a second. The noise of a band is the least that was in it in the last second
+and a half. A turn begins with six loud and voiced frames among twenty, and the
+breath before them belongs to it. It ends after a silence. There is no model in
+this, and a second of sound takes 3 milliseconds on one core of an i7-14700K.
+`intake.rs` keeps the sound until it is a message. While an answer is written, what
+came in is listened to after every token, so that the answer can end when someone
+speaks up. An answer is made faster than it is played, so the client then says how
+much of it was heard. The rest of its frames of speech leaves the conversation,
+and the context is read again from there.
+
 Hibiki and Moshi run in a loop of their own (`duplex.rs`). What they heard is in
 the context and nowhere else, so a response of theirs keeps it until it ends.
 Live transcripts do the same from the first sound to the end of the session
