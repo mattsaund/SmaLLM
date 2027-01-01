@@ -23,8 +23,9 @@
 //! models hear with those in `golden/hear`, what models write while they
 //! listen with those in `golden/live`, and the prompts that speech models'
 //! "tts" templates write with those in `golden/tts`. The odds after the
-//! sampling steps are in `golden/sampling.json`, and what a decision model
-//! answers is in `golden/decide.json`.
+//! sampling steps are in `golden/sampling.json`, what a decision model
+//! answers is in `golden/decide.json`, and the vectors and scores of models for
+//! embeddings and reranking are in `golden/embed.json`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use std::sync::Arc;
 use smallm::audio::wav;
 use smallm::generate::{Finish, Overflow, run_tokens_with};
 use smallm::json::Json;
-use smallm::model::Vocoder;
+use smallm::model::{Embedder, Vocoder, normalize};
 use smallm::request::{Job, Kind};
 use smallm::sampler::argmax;
 use smallm::speech::Speech;
@@ -544,6 +545,94 @@ fn every_golden_file_has_a_test() {
                     && !golden.greedy.is_empty()
                     && !golden.tokens_plain.is_empty()
             );
+        }
+    }
+}
+
+/// The numbers of a list.
+fn numbers(list: &Json) -> Vec<f32> {
+    let values = list.as_array().unwrap().iter();
+    values.map(|value| value.as_f64().unwrap() as f32).collect()
+}
+
+/// Embeddings and the scores of rerankers are those of llama.cpp on a graphics card. Each
+/// text is read alone and together with the others, which gives the same.
+#[test]
+fn embeddings_and_scores_match_the_reference() {
+    let text = std::fs::read_to_string(golden_dir().join("embed.json")).unwrap();
+    let golden = Json::parse(&text).unwrap();
+    let texts = |name: &str| -> Vec<String> {
+        let list = golden.get(name).and_then(Json::as_array).unwrap();
+        let texts = list.iter().map(|text| text.as_str().unwrap().to_string());
+        texts.collect()
+    };
+    let (inputs, documents) = (texts("texts"), texts("documents"));
+    let query = golden.get("query").and_then(Json::as_str).unwrap();
+    let models = |name: &str| match golden.get(name) {
+        Some(Json::Object(models)) => models.clone(),
+        _ => panic!("{name}"),
+    };
+    let open = |name: &str| {
+        let path = find_model(name, &format!("embed/{name}.gguf"))?;
+        Some(Embedder::new(Arc::new(Model::load(path).unwrap()), 4).unwrap())
+    };
+
+    for (name, vectors) in models("vectors") {
+        let Some(mut embedder) = open(&name) else {
+            continue;
+        };
+        let tokens: Vec<_> = inputs.iter().map(|text| embedder.tokens(text)).collect();
+        let together = embedder.embed_all(&tokens).unwrap();
+        let vectors = vectors.as_array().unwrap();
+        assert_eq!(
+            (together.len(), vectors.len()),
+            (inputs.len(), inputs.len())
+        );
+        for (index, (mut got, expected)) in together.into_iter().zip(vectors).enumerate() {
+            let expected = numbers(expected);
+            normalize(&mut got);
+            let mut alone = embedder.embed(&tokens[index]).unwrap();
+            normalize(&mut alone);
+            for (how, vector) in [("together", &got), ("alone", &alone)] {
+                let (mut error, mut size) = (0.0f32, 0.0f32);
+                for (value, expected) in vector.iter().zip(&expected) {
+                    error += (value - expected).powi(2);
+                    size += expected * expected;
+                }
+                let error = (error / size).sqrt();
+                println!("{name}, text {index} {how}: {error:.4}");
+                assert!(error < 0.1, "{name}, text {index} {how}: {error}");
+            }
+        }
+    }
+
+    for (name, scores) in models("scores") {
+        let Some(mut embedder) = open(&name) else {
+            continue;
+        };
+        let pairs = documents.iter().map(|text| embedder.pair(query, text));
+        let pairs: Vec<_> = pairs.collect();
+        let together = embedder.embed_all(&pairs).unwrap();
+        let expected = numbers(&scores);
+        assert_eq!(
+            (together.len(), expected.len()),
+            (documents.len(), documents.len())
+        );
+        let (low, high) = expected
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(low, high), &score| {
+                (low.min(score), high.max(score))
+            });
+        for (index, expected) in expected.iter().enumerate() {
+            let alone = embedder.embed(&pairs[index]).unwrap();
+            for (how, score) in [("together", together[index][0]), ("alone", alone[0])] {
+                let error = (score - expected).abs() / (high - low);
+                println!("{name}, document {index} {how}: {score:.4} for {expected:.4}");
+                assert!(
+                    error < 0.05,
+                    "{name}, document {index} {how}: {score}, not {expected}"
+                );
+            }
         }
     }
 }

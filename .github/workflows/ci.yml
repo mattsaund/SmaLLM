@@ -31,6 +31,8 @@ env:
   # A small chat model in the most common quantization. It brings a chat
   # format, a byte-level tokenizer and the K block formats into the tests.
   CHAT_MODEL_URL: https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf
+  # A small text encoder, which makes vectors of texts.
+  EMBED_MODEL_URL: https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/main/bge-small-en-v1.5-q8_0.gguf
 
 jobs:
   # The models the tests run, fetched once for all jobs. Forty of them asking
@@ -45,15 +47,16 @@ jobs:
         with:
           path: models
           # Raise the number when a model changes.
-          key: test-models-1
+          key: test-models-2
 
       - name: Download
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          mkdir -p models && cd models
+          mkdir -p models/embed && cd models
           curl -fL --retry 8 --retry-delay 15 -o stories260K.gguf "$MODELS_URL/stories260K.gguf"
           curl -fL --retry 8 --retry-delay 15 -o stories15M-q4_0.gguf "$MODELS_URL/stories15M-q4_0.gguf"
           curl -fL --retry 8 --retry-delay 15 -o SmolLM2-135M-Instruct-Q4_K_M.gguf "$CHAT_MODEL_URL"
+          curl -fL --retry 8 --retry-delay 15 -o embed/bge-small-en-v1.5-q8_0.gguf "$EMBED_MODEL_URL"
 
       # The checksums pin the files the golden results were made from.
       - name: Check them
@@ -63,6 +66,7 @@ jobs:
           270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  stories260K.gguf
           66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739  stories15M-q4_0.gguf
           2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d  SmolLM2-135M-Instruct-Q4_K_M.gguf
+          ec38e8da142596baa913124ae50550de284b6916bf59577ef2f0cb9660c2f514  embed/bge-small-en-v1.5-q8_0.gguf
           EOF
 
       - uses: actions/upload-artifact@v7
@@ -124,7 +128,7 @@ jobs:
       # golden tests cannot pass by skipping everything.
       - name: Run the tests
         env:
-          SMALLM_TEST_REQUIRE: stories260K,stories15M-q4_0,SmolLM2-135M-Instruct-Q4_K_M
+          SMALLM_TEST_REQUIRE: stories260K,stories15M-q4_0,SmolLM2-135M-Instruct-Q4_K_M,bge-small-en-v1.5-q8_0
         run: cargo test --locked --workspace --no-fail-fast
 
       - run: cargo build --locked --release --workspace

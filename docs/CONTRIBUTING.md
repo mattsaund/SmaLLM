@@ -637,6 +637,8 @@ SmaLLM/
 │       │                    tests/golden/sampling.json
 │       ├── decide.py        answers of decision models in llama.cpp's server,
 │       │                    for tests/golden/decide.json
+│       ├── embed.py         vectors of texts and scores of documents from
+│       │                    llama.cpp's server, for tests/golden/embed.json
 │       ├── standard.patch   llama.cpp's encoders as the models were trained
 │       ├── quant.c          the vectors in tests/golden/quant
 │       └── stbi.c           the hashes in tests/golden/images, from stb_image
