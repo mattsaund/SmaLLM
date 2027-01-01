@@ -133,7 +133,13 @@ impl Llama4 {
         let (across, down) = resize::grid_of_tiles(width, height, size, MOST_TILES);
         let (fitted_w, fitted_h) = fitted(width, height, (across, down), size);
         let refined = resize::on_canvas(
-            &resize::resize(image, fitted_w, fitted_h, Filter::Bilinear),
+            &resize::resize(
+                projector.pool(),
+                image,
+                fitted_w,
+                fitted_h,
+                Filter::Bilinear,
+            ),
             across * size,
             down * size,
         );
@@ -152,7 +158,7 @@ impl Llama4 {
                 }
                 pieces.push(markup("<|tile_y_separator|>"));
             }
-            resize::resize(image, size, size, Filter::Bilinear)
+            resize::resize(projector.pool(), image, size, size, Filter::Bilinear)
         };
         pieces.push(markup("<|image|>"));
         pieces.push(Piece::Media(self.tile(projector, &overview, id, 0)?));

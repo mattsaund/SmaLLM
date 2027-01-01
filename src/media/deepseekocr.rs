@@ -623,7 +623,13 @@ impl DeepseekOcr {
         let mut pieces = Vec::new();
         if width > tile || height > tile {
             let (across, down) = tile_grid(width, height, tile, self.max_tiles);
-            let resized = resize::resize(image, tile * across, tile * down, Filter::Bicubic);
+            let resized = resize::resize(
+                projector.pool(),
+                image,
+                tile * across,
+                tile * down,
+                Filter::Bicubic,
+            );
             for tile_line in 0..down {
                 let tiles: Vec<(Vec<f32>, usize)> = (0..across)
                     .map(|column| {
@@ -654,7 +660,7 @@ impl DeepseekOcr {
                 }
             }
         }
-        let whole = resize::pillow_pad(image, BASE, BASE, Filter::Bicubic, GRAY);
+        let whole = resize::pillow_pad(projector.pool(), image, BASE, BASE, Filter::Bicubic, GRAY);
         let (overview, side) = self.view(projector, &whole);
         let mut rows = Vec::with_capacity(overview.len() + (side + 1) * d);
         match &self.second {

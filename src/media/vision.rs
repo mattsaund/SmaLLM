@@ -577,7 +577,14 @@ impl Janus {
     /// The rows of an image: one for each of its patches.
     fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let size = self.siglip.common.image_size;
-        let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, [127, 127, 127]);
+        let square = resize::fit_and_pad(
+            projector.pool(),
+            image,
+            size,
+            size,
+            Filter::Bicubic,
+            [127, 127, 127],
+        );
         let maps = vec![(&self.up, Some(Activation::Gelu)), (&self.down, None)];
         let rows = self
             .siglip
@@ -635,7 +642,14 @@ impl Gemma3 {
     /// The rows of an image: a grid of 16 by 16 that sees itself both ways.
     fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let size = self.siglip.common.image_size;
-        let fitted = resize::fit_and_pad(image, size, size, Filter::Bilinear, [0, 0, 0]);
+        let fitted = resize::fit_and_pad(
+            projector.pool(),
+            image,
+            size,
+            size,
+            Filter::Bilinear,
+            [0, 0, 0],
+        );
         let x = self.siglip.rows(projector, &fitted)?;
         // Squares of patches averaged into one row each.
         let (width, side) = (self.siglip.vit.width, self.siglip.side());
@@ -708,7 +722,7 @@ impl Idefics3 {
     /// that names it the global image.
     fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
         let tile = self.siglip.common.image_size;
-        let (overview, refined) = self.prepare(image, tile);
+        let (overview, refined) = self.prepare(projector, image, tile);
         let (across, down) = (refined.width() / tile, refined.height() / tile);
         let id = media_id(projector, image);
         let mut pieces = Vec::new();
@@ -741,7 +755,7 @@ impl Idefics3 {
     /// whole tiles, and the whole is made of that, all with Lanczos' filter.
     /// Without, the tiles are the image fitted into the nearest number of
     /// them and padded, and the whole is the image squeezed, both bicubic.
-    fn prepare(&self, image: &Image, tile: usize) -> (Image, Image) {
+    fn prepare(&self, projector: &Projector, image: &Image, tile: usize) -> (Image, Image) {
         let (width, height) = (image.width(), image.height());
         match self.longest {
             Some(longest) => {
@@ -753,10 +767,17 @@ impl Idefics3 {
                 // An odd side is made even, as llama.cpp makes it.
                 w = (w + w % 2).max(1);
                 h = (h + h % 2).max(1);
-                let resized = resize::resize(image, w, h, Filter::Lanczos);
+                let resized = resize::resize(projector.pool(), image, w, h, Filter::Lanczos);
                 let (across, down) = (w.div_ceil(tile), h.div_ceil(tile));
-                let refined = resize::resize(&resized, across * tile, down * tile, Filter::Lanczos);
-                let overview = resize::resize(&refined, tile, tile, Filter::Lanczos);
+                let refined = resize::resize(
+                    projector.pool(),
+                    &resized,
+                    across * tile,
+                    down * tile,
+                    Filter::Lanczos,
+                );
+                let overview =
+                    resize::resize(projector.pool(), &refined, tile, tile, Filter::Lanczos);
                 (overview, refined)
             }
             None => {
@@ -766,9 +787,10 @@ impl Idefics3 {
                     let tiles = (side as f32 / tile as f32).round() as usize;
                     tiles.max(1) * tile
                 };
-                let overview = resize::resize(image, tile, tile, Filter::Bicubic);
+                let overview = resize::resize(projector.pool(), image, tile, tile, Filter::Bicubic);
                 let (w, h) = (whole(width), whole(height));
-                let refined = resize::fit_and_pad(image, w, h, Filter::Bicubic, [0, 0, 0]);
+                let refined =
+                    resize::fit_and_pad(projector.pool(), image, w, h, Filter::Bicubic, [0, 0, 0]);
                 (overview, refined)
             }
         }

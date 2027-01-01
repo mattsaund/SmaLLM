@@ -143,7 +143,7 @@ impl Inkling {
                     most,
                     false,
                 );
-                shrunk = resize::resize(image, width, height, Filter::Bilinear);
+                shrunk = resize::resize(projector.pool(), image, width, height, Filter::Bilinear);
                 &shrunk
             }
             false => image,

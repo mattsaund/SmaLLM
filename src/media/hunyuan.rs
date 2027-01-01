@@ -234,8 +234,8 @@ impl HunyuanOcr {
             self.max_pixels,
         )?;
         let resized = match self.frame {
-            Some(_) => resize::resize(image, width, height, Filter::Bicubic),
-            None => resize::resize_torch(image, width, height, Filter::Bicubic),
+            Some(_) => resize::resize(projector.pool(), image, width, height, Filter::Bicubic),
+            None => resize::resize_torch(projector.pool(), image, width, height, Filter::Bicubic),
         };
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         drop(resized);

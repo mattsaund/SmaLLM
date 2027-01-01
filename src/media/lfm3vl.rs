@@ -222,7 +222,9 @@ impl Lfm3Vision {
         let smaller = self
             .input_pixels
             .and_then(|most| capped(image.width(), image.height(), most))
-            .map(|(width, height)| resize::resize(image, width, height, Filter::Bicubic));
+            .map(|(width, height)| {
+                resize::resize(projector.pool(), image, width, height, Filter::Bicubic)
+            });
         let image = smaller.as_ref().unwrap_or(image);
         let (width, height) = smart_size(
             image.width(),
@@ -231,7 +233,7 @@ impl Lfm3Vision {
             self.min_pixels,
             self.max_pixels,
         );
-        let resized = resize::resize_torch(image, width, height, self.filter);
+        let resized = resize::resize_torch(projector.pool(), image, width, height, self.filter);
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, width, height);
         let d = self.width;

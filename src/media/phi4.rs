@@ -122,7 +122,7 @@ impl Phi4 {
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let patch = self.common.patch_size;
         let (width, height) = self.size(image.width(), image.height());
-        let resized = resize::resize(image, width, height, Filter::Bilinear);
+        let resized = resize::resize(projector.pool(), image, width, height, Filter::Bilinear);
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, width, height);
         let d = self.vit.width;

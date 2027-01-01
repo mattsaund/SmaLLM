@@ -379,7 +379,13 @@ impl Qwen {
                 );
                 let inner = match (inner_w, inner_h) == (image.width(), image.height()) {
                     true => image.clone(),
-                    false => resize::resize_torch(image, inner_w, inner_h, Filter::Bicubic),
+                    false => resize::resize_torch(
+                        projector.pool(),
+                        image,
+                        inner_w,
+                        inner_h,
+                        Filter::Bicubic,
+                    ),
                 };
                 (width, height, resize::on_canvas(&inner, width, height))
             }
@@ -390,7 +396,8 @@ impl Qwen {
                     self.common.patch_size,
                     YOUTU_MAX_PATCHES,
                 );
-                let resized = resize::resize_torch(image, width, height, Filter::Bilinear);
+                let resized =
+                    resize::resize_torch(projector.pool(), image, width, height, Filter::Bilinear);
                 (width, height, resized)
             }
             false => {
@@ -401,7 +408,8 @@ impl Qwen {
                     self.min_pixels,
                     self.max_pixels,
                 );
-                let resized = resize::resize(image, width, height, Filter::Bicubic);
+                let resized =
+                    resize::resize(projector.pool(), image, width, height, Filter::Bicubic);
                 (width, height, resized)
             }
             true => {
@@ -413,7 +421,14 @@ impl Qwen {
                     self.max_pixels,
                     false,
                 );
-                let resized = resize::fit_and_pad(image, width, height, Filter::Bicubic, [0; 3]);
+                let resized = resize::fit_and_pad(
+                    projector.pool(),
+                    image,
+                    width,
+                    height,
+                    Filter::Bicubic,
+                    [0; 3],
+                );
                 (width, height, resized)
             }
         };

@@ -169,7 +169,7 @@ impl KimiVision {
     /// The image as the encoder reads it: Kimi-VL's resized to whole
     /// squares of merged patches and padded to keep its proportions, Kimi
     /// K2.5's shrunk to its limits and padded at the right and bottom.
-    fn prepare(&self, image: &Image) -> Image {
+    fn prepare(&self, projector: &Projector, image: &Image) -> Image {
         let patch = self.common.patch_size;
         let align = patch * self.merge;
         if !self.k25 {
@@ -181,7 +181,14 @@ impl KimiVision {
                 self.max_pixels,
                 false,
             );
-            return resize::fit_and_pad(image, width, height, Filter::Bicubic, [0, 0, 0]);
+            return resize::fit_and_pad(
+                projector.pool(),
+                image,
+                width,
+                height,
+                Filter::Bicubic,
+                [0, 0, 0],
+            );
         }
         // In double precision, from whole patches, as llama.cpp computes it.
         let (width, height) = (image.width(), image.height());
@@ -197,7 +204,13 @@ impl KimiVision {
         let (new_width, new_height) = (fit(width), fit(height));
         let content = match (new_width, new_height) == (width, height) {
             true => image.clone(),
-            false => resize::resize(image, new_width, new_height, Filter::Bicubic),
+            false => resize::resize(
+                projector.pool(),
+                image,
+                new_width,
+                new_height,
+                Filter::Bicubic,
+            ),
         };
         let (canvas_width, canvas_height) = (
             new_width.next_multiple_of(align),
@@ -230,7 +243,7 @@ impl KimiVision {
     /// The rows of an image.
     fn rows(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let patch = self.common.patch_size;
-        let resized = self.prepare(image);
+        let resized = self.prepare(projector, image);
         let (width, height) = (resized.width(), resized.height());
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, width, height);

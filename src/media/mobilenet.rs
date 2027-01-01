@@ -240,7 +240,14 @@ impl MobileNet {
     /// The 256 rows of an image.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let size = self.common.image_size;
-        let square = resize::fit_and_pad(image, size, size, Filter::Bilinear, [0, 0, 0]);
+        let square = resize::fit_and_pad(
+            projector.pool(),
+            image,
+            size,
+            size,
+            Filter::Bilinear,
+            [0, 0, 0],
+        );
         let planes = resize::normalize(&square, self.common.mean, self.common.std);
         // Places, channels next to each other.
         let mut data = vec![0.0f32; size * size * 3];

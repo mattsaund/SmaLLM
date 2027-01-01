@@ -157,11 +157,17 @@ impl Yasa {
         let grid = sliced_grid(width, height, SIDE, MOST_TILES);
         let (whole_w, whole_h) =
             best_resize(width as f64, height as f64, SIDE, ALIGN, grid.is_none());
-        let whole = resize::resize(image, whole_w, whole_h, Filter::Bicubic);
+        let whole = resize::resize(projector.pool(), image, whole_w, whole_h, Filter::Bicubic);
         let mut pieces = Vec::new();
         if let Some((across, down)) = grid {
             let (refined_w, refined_h) = refine_size(width, height, (across, down), SIDE, ALIGN);
-            let refined = resize::resize(image, refined_w, refined_h, Filter::Bicubic);
+            let refined = resize::resize(
+                projector.pool(),
+                image,
+                refined_w,
+                refined_h,
+                Filter::Bicubic,
+            );
             let (tile_w, tile_h) = (refined_w / across, refined_h / down);
             for y in 0..down {
                 for x in 0..across {
@@ -178,7 +184,7 @@ impl Yasa {
         pieces.push(whole);
         let mut rows = Vec::with_capacity(pieces.len() * POOLED * POOLED * self.width());
         for piece in &pieces {
-            let square = resize::resize(piece, SIDE, SIDE, Filter::Bicubic);
+            let square = resize::resize(projector.pool(), piece, SIDE, SIDE, Filter::Bicubic);
             rows.extend(self.piece(projector, &square)?);
         }
         Ok(Arc::new(Media::new(

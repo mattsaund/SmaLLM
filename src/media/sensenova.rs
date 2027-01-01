@@ -96,7 +96,7 @@ impl SenseNova {
             MIN_PIXELS,
             MAX_PIXELS,
         )?;
-        let resized = resize::resize(image, width, height, Filter::Bicubic);
+        let resized = resize::resize(projector.pool(), image, width, height, Filter::Bicubic);
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         drop(resized);
         let mut x = self.patches.apply(projector, &planes, width, height);

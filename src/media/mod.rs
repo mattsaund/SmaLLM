@@ -188,20 +188,20 @@ impl Attachment {
 }
 
 /// Where the threads of a parallel loop write, each its own part.
-pub(crate) struct SharedOut(pub *mut f32);
+pub(crate) struct SharedOut<T = f32>(pub *mut T);
 
 // SAFETY: every unit of work writes a slice of its own.
-unsafe impl Sync for SharedOut {}
+unsafe impl<T: Send> Sync for SharedOut<T> {}
 
-impl SharedOut {
-    /// The `len` floats from `start` on.
+impl<T> SharedOut<T> {
+    /// The `len` values from `start` on.
     ///
     /// # Safety
     ///
     /// The range must lie inside the output, and no other thread may use it
     /// at the same time.
     #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn slice(&self, start: usize, len: usize) -> &mut [f32] {
+    pub(crate) unsafe fn slice(&self, start: usize, len: usize) -> &mut [T] {
         // SAFETY: guaranteed by the caller.
         unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
     }

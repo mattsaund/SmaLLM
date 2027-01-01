@@ -172,8 +172,15 @@ impl Granite4Vision {
         let (width, height) =
             resize::best_resolution(image.width(), image.height(), &self.resolutions);
         let (across, down) = (width / size, height / size);
-        let overview = resize::resize(image, size, size, Filter::Bicubic);
-        let refined = resize::fit_and_pad(image, width, height, Filter::Bicubic, [0, 0, 0]);
+        let overview = resize::resize(projector.pool(), image, size, size, Filter::Bicubic);
+        let refined = resize::fit_and_pad(
+            projector.pool(),
+            image,
+            width,
+            height,
+            Filter::Bicubic,
+            [0, 0, 0],
+        );
         let row_width = self.width();
         let out_side = size / self.common.patch_size / self.window * self.query_side;
         let mut rows = self.tile(projector, &overview)?;

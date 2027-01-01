@@ -137,7 +137,7 @@ impl CogVlm {
     /// visual experts, then `eoi`, read as text is.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
         let size = self.common.image_size;
-        let square = resize::resize(image, size, size, Filter::Bicubic);
+        let square = resize::resize(projector.pool(), image, size, size, Filter::Bicubic);
         let planes = resize::normalize(&square, self.common.mean, self.common.std);
         drop(square);
         let d = self.vit.width;

@@ -133,7 +133,7 @@ impl Gemma4 {
             self.max_pixels,
             false,
         );
-        let resized = resize::resize(image, width, height, Filter::Bicubic);
+        let resized = resize::resize(projector.pool(), image, width, height, Filter::Bicubic);
         let (across, down) = (width / patch, height / patch);
         if across > self.size || down > self.size {
             return Err(Error::invalid("the image has more patches than positions"));

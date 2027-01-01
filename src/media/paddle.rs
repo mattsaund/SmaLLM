@@ -174,8 +174,15 @@ impl PaddleVision {
             self.dots,
         );
         let resized = match self.dots {
-            true => resize::resize(image, width, height, Filter::Bicubic),
-            false => resize::fit_and_pad(image, width, height, Filter::Bicubic, [0, 0, 0]),
+            true => resize::resize(projector.pool(), image, width, height, Filter::Bicubic),
+            false => resize::fit_and_pad(
+                projector.pool(),
+                image,
+                width,
+                height,
+                Filter::Bicubic,
+                [0, 0, 0],
+            ),
         };
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, width, height);

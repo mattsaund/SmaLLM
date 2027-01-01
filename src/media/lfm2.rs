@@ -177,7 +177,7 @@ impl Lfm2 {
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
         let (width, height) = (image.width(), image.height());
         let (overview_width, overview_height) = self.smart_resize(width, height);
-        let overview = self.resize(image, overview_width, overview_height);
+        let overview = self.resize(projector, image, overview_width, overview_height);
         let id = media_id(projector, image);
         if !self.should_tile(width, height) {
             return Ok(vec![Piece::Media(
@@ -186,7 +186,7 @@ impl Lfm2 {
         }
         let (across, down) = self.grid(width, height);
         let tile = self.tiles.size;
-        let refined = self.resize(image, across * tile, down * tile);
+        let refined = self.resize(projector, image, across * tile, down * tile);
         let mut pieces = Vec::with_capacity(2 * across * down + 2);
         for y in 0..down {
             for x in 0..across {
@@ -210,10 +210,10 @@ impl Lfm2 {
     }
 
     /// `image` resized as the model's processor resizes it.
-    fn resize(&self, image: &Image, width: usize, height: usize) -> Image {
+    fn resize(&self, projector: &Projector, image: &Image, width: usize, height: usize) -> Image {
         match self.torch {
-            true => resize::resize_torch(image, width, height, self.filter),
-            false => resize::resize(image, width, height, self.filter),
+            true => resize::resize_torch(projector.pool(), image, width, height, self.filter),
+            false => resize::resize(projector.pool(), image, width, height, self.filter),
         }
     }
 

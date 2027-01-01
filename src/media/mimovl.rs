@@ -153,7 +153,7 @@ impl MimoVl {
             self.min_pixels,
             self.max_pixels,
         )?;
-        let resized = resize::resize(image, width, height, Filter::Bicubic);
+        let resized = resize::resize(projector.pool(), image, width, height, Filter::Bicubic);
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         drop(resized);
         let raster = self.patches.apply(projector, &planes, width, height);

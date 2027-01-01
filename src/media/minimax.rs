@@ -114,7 +114,7 @@ impl MiniMax {
         let patch = self.common.patch_size;
         let m = self.merge;
         let (width, height) = smart_size(image.width(), image.height(), patch * m);
-        let resized = resize::resize_torch(image, width, height, Filter::Bicubic);
+        let resized = resize::resize_torch(projector.pool(), image, width, height, Filter::Bicubic);
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let mut x = self.patches.apply(projector, &planes, width, height);
         drop(planes);

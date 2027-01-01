@@ -250,7 +250,13 @@ impl MiniCpmV {
         }
         let (overview_width, overview_height) =
             best_resize(width as f64, height as f64, size, align, grid.is_none());
-        let overview = resize::resize(image, overview_width, overview_height, Filter::Bicubic);
+        let overview = resize::resize(
+            projector.pool(),
+            image,
+            overview_width,
+            overview_height,
+            Filter::Bicubic,
+        );
         pieces.push(markup("<image>"));
         if let Some(separators) = &self.separators {
             let canvas = self.canvas(projector, image, &overview, grid, separators, id)?;
@@ -264,7 +270,13 @@ impl MiniCpmV {
         };
         let (refined_width, refined_height) =
             refine_size(width, height, (across, down), size, align);
-        let refined = resize::resize(image, refined_width, refined_height, Filter::Bicubic);
+        let refined = resize::resize(
+            projector.pool(),
+            image,
+            refined_width,
+            refined_height,
+            Filter::Bicubic,
+        );
         let (slice_width, slice_height) = (refined_width / across, refined_height / down);
         if self.old_slices {
             pieces.push(markup("<slice>"));
@@ -320,7 +332,13 @@ impl MiniCpmV {
             let (size, align) = (self.common.image_size, self.align);
             let (refined_width, refined_height) =
                 refine_size(image.width(), image.height(), (across, down), size, align);
-            let refined = resize::resize(image, refined_width, refined_height, Filter::Bicubic);
+            let refined = resize::resize(
+                projector.pool(),
+                image,
+                refined_width,
+                refined_height,
+                Filter::Bicubic,
+            );
             let (slice_width, slice_height) = (refined_width / across, refined_height / down);
             for y in 0..down {
                 for x in 0..across {

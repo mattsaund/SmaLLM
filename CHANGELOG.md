@@ -163,6 +163,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Qwen3-VL's encoder begins sooner.** The learned positions of its patches are
   resized to an image on all threads. For a photo that takes 1 ms on eight threads of an
   i7-14700K in place of 9.
+- **Large photos are resized on all threads.** One of 4,000 by 3,000 pixels takes 19 ms
+  for Qwen3-VL on eight threads of an i7-14700K in place of 158. The bytes are the same.
 - **Another question about an image no longer encodes it again** on the server and
   through the C API's requests. A client sends the whole conversation each time, and
   a photo for Qwen3-VL 2B took ten seconds more with every question on four

@@ -17,9 +17,14 @@
 //! models trained with it (LFM2-VL): the same, but for weights rounded to 16
 //! bits, with as many bits after the point as the largest weight leaves.
 
+use super::SharedOut;
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::pulse;
+use crate::threads::ThreadPool;
+
+/// Lines of an image that a thread takes at a time.
+const LINES: usize = 8;
 
 /// The filter of a resize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,15 +313,46 @@ pub(crate) fn grid_of_tiles(
     grown.map_or(shrunk.1, |(_, grid)| grid)
 }
 
-/// `image` resized to `width` by `height` with `filter`, as Pillow 13 does.
-pub(crate) fn resize(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
-    resize_with(image, width, height, filter, false)
+/// `image` resized to `width` by `height` with `filter`, as Pillow 13 does, on the
+/// threads of `pool`. Each line of a pass is made by itself, so the bytes are the same
+/// with any number of them.
+pub(crate) fn resize(
+    pool: &ThreadPool,
+    image: &Image,
+    width: usize,
+    height: usize,
+    filter: Filter,
+) -> Image {
+    resize_with(pool, image, (width, height), filter, false)
 }
 
 /// [`resize`] as torchvision does it: with weights of 16 bits, and always
 /// across before down.
-pub(crate) fn resize_torch(image: &Image, width: usize, height: usize, filter: Filter) -> Image {
-    resize_with(image, width, height, filter, true)
+pub(crate) fn resize_torch(
+    pool: &ThreadPool,
+    image: &Image,
+    width: usize,
+    height: usize,
+    filter: Filter,
+) -> Image {
+    resize_with(pool, image, (width, height), filter, true)
+}
+
+/// Calls `each` with a few lines of `out` at a time, `len` values each, and the number
+/// of the first of them, on the threads of `pool`.
+fn in_lines<T: Send>(
+    pool: &ThreadPool,
+    out: &mut [T],
+    len: usize,
+    each: &(dyn Fn(usize, &mut [T]) + Sync),
+) {
+    let count = out.len() / len.max(1);
+    let at = SharedOut(out.as_mut_ptr());
+    pool.ranges(count, LINES, &|lines| {
+        // SAFETY: the ranges are disjoint and lie inside `out`.
+        let part = unsafe { at.slice(lines.start * len, lines.len() * len) };
+        each(lines.start, part);
+    });
 }
 
 /// Whether Pillow 13 resizes an image of the size `from` to the size `to`
@@ -330,18 +366,24 @@ fn down_first(from: (usize, usize), to: (usize, usize)) -> bool {
 }
 
 /// [`resize`], or torchvision's where `torch` is set.
-fn resize_with(image: &Image, width: usize, height: usize, filter: Filter, torch: bool) -> Image {
+fn resize_with(
+    pool: &ThreadPool,
+    image: &Image,
+    (width, height): (usize, usize),
+    filter: Filter,
+    torch: bool,
+) -> Image {
     let from = (image.width(), image.height());
     if (width, height) == from {
         return image.clone();
     }
     let pixels = image.pixels();
     let pixels = if !torch && down_first(from, (width, height)) {
-        let short = down(pixels, from, height, filter, torch);
-        across(&short, (from.0, height), width, filter, torch)
+        let short = down(pool, pixels, from, height, (filter, torch));
+        across(pool, &short, (from.0, height), width, (filter, torch))
     } else {
-        let narrow = across(pixels, from, width, filter, torch);
-        down(&narrow, (width, from.1), height, filter, torch)
+        let narrow = across(pool, pixels, from, width, (filter, torch));
+        down(pool, &narrow, (width, from.1), height, (filter, torch))
     };
     Image::new(width, height, pixels).expect("the sizes were made for the pixels")
 }
@@ -349,36 +391,37 @@ fn resize_with(image: &Image, width: usize, height: usize, filter: Filter, torch
 /// The pass over the rows of `pixels`, an image of `in_width` by `height`:
 /// each row resized to `width` pixels and rounded to bytes.
 fn across(
+    pool: &ThreadPool,
     pixels: &[u8],
     (in_width, height): (usize, usize),
     width: usize,
-    filter: Filter,
-    torch: bool,
+    (filter, torch): (Filter, bool),
 ) -> Vec<u8> {
     if width == in_width {
         return pixels.to_vec();
     }
     let weights = Weights::new(in_width, width, filter, torch);
     let mut out = vec![0u8; width * height * 3];
-    for y in 0..height {
-        pulse::beat_at(y, 32);
-        let row = &pixels[y * in_width * 3..(y + 1) * in_width * 3];
-        for x in 0..width {
-            let (first, count) = (weights.first[x], weights.count[x]);
-            let k = &weights.weights[x * weights.width..];
-            let mut sums = [1i32 << (PRECISION - 1); 3];
-            for (i, &weight) in k[..count].iter().enumerate() {
-                let pixel = &row[(first + i) * 3..(first + i) * 3 + 3];
-                for (sum, &value) in sums.iter_mut().zip(pixel) {
-                    *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
+    in_lines(pool, &mut out, width * 3, &|first_line, out| {
+        pulse::beat();
+        let rows = pixels[first_line * in_width * 3..].chunks(in_width * 3);
+        for (out, row) in out.chunks_mut(width * 3).zip(rows) {
+            for (x, out) in out.chunks_mut(3).enumerate() {
+                let (first, count) = (weights.first[x], weights.count[x]);
+                let k = &weights.weights[x * weights.width..];
+                let mut sums = [1i32 << (PRECISION - 1); 3];
+                for (i, &weight) in k[..count].iter().enumerate() {
+                    let pixel = &row[(first + i) * 3..(first + i) * 3 + 3];
+                    for (sum, &value) in sums.iter_mut().zip(pixel) {
+                        *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
+                    }
+                }
+                for (out, sum) in out.iter_mut().zip(sums) {
+                    *out = to_byte(sum);
                 }
             }
-            let at = (y * width + x) * 3;
-            for (channel, sum) in sums.into_iter().enumerate() {
-                out[at + channel] = to_byte(sum);
-            }
         }
-    }
+    });
     out
 }
 
@@ -386,11 +429,11 @@ fn across(
 /// `in_height`: each column resized to `height` pixels and rounded to
 /// bytes. It goes over the image row by row, as memory lies.
 fn down(
+    pool: &ThreadPool,
     pixels: &[u8],
     (width, in_height): (usize, usize),
     height: usize,
-    filter: Filter,
-    torch: bool,
+    (filter, torch): (Filter, bool),
 ) -> Vec<u8> {
     if height == in_height {
         return pixels.to_vec();
@@ -398,22 +441,25 @@ fn down(
     let weights = Weights::new(in_height, height, filter, torch);
     let row_len = width * 3;
     let mut out = vec![0u8; row_len * height];
-    let mut sums = vec![0i32; row_len];
-    for (y, out_row) in out.chunks_mut(row_len).enumerate() {
-        pulse::beat_at(y, 32);
-        let (first, count) = (weights.first[y], weights.count[y]);
-        let k = &weights.weights[y * weights.width..];
-        sums.fill(1 << (PRECISION - 1));
-        for (i, &weight) in k[..count].iter().enumerate() {
-            let row = &pixels[(first + i) * row_len..(first + i + 1) * row_len];
-            for (sum, &value) in sums.iter_mut().zip(row) {
-                *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
+    in_lines(pool, &mut out, row_len, &|first_line, out| {
+        pulse::beat();
+        let mut sums = vec![0i32; row_len];
+        for (line, out_row) in out.chunks_mut(row_len).enumerate() {
+            let y = first_line + line;
+            let (first, count) = (weights.first[y], weights.count[y]);
+            let k = &weights.weights[y * weights.width..];
+            sums.fill(1 << (PRECISION - 1));
+            for (i, &weight) in k[..count].iter().enumerate() {
+                let row = &pixels[(first + i) * row_len..(first + i + 1) * row_len];
+                for (sum, &value) in sums.iter_mut().zip(row) {
+                    *sum = sum.wrapping_add(i32::from(value).wrapping_mul(weight));
+                }
+            }
+            for (byte, &sum) in out_row.iter_mut().zip(&sums) {
+                *byte = to_byte(sum);
             }
         }
-        for (byte, &sum) in out_row.iter_mut().zip(&sums) {
-            *byte = to_byte(sum);
-        }
-    }
+    });
     out
 }
 
@@ -455,6 +501,7 @@ pub(crate) fn smart_size(
 /// and padded with `color` to that size, centered: `mtmd`'s padding that
 /// rounds the fitted size up.
 pub(crate) fn fit_and_pad(
+    pool: &ThreadPool,
     image: &Image,
     width: usize,
     height: usize,
@@ -470,13 +517,8 @@ pub(crate) fn fit_and_pad(
     let scale = scale_w.min(scale_h);
     let fitted_w = ((image.width() as f32 * scale).ceil() as usize).clamp(1, width);
     let fitted_h = ((image.height() as f32 * scale).ceil() as usize).clamp(1, height);
-    let fitted = resize(image, fitted_w, fitted_h, filter);
-    let mut pixels: Vec<u8> = color
-        .iter()
-        .copied()
-        .cycle()
-        .take(width * height * 3)
-        .collect();
+    let fitted = resize(pool, image, fitted_w, fitted_h, filter);
+    let mut pixels = color.repeat(width * height);
     let (left, top) = ((width - fitted_w) / 2, (height - fitted_h) / 2);
     for y in 0..fitted_h {
         let from = &fitted.pixels()[y * fitted_w * 3..(y + 1) * fitted_w * 3];
@@ -491,6 +533,7 @@ pub(crate) fn fit_and_pad(
 /// `ImageOps.pad` makes it: the fitted side and the margin before it
 /// rounded half to even, in double precision as Python computes them.
 pub(crate) fn pillow_pad(
+    pool: &ThreadPool,
     image: &Image,
     width: usize,
     height: usize,
@@ -512,18 +555,13 @@ pub(crate) fn pillow_pad(
         ),
         _ => (width, height),
     };
-    let fitted = resize(image, fitted_w, fitted_h, filter);
+    let fitted = resize(pool, image, fitted_w, fitted_h, filter);
     if (fitted_w, fitted_h) == (width, height) {
         return fitted;
     }
     let margin = |room: usize| (room as f64 * 0.5).round_ties_even() as usize;
     let (left, top) = (margin(width - fitted_w), margin(height - fitted_h));
-    let mut pixels: Vec<u8> = color
-        .iter()
-        .copied()
-        .cycle()
-        .take(width * height * 3)
-        .collect();
+    let mut pixels = color.repeat(width * height);
     for y in 0..fitted_h {
         let from = &fitted.pixels()[y * fitted_w * 3..(y + 1) * fitted_w * 3];
         let at = ((top + y) * width + left) * 3;
@@ -594,7 +632,12 @@ pub(crate) fn resize_floats(
 /// `INTER_CUBIC`, across and then down: four pixels either way whatever the
 /// size, so a smaller image is not smoothed. The values are not rounded or cut
 /// to a byte's range. Three floats a pixel, line by line.
-pub(crate) fn resize_opencv(image: &Image, width: usize, height: usize) -> Vec<f32> {
+pub(crate) fn resize_opencv(
+    pool: &ThreadPool,
+    image: &Image,
+    width: usize,
+    height: usize,
+) -> Vec<f32> {
     // For each pixel of a side, the four it is made of and their weights. A
     // place outside the image is its edge.
     let taps = |from: usize, to: usize| -> Vec<([usize; 4], [f32; 4])> {
@@ -615,27 +658,32 @@ pub(crate) fn resize_opencv(image: &Image, width: usize, height: usize) -> Vec<f
     };
     let columns = taps(image.width(), width);
     let mut wide = vec![0f32; image.height() * width * 3];
-    let lines = image.pixels().chunks_exact(image.width() * 3);
-    for (line, out) in lines.zip(wide.chunks_exact_mut(width * 3)) {
-        for ((pixels, weights), out) in columns.iter().zip(out.chunks_exact_mut(3)) {
-            for (channel, out) in out.iter_mut().enumerate() {
-                let parts = pixels.iter().zip(weights);
-                *out = parts
-                    .map(|(&x, &weight)| f32::from(line[x * 3 + channel]) * weight)
-                    .sum();
+    in_lines(pool, &mut wide, width * 3, &|first, wide| {
+        let lines = image.pixels()[first * image.width() * 3..].chunks_exact(image.width() * 3);
+        for (line, out) in lines.zip(wide.chunks_exact_mut(width * 3)) {
+            for ((pixels, weights), out) in columns.iter().zip(out.chunks_exact_mut(3)) {
+                for (channel, out) in out.iter_mut().enumerate() {
+                    let parts = pixels.iter().zip(weights);
+                    *out = parts
+                        .map(|(&x, &weight)| f32::from(line[x * 3 + channel]) * weight)
+                        .sum();
+                }
             }
         }
-    }
+    });
     let mut out = vec![0f32; height * width * 3];
     let rows = taps(image.height(), height);
-    for ((lines, weights), out) in rows.iter().zip(out.chunks_exact_mut(width * 3)) {
-        for (&y, &weight) in lines.iter().zip(weights) {
-            let line = &wide[y * width * 3..][..width * 3];
-            for (out, &value) in out.iter_mut().zip(line) {
-                *out += value * weight;
+    in_lines(pool, &mut out, width * 3, &|first, out| {
+        let rows = rows[first..].iter();
+        for ((lines, weights), out) in rows.zip(out.chunks_exact_mut(width * 3)) {
+            for (&y, &weight) in lines.iter().zip(weights) {
+                let line = &wide[y * width * 3..][..width * 3];
+                for (out, &value) in out.iter_mut().zip(line) {
+                    *out += value * weight;
+                }
             }
         }
-    }
+    });
     out
 }
 
@@ -691,10 +739,11 @@ mod tests {
 
     #[test]
     fn a_resize_keeps_flat_colors_and_sizes() {
+        let pool = ThreadPool::new(3);
         let flat = Image::new(5, 3, [10u8, 200, 30].repeat(15)).unwrap();
         for filter in [Filter::Bilinear, Filter::Bicubic, Filter::Lanczos] {
             for (w, h) in [(7, 9), (2, 2), (5, 1), (1, 3)] {
-                let out = resize(&flat, w, h, filter);
+                let out = resize(&pool, &flat, w, h, filter);
                 assert_eq!((out.width(), out.height()), (w, h));
                 assert!(
                     out.pixels().chunks(3).all(|p| p == [10, 200, 30]),
@@ -717,13 +766,14 @@ mod tests {
 
     #[test]
     fn opencvs_cubic_takes_four_pixels_and_keeps_floats() {
+        let pool = ThreadPool::new(3);
         // A row whose fourth pixel alone is bright, halved: each new pixel lies
         // between two and weighs the four around it -3, 19, 19 and -3 in 32.
         // Pillow's filter, widened to eight, would reach it from the first.
         let mut pixels = vec![0u8; 8 * 3];
         pixels[3 * 3..3 * 3 + 3].copy_from_slice(&[32, 64, 96]);
         let image = Image::new(8, 1, pixels).unwrap();
-        let out = resize_opencv(&image, 4, 1);
+        let out = resize_opencv(&pool, &image, 4, 1);
         let red: Vec<f32> = out.chunks(3).map(|pixel| pixel[0]).collect();
         assert_eq!(red, [0.0, 19.0, -3.0, 0.0]);
         assert_eq!(out[3 + 1], 38.0);
@@ -732,7 +782,7 @@ mod tests {
         let mut pixels = vec![0u8; 2 * 2 * 3];
         (pixels[3], pixels[6]) = (255, 255);
         let image = Image::new(2, 2, pixels).unwrap();
-        let red = resize_opencv(&image, 4, 4);
+        let red = resize_opencv(&pool, &image, 4, 4);
         let expected = [-0.233_184_81f32, 0.168_884_28, 0.831_115_7, 1.233_184_8];
         for (pixel, expected) in red.chunks(3).zip(expected) {
             assert!((pixel[0] / 255.0 - expected).abs() < 1e-6, "{pixel:?}");
@@ -740,9 +790,9 @@ mod tests {
         // The same size leaves an image as it is, and a flat one stays flat.
         let image = gradient(9, 5);
         let same: Vec<f32> = image.pixels().iter().map(|&v| f32::from(v)).collect();
-        assert_eq!(resize_opencv(&image, 9, 5), same);
+        assert_eq!(resize_opencv(&pool, &image, 9, 5), same);
         let flat = Image::new(5, 3, [10u8, 200, 30].repeat(15)).unwrap();
-        for pixel in resize_opencv(&flat, 11, 7).chunks(3) {
+        for pixel in resize_opencv(&pool, &flat, 11, 7).chunks(3) {
             let apart = pixel.iter().zip([10.0f32, 200.0, 30.0]);
             assert!(apart.map(|(a, b)| (a - b).abs()).sum::<f32>() < 1e-3);
         }
@@ -750,6 +800,7 @@ mod tests {
 
     #[test]
     fn the_weights_are_pillows() {
+        let pool = ThreadPool::new(3);
         // Halving a row averages pairs: Pillow's bilinear filter widens to
         // two pixels either side and weighs them 1/8, 3/8, 3/8, 1/8.
         let weights = Weights::new(8, 4, Filter::Bilinear, false);
@@ -761,7 +812,7 @@ mod tests {
             .collect();
         assert_eq!(row, [0.125, 0.375, 0.375, 0.125]);
         let image = gradient(16, 8);
-        let half = resize(&image, 8, 4, Filter::Bicubic);
+        let half = resize(&pool, &image, 8, 4, Filter::Bicubic);
         assert_eq!((half.width(), half.height()), (8, 4));
     }
 
@@ -772,6 +823,7 @@ mod tests {
     /// so still goes across first.
     #[test]
     fn a_resize_has_pillow_13s_bytes() {
+        let pool = ThreadPool::new(3);
         let filters = [Filter::Bilinear, Filter::Bicubic, Filter::Lanczos];
         #[rustfmt::skip]
         let cases = [
@@ -794,7 +846,7 @@ mod tests {
                 .collect();
             let image = Image::new(from.0, from.1, noise).unwrap();
             for (filter, want) in filters.into_iter().zip(hashes) {
-                let out = resize(&image, to.0, to.1, filter);
+                let out = resize(&pool, &image, to.0, to.1, filter);
                 let hash = out
                     .pixels()
                     .iter()
@@ -822,8 +874,9 @@ mod tests {
 
     #[test]
     fn padding_centers_the_fitted_image() {
+        let pool = ThreadPool::new(3);
         let image = Image::new(4, 2, vec![255; 24]).unwrap();
-        let out = fit_and_pad(&image, 4, 4, Filter::Bilinear, [0, 0, 0]);
+        let out = fit_and_pad(&pool, &image, 4, 4, Filter::Bilinear, [0, 0, 0]);
         let rows: Vec<u8> = (0..4).map(|y| out.get(0, y)[0]).collect();
         assert_eq!(rows, [0, 255, 255, 0]);
         let planes = normalize(&out, [0.5; 3], [0.5; 3]);
@@ -832,6 +885,7 @@ mod tests {
 
     #[test]
     fn pillows_pad_rounds_halves_to_even() {
+        let pool = ThreadPool::new(3);
         // Where Pillow's ImageOps.pad puts a white image of each size in a
         // gray square of 1,024: left, top, width and height.
         let cases = [
@@ -843,7 +897,7 @@ mod tests {
         ];
         for ((width, height), (left, top, w, h)) in cases {
             let image = Image::new(width, height, vec![255; width * height * 3]).unwrap();
-            let out = pillow_pad(&image, 1024, 1024, Filter::Bicubic, [127; 3]);
+            let out = pillow_pad(&pool, &image, 1024, 1024, Filter::Bicubic, [127; 3]);
             let white = |x: usize, y: usize| out.pixels()[(y * 1024 + x) * 3] > 200;
             let (xs, ys): (Vec<usize>, Vec<usize>) = (0..1024 * 1024)
                 .map(|at| (at % 1024, at / 1024))

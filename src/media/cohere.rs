@@ -83,7 +83,13 @@ impl Cohere {
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Vec<Piece>> {
         let tile = self.siglip.image_size();
         let (across, down) = resize::grid_of_tiles(image.width(), image.height(), tile, self.most);
-        let refined = resize::resize_torch(image, across * tile, down * tile, Filter::Bicubic);
+        let refined = resize::resize_torch(
+            projector.pool(),
+            image,
+            across * tile,
+            down * tile,
+            Filter::Bicubic,
+        );
         let mut tiles = Vec::with_capacity(across * down + 1);
         for y in 0..down {
             for x in 0..across {
@@ -92,7 +98,13 @@ impl Cohere {
         }
         drop(refined);
         if tiles.len() > 1 {
-            tiles.push(resize::resize_torch(image, tile, tile, Filter::Bicubic));
+            tiles.push(resize::resize_torch(
+                projector.pool(),
+                image,
+                tile,
+                tile,
+                Filter::Bicubic,
+            ));
         }
         let id = media_id(projector, image);
         let mut pieces = Vec::with_capacity(2 * tiles.len());

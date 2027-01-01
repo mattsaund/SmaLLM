@@ -128,6 +128,7 @@ impl InternVl {
         if image.width() > tile || image.height() > tile {
             let (across, down) = self.best_grid(image.width(), image.height());
             let refined = resize::fit_and_pad(
+                projector.pool(),
                 image,
                 across * tile,
                 down * tile,
@@ -142,7 +143,7 @@ impl InternVl {
                 }
             }
         }
-        let overview = resize::resize(image, tile, tile, Filter::Bicubic);
+        let overview = resize::resize(projector.pool(), image, tile, tile, Filter::Bicubic);
         pieces.push(Piece::Media(self.tile(projector, &overview, id, 0)?));
         Ok(pieces)
     }

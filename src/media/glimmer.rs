@@ -148,7 +148,7 @@ impl Glimmer {
             square,
         );
         let (width, height) = (squares_across * square, squares_down * square);
-        let resized = resize::resize(image, width, height, Filter::Lanczos);
+        let resized = resize::resize(projector.pool(), image, width, height, Filter::Lanczos);
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         let d = self.vit.width;
         let (across, down) = (width / patch, height / patch);

@@ -335,14 +335,28 @@ impl Llava {
         let size = self.common.image_size;
         let id = media_id(projector, image);
         if self.resolutions.is_empty() {
-            let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, self.pad);
+            let square = resize::fit_and_pad(
+                projector.pool(),
+                image,
+                size,
+                size,
+                Filter::Bicubic,
+                self.pad,
+            );
             return Ok(vec![Piece::Media(self.tile(projector, &square, id, 0)?)]);
         }
         let mut pieces = Vec::new();
         if image.width() > size || image.height() > size {
             let (width, height) =
                 resize::best_resolution(image.width(), image.height(), &self.resolutions);
-            let refined = resize::fit_and_pad(image, width, height, Filter::Bicubic, [0, 0, 0]);
+            let refined = resize::fit_and_pad(
+                projector.pool(),
+                image,
+                width,
+                height,
+                Filter::Bicubic,
+                [0, 0, 0],
+            );
             let across = width / size;
             for y in 0..height / size {
                 for x in 0..across {
@@ -352,7 +366,7 @@ impl Llava {
                 }
             }
         }
-        let overview = resize::resize(image, size, size, Filter::Bicubic);
+        let overview = resize::resize(projector.pool(), image, size, size, Filter::Bicubic);
         pieces.push(Piece::Media(self.tile(projector, &overview, id, 0)?));
         Ok(pieces)
     }

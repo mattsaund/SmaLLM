@@ -168,7 +168,13 @@ impl Step3 {
             true => {
                 let scale = self.longest as f64 / w.max(h) as f64;
                 let (new_w, new_h) = ((w as f64 * scale) as usize, (h as f64 * scale) as usize);
-                shrunk = resize::resize(image, new_w.max(1), new_h.max(1), Filter::Bilinear);
+                shrunk = resize::resize(
+                    projector.pool(),
+                    image,
+                    new_w.max(1),
+                    new_h.max(1),
+                    Filter::Bilinear,
+                );
                 &shrunk
             }
             false => image,
@@ -182,7 +188,8 @@ impl Step3 {
             let source = match (crop_w, crop_h) == (w, h) {
                 true => image,
                 false => {
-                    stretched = resize::resize(image, crop_w, crop_h, Filter::Bilinear);
+                    stretched =
+                        resize::resize(projector.pool(), image, crop_w, crop_h, Filter::Bilinear);
                     &stretched
                 }
             };

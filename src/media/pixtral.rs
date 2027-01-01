@@ -195,7 +195,7 @@ impl Pixtral {
     }
 
     /// The image as the encoder reads it: its planes, width and height.
-    fn prepared(&self, image: &Image) -> (Vec<f32>, usize, usize) {
+    fn prepared(&self, projector: &Projector, image: &Image) -> (Vec<f32>, usize, usize) {
         let align = self.common.patch_size * self.merge;
         let (width, height) = self.sizing.size(image.width(), image.height(), align);
         let (mean, std) = (self.common.mean, self.common.std);
@@ -203,14 +203,21 @@ impl Pixtral {
             Sizing::Edge {
                 fit: Fit::OpenCv, ..
             } => {
-                let floats = resize::resize_opencv(image, width, height);
+                let floats = resize::resize_opencv(projector.pool(), image, width, height);
                 let planes = resize::normalize_floats(&floats, mean, std);
                 return (planes, width, height);
             }
             Sizing::Edge {
                 fit: Fit::Floored, ..
-            } => resize::resize(image, width, height, Filter::Bicubic),
-            _ => resize::fit_and_pad(image, width, height, Filter::Bicubic, [0, 0, 0]),
+            } => resize::resize(projector.pool(), image, width, height, Filter::Bicubic),
+            _ => resize::fit_and_pad(
+                projector.pool(),
+                image,
+                width,
+                height,
+                Filter::Bicubic,
+                [0, 0, 0],
+            ),
         };
         (resize::normalize(&resized, mean, std), width, height)
     }
@@ -218,7 +225,7 @@ impl Pixtral {
     /// The rows of an image, followed by `[IMG_END]` for Pixtral.
     pub fn encode(&self, projector: &Projector, image: &Image) -> Result<Arc<Media>> {
         let patch = self.common.patch_size;
-        let (planes, width, height) = self.prepared(image);
+        let (planes, width, height) = self.prepared(projector, image);
         let (across, down) = (width / patch, height / patch);
         let x = self.patches.apply(projector, &planes, width, height);
         let d = self.vit.width;

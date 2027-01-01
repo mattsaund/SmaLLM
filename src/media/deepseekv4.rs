@@ -137,8 +137,10 @@ impl DeepseekV4 {
             None => plan_grid(iw, ih, patch, self.merge, MAX_ROWS, self.min_pixels),
         };
         let padded = match self.pad.is_some() && iw >= MAX_RATIO_V4 * ih {
-            true => resize::resize(image, width, height, Filter::Bicubic),
-            false => resize::pillow_pad(image, width, height, Filter::Bicubic, PAD),
+            true => resize::resize(projector.pool(), image, width, height, Filter::Bicubic),
+            false => {
+                resize::pillow_pad(projector.pool(), image, width, height, Filter::Bicubic, PAD)
+            }
         };
         let mut planes = resize::normalize(&padded, self.common.mean, self.common.std);
         planes.iter_mut().for_each(|value| *value = to_bf16(*value));

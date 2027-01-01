@@ -130,7 +130,7 @@ impl MageVl {
             self.min_pixels,
             self.max_pixels,
         )?;
-        let resized = resize::resize(image, width, height, Filter::Bicubic);
+        let resized = resize::resize(projector.pool(), image, width, height, Filter::Bicubic);
         let planes = resize::normalize(&resized, self.common.mean, self.common.std);
         drop(resized);
         let (across, down) = (width / patch, height / patch);

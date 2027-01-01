@@ -153,11 +153,22 @@ impl NemotronVision {
                 let factor = patch * self.merge;
                 let (w, h) =
                     resize::kept_shape(image.width(), image.height(), factor, min, max, false);
-                (resize::resize(image, w, h, Filter::Bicubic), w, h)
+                (
+                    resize::resize(projector.pool(), image, w, h, Filter::Bicubic),
+                    w,
+                    h,
+                )
             }
             None => {
                 let size = self.common.image_size;
-                let square = resize::fit_and_pad(image, size, size, Filter::Bicubic, [0, 0, 0]);
+                let square = resize::fit_and_pad(
+                    projector.pool(),
+                    image,
+                    size,
+                    size,
+                    Filter::Bicubic,
+                    [0, 0, 0],
+                );
                 (square, size, size)
             }
         };
