@@ -142,13 +142,14 @@ impl Book {
         let journal_error =
             |error: io::Error| Failure::of_system(&journal_path.display().to_string(), &error);
         let notes = Journal::past(&journal_path).map_err(journal_error)?;
-        if notes
-            .as_ref()
-            .is_some_and(|notes| notes.head.job != plan.job)
-        {
+        if let Some(notes) = notes.as_ref().filter(|notes| notes.head.job != plan.job) {
+            let differences = match &notes.head.settings.differences(&plan.settings)[..] {
+                [] => "another model or other settings".to_string(),
+                differences => format!("other settings: {}", differences.join(", ")),
+            };
             return Err(Failure::never(format!(
-                "{} is from a job with another model or other settings. Use those again, name \
-                 another file for the results, or delete it",
+                "{} is from a job with {differences}. Use the same again, name another file for \
+                 the results, or delete it",
                 journal_path.display()
             )));
         }
@@ -163,6 +164,7 @@ impl Book {
         } = notes.unwrap_or_else(|| Notes {
             head: Head {
                 job: plan.job.clone(),
+                settings: plan.settings.clone(),
                 time: plan.time,
                 checks: plan.checks,
             },

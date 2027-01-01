@@ -862,7 +862,14 @@ else: a request without a `seed` gets one made from these. So the number of
 threads and of requests at once may be another one each time. Another device, or
 another kind of processor, may go on with the job as well. Its sums end in other
 digits, so a new answer may turn out differently there. With another model or
-other settings the program refuses to go on, since the results would be a mix.
+other settings the program refuses to go on, since the results would be a mix. It
+says what is different, for example "--temp was 0.3 and is not set".
+
+Settings come from the settings file as well (`smallm config`), and the program says
+which of them it took from there. A service that runs without a home folder has no such
+file, so the same command may be another job there. `SMALLM_CONFIG=/etc/smallm.conf`
+names one for both, and with `/dev/null` there is none. What is set to its default
+counts as not set.
 
 A request that ends the program each time, for want of memory say, would keep a
 job from ever being done. After `--tries` runs in a row (3) that ended before it

@@ -5,7 +5,7 @@
 //!
 //! | Entry                                            | What it says                             |
 //! |--------------------------------------------------|------------------------------------------|
-//! | `{"job": J, "time": T}`                          | The first two lines, both the same: which job this is, and when it began. With `"checks": true` only what was checked counts. |
+//! | `{"job": J, "time": T, "settings": [[NAME, VALUE], ...]}` | The first two lines, both the same: which job this is, when it began, and what its answers depend on. With `"checks": true` only what was checked counts. |
 //! | `{"begun": N, "kept": B}`                        | Work on request N begins, with B bytes of its context. Without them there is none. |
 //! | `{"request": N, "answer": A, "from": F, "tokens": [...]}` | The tokens of answer A from place F on. |
 //! | `{"context": N}`                                 | More of the context of request N was saved (`contexts.rs`). |
@@ -32,6 +32,7 @@ use smallm::files;
 use smallm::json::Json;
 
 use super::request::digest;
+use super::settings::Settings;
 use crate::crc32::Sum;
 
 /// The longest journal, unless what counts in it is longer.
@@ -55,8 +56,9 @@ pub struct Past {
 /// What a journal says about the job.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Head {
-    /// Which job this is.
+    /// Which job this is, and the settings that this name is made of.
     pub job: String,
+    pub settings: Settings,
     /// When it began, in seconds since 1970.
     pub time: u64,
     /// Whether the model is checked. What was made since the last check does not
@@ -95,10 +97,9 @@ fn line(entry: &Json) -> String {
 fn first_of(head: &Head) -> Json {
     let job = ("job", Json::string(&head.job));
     let time = ("time", Json::Number(head.time as f64));
-    match head.checks {
-        true => Json::object([job, time, ("checks", Json::Bool(true))]),
-        false => Json::object([job, time]),
-    }
+    let checks = head.checks.then_some(("checks", Json::Bool(true)));
+    let settings = ("settings", head.settings.to_json());
+    Json::object([job, time].into_iter().chain(checks).chain([settings]))
 }
 
 /// What stands below everything that was checked.
@@ -135,6 +136,10 @@ fn read(text: &[u8]) -> Option<Notes> {
     let head = entries.iter().find_map(|entry| {
         Some(Head {
             job: entry.get("job")?.as_str()?.to_string(),
+            settings: entry
+                .get("settings")
+                .and_then(Settings::read)
+                .unwrap_or_default(),
             time: entry.get("time")?.as_usize()? as u64,
             checks: entry.get("checks").is_some(),
         })
@@ -366,8 +371,11 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("smallm-journal-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.join("job");
+        let mut settings = Settings::default();
+        settings.add("temp", "0.3".to_string());
         let mut head = Head {
             job: "abc".to_string(),
+            settings,
             time: 1_798_000_000,
             checks: false,
         };

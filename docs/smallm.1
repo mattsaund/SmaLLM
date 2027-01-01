@@ -543,6 +543,8 @@ The urls are /v1/chat/completions, /v1/completions, /v1/responses, /v1/embedding
 .PP
 The job may be stopped, killed or lose its power at any time. The same command then goes on where it was, in the middle of an answer too, and the results are those of a job that was never broken off, to the byte. The number of threads may be another one each time. Until the job is done, <results>.journal keeps what is not in the results yet, and a checksum of each result that is. One that was damaged is made again. For requests that were broken off <results>.context\-N keeps what the model has come to, so their prompts need not be read again.
 .PP
+The answers depend on the requests, the model and the options, and a run with others does not go on with the job but says what differs. Options come from the settings file too ('smallm config'), which a service without a home folder does not have. SMALLM_CONFIG names it, or an empty file.
+.PP
 The program ends with one of these, or by a crash, after which the same command goes on too:
 .TP
 \fB0\fR

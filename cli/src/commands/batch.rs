@@ -18,13 +18,14 @@ use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, load_model, serve,
 };
 use crate::args::{self, Args, Spec, value};
-use crate::batch::request::{Line, Wanted, digest};
+use crate::batch::request::{Line, Wanted};
+use crate::batch::settings::{FILES, MODEL, Settings, shown};
 use crate::batch::{self, Job, Plan, reply};
 use crate::failure::{AGAIN, Failure};
 use crate::server::http::{InJob, Request};
 use crate::watch::{Kind, STALL_LIMIT, WATCH, stall_limit};
 use crate::weights::{CHECK_WEIGHTS, Weights};
-use crate::{models, term};
+use crate::{config, models, term};
 
 /// Seconds between two saves when the command line does not say.
 const SAVE_EVERY: f64 = 5.0;
@@ -92,10 +93,6 @@ const HARMLESS: [&str; 15] = [
     "stall-limit",
 ];
 
-/// Options that name files. What is in them belongs to the job, and not where
-/// they are.
-const FILES: [&str; 4] = ["lora", "control-vector", "mmproj", "chat-template-file"];
-
 fn specs() -> Vec<Spec> {
     SPECS
         .into_iter()
@@ -125,6 +122,10 @@ pub fn help() -> String {
          checksum of each result that is. One that was damaged is made again.\n\
          For requests that were broken off <results>.context-N keeps what the\n\
          model has come to, so their prompts need not be read again.\n\n\
+         The answers depend on the requests, the model and the options, and a run\n\
+         with others does not go on with the job but says what differs. Options\n\
+         come from the settings file too ('smallm config'), which a service without\n\
+         a home folder does not have. SMALLM_CONFIG names it, or an empty file.\n\n\
          The program ends with one of these, or by a crash, after which the same\n\
          command goes on too:\n\n\
          \x20 0    every request has its result\n\
@@ -171,6 +172,17 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     let model = models::locate(name).map_err(Failure::never)?;
     let id = models::name_of(&model);
     let found = models::find(name).map_err(Failure::never)?;
+    // A service may have no such file, and then the same command is another job.
+    let of_file = args.settings_of_files(&not_by_value());
+    if !of_file.is_empty() {
+        let one = |(name, value): &(&str, &str)| format!("{name} {}", shown(&[value]));
+        let all: Vec<String> = of_file.iter().map(one).collect();
+        eprintln!(
+            "settings of {}: {}",
+            config::path().display(),
+            all.join(", ")
+        );
+    }
     let args = found.settle(&args);
     let model = found.path;
     let name = &*model.to_string_lossy();
@@ -180,10 +192,12 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
         Some(path) => Some(Weights::verify(Path::new(path))?),
         None => None,
     };
+    let settings = settings_of(&model, &id, &args)?;
     let plan = Plan {
         requests: PathBuf::from(requests),
         results: PathBuf::from(results),
-        job: name_of(&model, &id, &args)?,
+        job: settings.name(),
+        settings,
         time: now(),
         parallel: serve::parallel(&args)
             .map_err(Failure::never)?
@@ -274,18 +288,25 @@ fn now() -> u64 {
     })
 }
 
-/// A name for the jobs that this model does with these settings. Another model,
-/// or another setting that an answer may depend on, has another name.
-fn name_of(model: &Path, id: &str, args: &Args) -> Result<String, Failure> {
+/// The options that say how a job runs, or name a file whose contents count.
+fn not_by_value() -> Vec<&'static str> {
+    HARMLESS.into_iter().chain(FILES).collect()
+}
+
+/// All that the answers of this model with these options may depend on.
+fn settings_of(model: &Path, id: &str, args: &Args) -> Result<Settings, Failure> {
     let contents = |path: &Path| {
         fingerprint(path).map_err(|error| Failure::of_system(&path.display().to_string(), &error))
     };
-    let mut parts = vec!["smallm batch 1".to_string(), id.to_string()];
+    let mut settings = Settings::default();
+    let mut named = id.to_string();
     for file in models::files(model) {
-        parts.push(contents(&file)?);
+        named = format!("{named} {}", contents(&file)?);
     }
-    let except: Vec<&str> = HARMLESS.into_iter().chain(FILES).collect();
-    parts.push(args.settings(&except));
+    settings.add(MODEL, named);
+    for (name, value) in args.settings(&not_by_value()) {
+        settings.add(name, value.to_string());
+    }
     for option in FILES {
         for given in args.all(option) {
             // Adapters come in lists, with how much of each is added.
@@ -303,13 +324,12 @@ fn name_of(model: &Path, id: &str, args: &Args) -> Result<String, Failure> {
                     _ => vec![PathBuf::from(path)],
                 };
                 for file in files {
-                    parts.push(format!("{option} {} {scale}", contents(&file)?));
+                    settings.add(option, format!("{} {scale}", contents(&file)?));
                 }
             }
         }
     }
-    let parts: Vec<&[u8]> = parts.iter().map(|part| part.as_bytes()).collect();
-    Ok(digest(&parts))
+    Ok(settings)
 }
 
 /// What tells a file from others: its size and what is in it. Of a large one

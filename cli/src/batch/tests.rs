@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::book::{Book, journal_of};
 use super::request::{Line, Lines};
+use super::settings::Settings;
 use super::{Done, Job, Plan, open, reply};
 use crate::crc32::Sum;
 use crate::failure::Failure;
@@ -36,10 +37,13 @@ impl Folder {
         };
         let text: String = (0..count).map(line).collect();
         std::fs::write(&requests, text).unwrap();
+        let mut settings = Settings::default();
+        settings.add("system", job.to_string());
         Plan {
             requests,
             results: self.0.join("results.jsonl"),
             job: job.to_string(),
+            settings,
             time: 1_798_000_000,
             parallel: 3,
             save_every: Duration::from_millis(3),
@@ -218,6 +222,16 @@ fn a_job_goes_on_from_any_moment() {
         }
     }
     assert!(went_on > moments.len(), "{went_on}");
+
+    // A job with other settings says so, and leaves all of it as it is.
+    let (results, kept) = moments.iter().find(|(_, kept)| kept.is_some()).unwrap();
+    std::fs::write(&plan.results, results).unwrap();
+    std::fs::write(&journal, kept.as_ref().unwrap()).unwrap();
+    let other = run(&folder.plan(60, "b"), &|_| {}).unwrap_err();
+    let says = "other settings: --system was a and is b.";
+    assert!(!other.again && other.message.contains(says), "{other:?}");
+    assert_eq!(read(&plan.results), *results);
+    assert_eq!(read(&journal), *kept.as_ref().unwrap());
 
     // Zeros where the drive kept a block from being written, and a bit that
     // was flipped.

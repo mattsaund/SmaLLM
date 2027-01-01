@@ -304,22 +304,26 @@ impl Args {
             .collect()
     }
 
-    /// Every option that is set, by a name and its value, a line each and in
-    /// the order of their names. Those in `except` are left out.
-    pub fn settings(&self, except: &[&str]) -> String {
-        let set = self
-            .options
-            .iter()
-            .filter(|(name, _)| !except.contains(name));
-        let mut lines: Vec<(&str, usize, String)> = set
-            .enumerate()
-            .map(|(at, (name, value))| {
-                let value = value.as_deref().unwrap_or("");
-                (*name, at, format!("{name}={value}\n"))
-            })
-            .collect();
-        lines.sort();
-        lines.into_iter().map(|(_, _, line)| line).collect()
+    /// The name and the value of every option that is set, in the order of their
+    /// names. Those in `except` are left out, and so is one with the value that it
+    /// has anyway: a settings file may say that of many.
+    pub fn settings(&self, except: &[&str]) -> Vec<(&'static str, &str)> {
+        let all = self.options.iter();
+        let all = all.map(|(name, value)| (*name, value.as_deref().unwrap_or("")));
+        let counts = |&(name, value): &(&'static str, &str)| {
+            !except.contains(&name) && !crate::config::is_default(name, value)
+        };
+        let mut settings: Vec<(&'static str, &str)> = all.filter(counts).collect();
+        // One that is there twice keeps its order.
+        settings.sort_by_key(|&(name, _)| name);
+        settings
+    }
+
+    /// Those of them that are not from the command line.
+    pub fn settings_of_files(&self, except: &[&str]) -> Vec<(&'static str, &str)> {
+        let mut settings = self.settings(except);
+        settings.retain(|(name, _)| self.from_settings.contains(name));
+        settings
     }
 
     /// The value of option `long`, a number of something. Below zero stands for none, as in
@@ -373,6 +377,32 @@ mod tests {
 
     fn parse(words: &[&str]) -> Result<Args, String> {
         Args::parse(words.iter().map(|word| word.to_string()), &SPECS)
+    }
+
+    #[test]
+    fn settings_are_what_was_set_to_something_else() {
+        let args = parse(&[
+            "model",
+            "--stop",
+            "b",
+            "-v",
+            "--threads",
+            "3",
+            "--stop",
+            "a",
+        ])
+        .unwrap();
+        let more = [("typical", "1.0"), ("temp", "0.3"), ("cache-type", "f16")];
+        let more = more.map(|(long, value)| (long, value.to_string())).to_vec();
+        let args = args.with(more);
+        let all = [
+            ("stop", "b"),
+            ("stop", "a"),
+            ("temp", "0.3"),
+            ("verbose", ""),
+        ];
+        assert_eq!(args.settings(&["threads"]), all);
+        assert_eq!(args.settings_of_files(&["threads"]), all[2..3]);
     }
 
     #[test]

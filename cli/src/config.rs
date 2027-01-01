@@ -323,6 +323,15 @@ impl Config {
     }
 }
 
+/// Whether `value` is what the setting `name` comes to where nothing says it.
+pub fn is_default(name: &str, value: &str) -> bool {
+    let known = SETTINGS.iter().find(|(known, _, _)| *known == name);
+    known.is_some_and(|(_, default, _)| {
+        let numbers = (default.parse::<f64>(), value.parse::<f64>());
+        *default == value || matches!(numbers, (Ok(default), Ok(value)) if default == value)
+    })
+}
+
 /// Where the settings file is. `SMALLM_CONFIG` overrides the default,
 /// which follows each system's convention for settings.
 pub fn path() -> PathBuf {
@@ -436,6 +445,13 @@ mod tests {
         assert_eq!(config.value("system"), None);
         assert_eq!(config.value("overflow"), Some("middle"));
         assert_eq!(config.value("batch"), None);
+        // The others say what goes without saying.
+        for (name, value) in &config.values {
+            assert!(is_default(name, value), "{name}");
+        }
+        assert!(is_default("typical", "1.0"));
+        assert!(!is_default("typical", "0.9"));
+        assert!(!is_default("temp", "0.8") && !is_default("no-such", ""));
     }
 
     #[test]

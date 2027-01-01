@@ -5,6 +5,7 @@
 //! | `request.rs` | The requests, a line each.                              |
 //! | `reply.rs`   | A response of the server as a line of results.          |
 //! | `journal.rs` | What is kept beside the results while the job runs.     |
+//! | `settings.rs` | What the answers depend on, which a job goes on with.  |
 //! | `contexts.rs` | What the model has come to in requests begun before.   |
 //! | `book.rs`    | The results and the journal, kept in step.              |
 //! | `sum.rs`     | Says what the results have to be, once they are done.   |
@@ -38,6 +39,7 @@ mod journal;
 mod lock;
 pub mod reply;
 pub mod request;
+pub mod settings;
 mod sum;
 #[cfg(test)]
 mod tests;
@@ -58,6 +60,7 @@ use crate::term;
 use crate::watch::{Kind, WATCH, Working};
 use book::Book;
 use request::{Line, Lines, digest};
+use settings::Settings;
 
 /// How many requests may be done before one that others wait for.
 const AHEAD: usize = 256;
@@ -73,8 +76,9 @@ pub struct Plan {
     /// The files of requests and of results.
     pub requests: PathBuf,
     pub results: PathBuf,
-    /// A name that only this model with these settings has.
+    /// A name that only this model with these settings has, and what those are.
     pub job: String,
+    pub settings: Settings,
     /// When it begins, unless it did before.
     pub time: u64,
     /// Requests that are worked on at once.

@@ -13,7 +13,8 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   broken off is kept as well, so a job gets to its end even where a prompt takes
   longer to read than the power lasts. A result that was damaged meanwhile, by a
   flipped bit say, is found by its checksum and made again, and `--sum FILE` says
-  what the results have to be in the end.
+  what the results have to be in the end. A run with other settings does not go on with
+  the job, and says which are different.
 - **A bit of the model that flips in memory is found** by jobs and servers with
   `--check-weights model.sum`, on computers whose memory does not correct errors. A
   model with a wrong weight still writes fluent text, and it would stay in memory for
