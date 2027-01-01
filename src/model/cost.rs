@@ -15,6 +15,13 @@
 //! on how well that is known (a Kalman filter): a batch of one row says what a
 //! token takes, and larger ones then say what a row adds. What no batch tells
 //! apart, such as when all have the same size, stays as it was known.
+//!
+//! What a row adds can only be learned by guessing, and who takes it for too
+//! much does not guess. So two things keep that from lasting. Before there was
+//! a larger batch, a row adds a share of what a token takes, whatever that
+//! turns out to be: the first token may wait seconds for the shaders of a GPU.
+//! And the longer there was no larger batch, the less a row may well add
+//! ([`Cost::row_at_best`]), until a guess is tried again.
 
 use std::time::Duration;
 
@@ -57,6 +64,8 @@ const LONGEST_RUN: f64 = 4.0;
 pub(crate) struct Cost {
     /// Seconds of a batch of one row, and of each row after it.
     fit: Option<[f64; 3]>,
+    /// Batches of one row since there was a larger one. None before the first.
+    since: Option<u32>,
     /// The squares of how far each is off, and the products of two of them.
     doubt: [[f64; 3]; 3],
     /// Seconds of a run of the draft model, and the tries with it so far.
@@ -71,6 +80,7 @@ impl Cost {
     pub fn new() -> Cost {
         Cost {
             fit: None,
+            since: None,
             doubt: [[0.0; 3]; 3],
             run: 0.0,
             tries: 0,
@@ -113,6 +123,14 @@ impl Cost {
         added / single
     }
 
+    /// The least that such a row may well add by now, if that was not seen for a
+    /// while. Guesses go by it, since only they can tell.
+    pub fn row_at_best(&self, after: usize) -> f64 {
+        let row = self.row(after);
+        let drifted = DRIFT[1] * f64::from(self.since.unwrap_or(0)).sqrt();
+        (row - drifted).max(row.min(LEAST))
+    }
+
     /// What `count` rows add to the first one.
     pub fn rows(&self, count: usize) -> f64 {
         (0..count).map(|after| self.row(after)).sum()
@@ -153,15 +171,20 @@ impl Cost {
         let time = time.as_secs_f64().max(1e-9);
         let mut fit = self.fit.unwrap_or_else(|| {
             let single = time / (1.0 + EXPECTED * after as f64);
-            let [first, few, more] = DOUBT.map(|share| share * single);
-            let both = COMMON * few * more;
-            self.doubt = [
-                [first * first, 0.0, 0.0],
-                [0.0, few * few, both],
-                [0.0, both, more * more],
-            ];
-            [single, EXPECTED * single, EXPECTED * single]
+            self.doubt[0][0] = (DOUBT[0] * single).powi(2);
+            [single, 0.0, 0.0]
         });
+        if self.since.is_none() {
+            let [_, few, more] = DOUBT.map(|share| share * fit[0]);
+            let both = COMMON * few * more;
+            self.doubt[1] = [0.0, few * few, both];
+            self.doubt[2] = [0.0, both, more * more];
+            fit = [fit[0], EXPECTED * fit[0], EXPECTED * fit[0]];
+        }
+        self.since = match after {
+            0 => self.since.map(|batches| batches.saturating_add(1)),
+            _ => Some(0),
+        };
         for (at, drift) in DRIFT.iter().enumerate() {
             self.doubt[at][at] += (drift * fit[0]).powi(2);
         }
@@ -180,7 +203,10 @@ impl Cost {
             }
         }
         let single = fit[0].max(expected * LEAST);
-        let [few, more] = [fit[1], fit[2]].map(|row| row.clamp(LEAST * single, single));
+        let [few, more] = match self.since {
+            Some(_) => [fit[1], fit[2]].map(|row| row.clamp(LEAST * single, single)),
+            None => [EXPECTED * single; 2],
+        };
         self.fit = Some([single, few, more]);
     }
 }
@@ -251,6 +277,43 @@ mod tests {
         // Where larger batches seem to be faster, rows still cost something.
         let cost = learn((0..50).map(|turn| [(1, 30.0), (6, 20.0)][turn % 2]));
         assert!(cost.row(0) >= LEAST && cost.single().unwrap() > 0.02);
+    }
+
+    /// The first token may wait for shaders or for the drive. What rows add is not
+    /// taken to be a part of that.
+    #[test]
+    fn a_slow_first_step_says_nothing_about_rows() {
+        let singles = |count: usize| (0..count).map(|_| (1, 20.0));
+        let first = || [(1, 5000.0)].into_iter();
+        for cost in [learn(first().chain(singles(30))), learn(singles(30))] {
+            near(cost.single().unwrap(), 0.02, 0.002);
+            for after in [0, FEW] {
+                near(cost.row(after), EXPECTED, 1e-9);
+                near(cost.row_at_best(after), EXPECTED, 1e-9);
+            }
+        }
+        // Larger batches say what they add then.
+        let larger = (0..20).map(|_| (7, 80.0));
+        let cost = learn(first().chain(singles(30)).chain(larger));
+        near(cost.row(0), 0.5, 0.1);
+    }
+
+    /// Who does not guess learns nothing about rows, so after a while they are given
+    /// another chance. One that turns out as before ends that.
+    #[test]
+    fn what_rows_add_is_looked_at_again() {
+        let known = || (0..60).map(|turn| [(1, 20.0), (4, 80.0)][turn % 2]);
+        let later = |steps| known().chain((0..steps).map(|_| (1, 20.0)));
+        let best = |cost: Cost| cost.row_at_best(0);
+        for steps in [0, 100] {
+            let best = best(learn(later(steps)));
+            assert!(best > 0.75, "{best} after {steps} steps");
+        }
+        let cost = learn(later(2000));
+        assert!(best(cost) < 0.7, "{}", best(cost));
+        near(cost.row(0), learn(known()).row(0), 0.05);
+        let tried = later(2000).chain([(4, 80.0), (4, 80.0)]);
+        assert!(best(learn(tried)) > 0.75);
     }
 
     #[test]

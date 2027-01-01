@@ -331,6 +331,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Nor do they on graphics cards**, where the last digits of a token's scores depended on
   whether others were computed in the same step, guesses or the tokens of other
   conversations. That was so for models whose feed-forward networks are 2,048 or more wide.
+- **Guesses come back after a slow first token.** On a graphics card it waits for shaders,
+  for seconds where the driver has not compiled them before. What a guess adds was taken to
+  be a part of that time. So none seemed worth it for as long as the program ran.
 - A recording at an odd rate, such as 44,099 samples a second, no longer takes
   gigabytes of memory where Fish S2 Pro or Drama 3 clones its voice.
 - A call without arguments stays in a conversation with Apertus 1.5, whose

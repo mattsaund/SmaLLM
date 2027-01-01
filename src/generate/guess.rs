@@ -263,9 +263,10 @@ impl Guesser {
     }
 
     /// What guess number `place` of a step adds to its batch, which may have
-    /// rows of other sessions.
+    /// rows of other sessions. Where that is not well known, the least that it
+    /// may be.
     fn added(&self, place: usize) -> f64 {
-        self.cost.row(self.others + place)
+        self.cost.row_at_best(self.others + place)
     }
 
     /// How likely guess number `place` must be reached and right to be worth

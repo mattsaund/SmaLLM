@@ -864,8 +864,10 @@ chance that it is reached and right is worth more than what it adds. The first
 few add little, since their arithmetic fits in the time that a token waits for
 memory, and those after the seventh have a cost of their own. The times of
 batches jump about where other programs run, so each one changes what is known
-by no more than it can tell. A match gets longer with each guess that is right,
-and longer matches are right more often.
+by no more than it can tell. What a guess adds shows only where some are made.
+So the longer there were none, the less it is taken to add, until one is tried.
+A match gets longer with each guess that is right, and longer matches are right
+more often.
 Models with a recurrent state guess too. Their blocks leave guesses out of the
 state until it is known which of them stay (see [the cache](#attention-and-the-keyvalue-cache)).
 
