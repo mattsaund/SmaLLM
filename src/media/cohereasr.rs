@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use super::conformer::{self, even_bands, lines_of_bands, nemo_logs, nemo_mel};
 use super::conformers::{Described, OnCard};
-use super::convolve::{Depthwise, Subsampling, Walk, rows_of_bands};
+use super::convolve::{Depthwise, Subsampling, Walk};
 use super::hearing::name_of_piece;
 use super::scribe::{self, Desk, Until, likeliest};
 use super::vit::{self, Activation};
@@ -256,18 +256,13 @@ impl CohereAsr {
     /// The rows of a piece of a sound, which has two frames at least.
     fn rows(&self, projector: &Projector, samples: &[f32]) -> Vec<f32> {
         let whole = samples.len() / HOP;
-        let (mut mel, frames) = nemo_logs(&self.mel, samples);
+        let (mut mel, frames) = nemo_logs(&self.mel, samples, projector.pool());
         even_bands(&mut mel, frames, whole);
         let lines = lines_of_bands(&mel, frames, whole);
         let sides = (self.bands, whole);
-        let (x, (freq, n)) = self
+        let (h, _) = self
             .subsampling
-            .apply(projector, &lines, sides, Activation::Silu);
-        let c = self.subsampling.channels();
-        let flat = rows_of_bands(projector, &x, (n, freq), c, |t, band| t * freq + band);
-        let d = self.width;
-        let mut h = vec![0.0f32; n * d];
-        vit::multiply(projector, &flat, freq * c, &mut [(&self.input, &mut h)]);
+            .rows(projector, &lines, sides, Activation::Silu, &self.input);
         self.run(projector, h)
     }
 
@@ -780,7 +775,8 @@ mod tests {
     /// spectrogram is that of the encoder.
     fn plain(projector: &Projector, samples: &[f32]) -> Vec<f64> {
         let file = Plain(projector.gguf());
-        let (mel, frames) = nemo_logs(&nemo_mel(projector, BANDS).unwrap(), samples);
+        let mel = nemo_mel(projector, BANDS).unwrap();
+        let (mel, frames) = nemo_logs(&mel, samples, projector.pool());
         let whole = samples.len() / HOP;
         let mut lines: Rows = vec![vec![0.0; BANDS]; whole];
         for (band, logs) in mel.chunks(frames).enumerate() {

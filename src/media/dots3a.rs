@@ -133,7 +133,7 @@ impl Dots3Audio {
         samples: &[f32],
         id: u64,
     ) -> Result<Vec<Arc<Media>>> {
-        let pieces = LogMel::new(self.bands).pieces(samples, PIECE_SECONDS);
+        let pieces = LogMel::new(self.bands).pieces(samples, PIECE_SECONDS, projector.pool());
         let encode = |(index, (mel, frames)): (usize, (Vec<f32>, usize))| {
             let rows = self.rows(projector, &mel, frames)?;
             let id = name_of_piece(id, index);
@@ -208,10 +208,9 @@ impl Dots3Audio {
         let features = channels * down;
         let offset = start / FRAMES_PER_ROW;
         let first = range.start - offset;
-        let steps = (range.len(), down);
-        let flat = rows_of_bands(projector, &x, steps, channels, |row, band| {
-            band * across + first + row
-        });
+        let mut flat = vec![0.0f32; range.len() * features];
+        let place = |row: usize, band: usize| band * across + first + row;
+        rows_of_bands(projector, &x, down, channels, place, &mut flat);
         drop(x);
         let mut out = vec![0.0f32; range.len() * self.conv_out.rows];
         vit::multiply(

@@ -130,6 +130,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::{Media, Prompt};
+pub(crate) use crate::threads::SharedOut;
 use crate::tokenizer::Tokenizer;
 
 pub use files::File;
@@ -186,26 +187,6 @@ impl Attachment {
             Piece::Media(media) => Some(media),
             _ => None,
         })
-    }
-}
-
-/// Where the threads of a parallel loop write, each its own part.
-pub(crate) struct SharedOut<T = f32>(pub *mut T);
-
-// SAFETY: every unit of work writes a slice of its own.
-unsafe impl<T: Send> Sync for SharedOut<T> {}
-
-impl<T> SharedOut<T> {
-    /// The `len` values from `start` on.
-    ///
-    /// # Safety
-    ///
-    /// The range must lie inside the output, and no other thread may use it
-    /// at the same time.
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn slice(&self, start: usize, len: usize) -> &mut [T] {
-        // SAFETY: guaranteed by the caller.
-        unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
     }
 }
 

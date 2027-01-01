@@ -41,7 +41,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::conformers::{Described, OnCard};
-use super::convolve::{Conv, Depthwise, Walk};
+use super::convolve::{BAND_FLOATS, Conv, Depthwise, Step, Walk, for_lines, room};
 use super::hearing::name_of_piece;
 use super::vit::{self, Activation, Clamp};
 use super::{Kind, Projector};
@@ -602,7 +602,7 @@ impl Gemma4Audio {
             // 160 samples of silence before the sound, and zeros after it.
             let mut padded = vec![0.0f32; WINDOW / 2];
             padded.extend_from_slice(piece);
-            let mel = self.mel.frames(&padded, frames);
+            let mel = self.mel.frames(&padded, frames, projector.pool());
             // Frames as lines of bands.
             let mut x = vec![0.0f32; frames * self.bands];
             for band in 0..self.bands {
@@ -624,29 +624,7 @@ impl Gemma4Audio {
     /// the sound: Gemma 3n's first row is then no key, reads nothing into
     /// its convolutions and becomes the padding's row.
     fn rows(&self, projector: &Projector, x: Vec<f32>, frames: usize, masked: bool) -> Vec<f32> {
-        // Gemma 4's convolutions have a frame of silence before the sound,
-        // Gemma 3n's none and two after.
-        let before = usize::from(self.three_n.is_none());
-        let (mut x, mut time, mut freq) = (x, frames, self.bands);
-        for (index, Subsample { conv, norm }) in self.subsample.iter().enumerate() {
-            let walk = Walk {
-                stride: 2,
-                before: (1, before),
-                out: ((freq - 1) / 2 + 1, (time - 1) / 2 + 1),
-            };
-            let mut y = conv.apply(projector, &x, 1, (freq, time), walk);
-            (freq, time) = walk.out;
-            if let Some(three_n) = &self.three_n {
-                let frame = freq * conv.kernels.rows;
-                cumulative_norm(&mut y, frame, &three_n.group_gains[index]);
-            }
-            if let Some(norm) = norm {
-                let raw = y.clone();
-                vit::layer_norm_rows(projector, &raw, norm, EPS, &mut y);
-            }
-            vit::activate(projector, Activation::Relu, &mut y);
-            x = y;
-        }
+        let (x, time) = self.subsampled(projector, x, frames);
         let d = self.width;
         let mut h = self.input.apply(projector, &x, x.len() / time);
         self.run(projector, &mut h, masked);
@@ -680,6 +658,73 @@ impl Gemma4Audio {
             }
         }
         rows
+    }
+
+    /// What the two convolutions make of a spectrogram of `frames` frames, a line of bands
+    /// each: a line for every four frames, and how many those are.
+    fn subsampled(&self, projector: &Projector, x: Vec<f32>, frames: usize) -> (Vec<f32>, usize) {
+        // Gemma 4's have a frame of silence before the sound, Gemma 3n's none and two after.
+        let before = usize::from(self.three_n.is_none());
+        let (mut freq, mut time) = (self.bands, frames);
+        let steps = [(); 2].map(|()| {
+            let walk = Walk {
+                stride: 2,
+                before: (1, before),
+                out: ((freq - 1) / 2 + 1, (time - 1) / 2 + 1),
+            };
+            let lines = time;
+            (freq, time) = walk.out;
+            Step {
+                walk,
+                taps: 3,
+                lines,
+            }
+        });
+        let places = |step: usize| steps[step].walk.out.0 * self.subsample[step].conv.kernels.rows;
+        // Each line that comes out needs two of what the first one makes. The norms of Gemma 3n
+        // go over all lines so far.
+        let lines = match self.three_n {
+            Some(_) => time,
+            None => (BAND_FLOATS / (2 * places(0))).max(1),
+        };
+        let mut out = vec![0.0f32; time * places(1)];
+        let (mut made, mut raw) = (Vec::new(), Vec::new());
+        for (band, out) in out.chunks_mut(lines * places(1)).enumerate() {
+            let first = band * lines;
+            let made_here = first..first + out.len() / places(1);
+            let [(read, walk), (_, second)] = for_lines(&steps, made_here);
+            let x = &x[read.start * self.bands..read.end * self.bands];
+            let sides = (self.bands, read.len());
+            let y = room(&mut made, walk.out.1 * places(0));
+            self.convolved(projector, 0, (x, sides), walk, &mut raw, y);
+            self.convolved(projector, 1, (y, walk.out), second, &mut raw, out);
+        }
+        (out, time)
+    }
+
+    /// What convolution `index` of those makes of `x`, a picture with these sides, after its
+    /// norm and the activation. `raw` is for what it makes before the norm.
+    fn convolved(
+        &self,
+        projector: &Projector,
+        index: usize,
+        (x, sides): (&[f32], (usize, usize)),
+        walk: Walk,
+        raw: &mut Vec<f32>,
+        out: &mut [f32],
+    ) {
+        let Subsample { conv, norm } = &self.subsample[index];
+        let raw = room(raw, out.len());
+        conv.apply_to(projector, x, 1, sides, walk, raw);
+        if let Some(three_n) = &self.three_n {
+            let line = walk.out.0 * conv.kernels.rows;
+            cumulative_norm(raw, line, &three_n.group_gains[index]);
+        }
+        match norm {
+            Some(norm) => vit::layer_norm_rows(projector, raw, norm, EPS, out),
+            None => out.copy_from_slice(raw),
+        }
+        vit::activate(projector, Activation::Relu, out);
     }
 
     /// Runs the blocks, on a graphics card where one does.
@@ -1056,6 +1101,37 @@ mod tests {
         };
         file.plain_map("mm.a.input_projection", (after, 48), TensorType::F32);
         file.projector()
+    }
+
+    #[test]
+    fn bands_of_lines_make_what_all_at_once_do() {
+        for kind in ["gemma4a", "gemma3na"] {
+            let projector = tiny(kind, (64, 2, 128), TensorType::F16);
+            let encoder = Gemma4Audio::bind(&projector).unwrap();
+            // Of two frames to several bands, with any rest of four.
+            for frames in (2..12).chain(60..68) {
+                let x = Rng(frames as u64).floats(frames * BANDS, -2.0, 2.0);
+                let (mut want, mut sides) = (x.clone(), (BANDS, frames));
+                for index in 0..2 {
+                    let walk = Walk {
+                        stride: 2,
+                        before: (1, usize::from(kind == "gemma4a")),
+                        out: (sides.0.div_ceil(2), sides.1.div_ceil(2)),
+                    };
+                    let places = walk.out.0 * walk.out.1;
+                    let channels = encoder.subsample[index].conv.kernels.rows;
+                    let mut out = vec![0.0; places * channels];
+                    let from = (&want[..], sides);
+                    encoder.convolved(&projector, index, from, walk, &mut Vec::new(), &mut out);
+                    (want, sides) = (out, walk.out);
+                }
+                let (got, time) = encoder.subsampled(&projector, x, frames);
+                assert_eq!((time, got.len()), (sides.1, want.len()), "{kind} {frames}");
+                for (index, (got, want)) in got.iter().zip(&want).enumerate() {
+                    assert!((got - want).abs() < 1e-5, "{kind} {frames}: {index}");
+                }
+            }
+        }
     }
 
     #[test]

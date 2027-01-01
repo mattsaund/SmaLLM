@@ -183,7 +183,7 @@ impl Ecapa {
 
     /// The row of the voice of `samples`, at 24 kHz.
     pub fn embed_samples(&self, projector: &Projector, samples: &[f32]) -> Result<Vec<f32>> {
-        let mel = self.spectrogram(samples)?;
+        let mel = self.spectrogram(projector, samples)?;
         let frames = mel.len() / self.bands;
         // The blocks pad by reflection, which needs more frames than their
         // reach on each side.
@@ -217,7 +217,7 @@ impl Ecapa {
 
     /// The log-mel spectrogram of `samples` as the model's `mel_spectrogram`
     /// makes it: a row of bands for each frame.
-    fn spectrogram(&self, samples: &[f32]) -> Result<Vec<f32>> {
+    fn spectrogram(&self, projector: &Projector, samples: &[f32]) -> Result<Vec<f32>> {
         let pad = (FFT - HOP) / 2;
         let n = samples.len();
         if n <= pad {
@@ -229,7 +229,7 @@ impl Ecapa {
         padded.extend_from_slice(samples);
         padded.extend((0..pad).map(|i| samples[n - 2 - i]));
         let frames = 1 + (padded.len() - FFT) / HOP;
-        let by_band = self.mel.frames(&padded, frames);
+        let by_band = self.mel.frames(&padded, frames, projector.pool());
         let mut mel = vec![0.0f32; frames * self.bands];
         for (band, values) in by_band.chunks(frames).enumerate() {
             for (frame, &value) in values.iter().enumerate() {
@@ -619,7 +619,7 @@ mod tests {
         let ecapa = Ecapa::bind(&projector).unwrap();
         assert_eq!(ecapa.width(), ROW);
         let samples = sound(6000);
-        let mel = ecapa.spectrogram(&samples).unwrap();
+        let mel = ecapa.spectrogram(&projector, &samples).unwrap();
         // Frames of 1,024 samples, 256 apart, over 384 more at each end.
         let frames = 1 + (6000 + 768 - FFT) / HOP;
         assert_eq!(mel.len(), frames * BANDS);
@@ -655,7 +655,7 @@ mod tests {
         let projector = tiny(5);
         let ecapa = Ecapa::bind(&projector).unwrap();
         let samples = sound(2000);
-        let mel = ecapa.spectrogram(&samples).unwrap();
+        let mel = ecapa.spectrogram(&projector, &samples).unwrap();
         // Reflected by 384, frames of a periodic Hann window, magnitudes
         // through the filters, logs floored at 1e-5.
         let pad = (FFT - HOP) / 2;

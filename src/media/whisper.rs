@@ -49,6 +49,7 @@ use crate::error::{Error, Result};
 use crate::gguf::TensorInfo;
 use crate::gpu::DeviceChoice;
 use crate::model::{Layout, Linear, Matrix, Media, Norm, RowNorm};
+use crate::threads::ThreadPool;
 
 /// The projectors that follow Whisper's encoder.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,8 +184,8 @@ fn higgs_rows(frames: usize) -> usize {
 
 /// Higgs Audio's pieces of 4 seconds, as llama.cpp keeps them: a last piece
 /// of fewer than three frames makes no row and is left out.
-fn higgs_pieces(mel: &LogMel, samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
-    let mut pieces = mel.pieces(samples, HIGGS_SECONDS);
+fn higgs_pieces(mel: &LogMel, samples: &[f32], pool: &ThreadPool) -> Vec<(Vec<f32>, usize)> {
+    let mut pieces = mel.pieces(samples, HIGGS_SECONDS, pool);
     if pieces.len() > 1 && pieces.last().is_some_and(|(_, frames)| *frames < 3) {
         pieces.pop();
     }
@@ -317,9 +318,9 @@ impl Whisper {
     ) -> Result<Vec<Arc<Media>>> {
         let mel = LogMel::new(self.bands);
         let chunks: Vec<(Vec<f32>, usize)> = match self.projection {
-            Projection::Higgs => higgs_pieces(&mel, samples),
+            Projection::Higgs => higgs_pieces(&mel, samples, projector.pool()),
             _ => {
-                let chunks = mel.chunks(samples).into_iter();
+                let chunks = mel.chunks(samples, projector.pool()).into_iter();
                 chunks.map(|chunk| (chunk, CHUNK_FRAMES)).collect()
             }
         };

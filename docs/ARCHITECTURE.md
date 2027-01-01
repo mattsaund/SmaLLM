@@ -1681,7 +1681,7 @@ encoders that come from Whisper:
    mel scale, whose logs are kept within 8 of the largest (`audio/mel.rs`).
    Like Whisper, the sound is padded with 200 samples mirrored before it and
    30 seconds of silence after it, and read 3,000 frames, 30 seconds, at a
-   time.
+   time. No frame depends on another one, so the threads share them out.
 3. **Encoder.** Two convolutions over time, the second of stride two, leave
    1,500 rows. Learned positions are added, and blocks of attention, every
    row to every row, and of GELU networks follow (`media/whisper.rs`).
@@ -1877,8 +1877,11 @@ see are left out, not scored at minus infinity. What the softmax makes of such
 a score is a number so small that many CPUs multiply with it at a fraction of
 their speed. Convolutions (`media/convolve.rs`) gather what each place reads
 into rows for the matrix multiply, or go tap by tap where every channel has a
-kernel of its own. Activations, norms and sums take the vector kernels, and all
-of it runs on all threads.
+kernel of its own. Conformers begin with two or more of them, the first of which
+makes far more than it reads, up to 98 MB for 30 seconds of sound. So a band of
+lines at a time goes through all of them, as much as the caches hold.
+Activations, norms and sums take the vector kernels, and all of it runs on all
+threads.
 
 `tests/compare.rs` holds the encoders to llama.cpp's, with
 `tools/reference/media.c`: the rows of an image, and the logits after a

@@ -279,7 +279,7 @@ impl Lfm3Audio {
         samples: &[f32],
         frames: usize,
     ) -> Vec<f32> {
-        let mut mel = self.mel.frames(samples, frames);
+        let mut mel = self.mel.frames(samples, frames, projector.pool());
         mel.iter_mut()
             .for_each(|value| *value = (*value + 4.0) / 4.0);
         // Bands as lines of frames, as the spectrogram comes.
@@ -292,7 +292,8 @@ impl Lfm3Audio {
             Activation::Silu,
         );
         let c = self.subsampling.channels();
-        let flat = rows_of_bands(projector, &x, (n, freq), c, |t, band| band * n + t);
+        let mut flat = vec![0.0f32; n * freq * c];
+        rows_of_bands(projector, &x, freq, c, |t, band| band * n + t, &mut flat);
         let d = self.width;
         let mut h = vec![0.0f32; n * d];
         vit::multiply(projector, &flat, freq * c, &mut [(&self.input, &mut h)]);
@@ -842,6 +843,27 @@ mod tests {
                     &format!("{frames} frames, {rows} rows at a time"),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bands_of_lines_make_the_rows_of_the_whole_picture() {
+        let projector = tiny(6);
+        let convolutions = Subsampling::bind(&projector).unwrap();
+        let input = projector.linear("a.pre_encode.out", 8, 8).unwrap();
+        // Of one frame to several bands, with any rest of eight.
+        for frames in (1..18).chain(120..129) {
+            let picture = Rng(frames as u64).floats(frames * 16, -1.0, 1.0);
+            let (silu, sides) = (Activation::Silu, (16, frames));
+            let (got, count) = convolutions.rows(&projector, &picture, sides, silu, &input);
+            let (whole, (bands, lines)) = convolutions.apply(&projector, &picture, sides, silu);
+            assert_eq!((bands, lines), (2, count));
+            let place = |line: usize, band: usize| line * bands + band;
+            let mut flat = vec![0.0; whole.len()];
+            rows_of_bands(&projector, &whole, bands, 4, place, &mut flat);
+            let mut want = vec![0.0; lines * 8];
+            vit::multiply(&projector, &flat, 8, &mut [(&input, &mut want)]);
+            close(&got, &want, &format!("{frames} frames"));
         }
     }
 

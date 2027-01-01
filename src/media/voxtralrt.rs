@@ -391,7 +391,9 @@ impl Hand {
             true => (len + hop).saturating_sub(frame) / hop,
             false => (len - frame / 2) / hop,
         };
-        let logs = self.mel.following(&self.sound, frames, PEAK);
+        let logs = self
+            .mel
+            .following(&self.sound, frames, PEAK, desk.projector.pool());
         self.frames.extend(logs);
         self.sound.drain(..frames * hop);
         let (bands, per_row) = (self.encoder.bands, 2 * self.encoder.stack);

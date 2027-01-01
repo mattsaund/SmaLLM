@@ -70,6 +70,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a photo for LFM2-VL 450M in 1.9 in place of 2.8. The weights of a file in Q8_0 stay
   in bytes there, and what they are multiplied with gets 16 bits in place of floats.
   That loses far less than the 8 bits of the weights do.
+- **Long sounds take far less memory.** Ten minutes of speech for the encoder of
+  LFM2.5-Audio need 490 MB in place of 2,505 on the CPU, its file among them. The first
+  convolutions of LFM2-Audio, D1-Omni, Parakeet, Cohere Transcribe and Gemma 4 take a sound
+  in pieces now, and the rows that come out are the same to the bit. Spectrograms are
+  made on all threads.
 - **Encoders with GELU networks take less time on x86**, such as the many that have SigLIP's
   blocks. LFM2-VL 450M, Janus Pro and PaddleOCR-VL need about a third less for a photo.
   What such a network shuts out came to numbers near 1e-38, and those processors take up

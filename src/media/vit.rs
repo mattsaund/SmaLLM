@@ -1051,13 +1051,7 @@ pub(crate) fn in_pieces(
     len: usize,
     each: &(dyn Fn(usize, &mut [f32]) + Sync),
 ) {
-    let (total, len) = (x.len(), len.max(1));
-    let at = super::SharedOut(x.as_mut_ptr());
-    projector.pool().ranges(total, len, &|range: Range<usize>| {
-        // SAFETY: the ranges are disjoint and lie inside `x`.
-        let piece = unsafe { at.slice(range.start, range.len()) };
-        each(range.start / len, piece);
-    });
+    projector.pool().fill(x, len, each);
 }
 
 /// The activation of every value of `x`, on the projector's threads.

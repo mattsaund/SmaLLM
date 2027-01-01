@@ -7,6 +7,12 @@
 //! `gemm.rs`. One with a kernel for each channel adds the places it reaches,
 //! each times the weights of its tap, over all the channels at once. The
 //! threads share the lines, or the places of a single line.
+//!
+//! The encoders of sounds begin with several of them. The first makes far more than it
+//! reads, 98 MB for 30 seconds of sound in some. So a band of lines at a time goes through
+//! all of them ([`for_lines`]).
+
+use std::ops::Range;
 
 use super::Projector;
 use super::vision::read_row;
@@ -19,6 +25,13 @@ const PATCH_FLOATS: usize = 1 << 21;
 
 /// Floats that a thread makes at a time with a kernel for each channel.
 const PLACE_FLOATS: usize = 16 * 1024;
+
+/// Floats that the first of several convolutions makes of a band of lines. Tests have several
+/// bands with little ones.
+pub(crate) const BAND_FLOATS: usize = if cfg!(test) { 1 << 9 } else { 1 << 20 };
+
+/// Rows that the map after those takes at a time, at least. It unpacks its weights each time.
+const MAPPED_ROWS: usize = if cfg!(test) { 9 } else { 128 };
 
 /// How a convolution walks: its step, the zeros before the first column and
 /// before the first line, and the columns and lines it makes.
@@ -50,6 +63,46 @@ impl Walk {
             out: (n, 1),
         }
     }
+}
+
+/// One of several convolutions, each of which reads what the one before it made.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Step {
+    pub walk: Walk,
+    /// The lines of its kernel, and those of the picture that it reads.
+    pub taps: usize,
+    pub lines: usize,
+}
+
+/// What each of `steps` has to do for the lines `made` of what the last one makes: the lines
+/// that it reads, and its walk over those alone.
+pub(crate) fn for_lines<const N: usize>(
+    steps: &[Step; N],
+    mut made: Range<usize>,
+) -> [(Range<usize>, Walk); N] {
+    let mut parts = steps.map(|step| (0..step.lines, step.walk));
+    for (part, &Step { walk, taps, lines }) in parts.iter_mut().zip(steps).rev() {
+        let (stride, before) = (walk.stride, walk.before.1);
+        let first = (made.start * stride).saturating_sub(before);
+        let end = ((made.end - 1) * stride + taps).saturating_sub(before);
+        let walk = Walk {
+            before: (walk.before.0, before + first - made.start * stride),
+            out: (walk.out.0, made.len()),
+            ..walk
+        };
+        made = first..end.min(lines);
+        *part = (made.clone(), walk);
+    }
+    parts
+}
+
+/// The first `len` floats of `buffer`, which grows where it has fewer. What is in them is left
+/// over from before.
+pub(crate) fn room(buffer: &mut Vec<f32>, len: usize) -> &mut [f32] {
+    if buffer.len() < len {
+        buffer.resize(len, 0.0);
+    }
+    &mut buffer[..len]
 }
 
 /// A convolution over every channel: the kernel of each output as a row of
@@ -100,13 +153,28 @@ impl Conv {
         (width, height): (usize, usize),
         walk: Walk,
     ) -> Vec<f32> {
+        let mut out = vec![0.0f32; count * walk.out.0 * walk.out.1 * self.kernels.rows];
+        self.apply_to(projector, x, count, (width, height), walk, &mut out);
+        out
+    }
+
+    /// [`apply`](Self::apply) into `out`, whatever that holds.
+    pub fn apply_to(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        count: usize,
+        (width, height): (usize, usize),
+        walk: Walk,
+        out: &mut [f32],
+    ) {
         let (k, inputs, outputs) = (self.size, self.inputs, self.kernels.rows);
         let (out_w, out_h) = walk.out;
         let cols = inputs * k * k;
         let picture = width * height * inputs;
         let lines = count * out_h;
+        assert_eq!(out.len(), lines * out_w * outputs);
         let band = (PATCH_FLOATS / (out_w * cols)).clamp(1, lines);
-        let mut out = vec![0.0f32; lines * out_w * outputs];
         let mut patches = vec![0.0f32; band * out_w * cols];
         for (index, rows) in out.chunks_mut(band * out_w * outputs).enumerate() {
             let patches = &mut patches[..rows.len() / outputs * cols];
@@ -126,7 +194,6 @@ impl Conv {
             });
             vit::multiply(projector, patches, cols, &mut [(&self.kernels, rows)]);
         }
-        out
     }
 }
 
@@ -232,19 +299,35 @@ impl Depthwise {
         &self,
         projector: &Projector,
         x: &[f32],
-        (width, height): (usize, usize),
+        sides: (usize, usize),
         walk: Walk,
     ) -> Vec<f32> {
+        let channels = self.weights.len() / (self.across * self.down);
+        let mut out = vec![0.0f32; walk.out.0 * walk.out.1 * channels];
+        self.apply_to(projector, x, sides, walk, &mut out);
+        out
+    }
+
+    /// [`apply`](Self::apply) into `out`, whatever that holds.
+    pub fn apply_to(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        (width, height): (usize, usize),
+        walk: Walk,
+        out: &mut [f32],
+    ) {
         let taps = (self.across, self.down);
         let channels = self.weights.len() / (taps.0 * taps.1);
         let (out_w, out_h) = walk.out;
-        let mut out = vec![0.0f32; out_w * out_h * channels];
+        assert_eq!(out.len(), out_w * out_h * channels);
         let places = (PLACE_FLOATS / channels).max(1);
-        vit::in_pieces(projector, &mut out, places * channels, &|piece, out| {
+        vit::in_pieces(projector, out, places * channels, &|piece, out| {
             for (index, out) in out.chunks_exact_mut(channels).enumerate() {
                 let index = piece * places + index;
-                if let Some(bias) = &self.bias {
-                    out.copy_from_slice(bias);
+                match &self.bias {
+                    Some(bias) => out.copy_from_slice(bias),
+                    None => out.fill(0.0),
                 }
                 let at = (index % out_w, index / out_w);
                 for (tap, place) in walk.reached(at, taps, (width, height)) {
@@ -256,7 +339,6 @@ impl Depthwise {
                 }
             }
         });
-        out
     }
 }
 
@@ -294,8 +376,70 @@ impl Subsampling {
         self.first.kernels.rows
     }
 
+    /// The rows that `input` makes of a picture of one channel and of these `sides`, a row of
+    /// bands for each frame: one for every eight frames, of all channels of its places. Comes
+    /// with their count. `activation` follows the first convolution and each pair.
+    pub fn rows(
+        &self,
+        projector: &Projector,
+        x: &[f32],
+        sides: (usize, usize),
+        activation: Activation,
+        input: &Linear,
+    ) -> (Vec<f32>, usize) {
+        let channels = self.channels();
+        let mut reads = sides;
+        let steps = [(); 3].map(|()| {
+            let walk = Walk::padded(reads, 3, 2, 1);
+            let lines = reads.1;
+            reads = walk.out;
+            Step {
+                walk,
+                taps: 3,
+                lines,
+            }
+        });
+        let (bands, count) = reads;
+        let (mut out, wide) = (vec![0.0f32; count * input.rows], bands * channels);
+        // Each line that comes out needs four of what the first one makes.
+        let line = 4 * steps[0].walk.out.0 * channels;
+        let lines = (BAND_FLOATS / line.max(1)).max(1);
+        let rows = MAPPED_ROWS.next_multiple_of(lines);
+        // What the convolutions make, what goes into their maps, and into the last one.
+        let (mut made, mut mixed, mut flat) = (Vec::new(), Vec::new(), Vec::new());
+        for (part, out) in out.chunks_mut((rows * input.rows).max(1)).enumerate() {
+            let flat = room(&mut flat, out.len() / input.rows * wide);
+            for (band, flat) in flat.chunks_mut((lines * wide).max(1)).enumerate() {
+                let first = part * rows + band * lines;
+                let parts = for_lines(&steps, first..first + flat.len() / wide);
+                let (read, walk) = &parts[0];
+                let x = &x[read.start * sides.0..read.end * sides.0];
+                let mut shape = walk.out;
+                let y = room(&mut made, shape.0 * shape.1 * channels);
+                self.first
+                    .apply_to(projector, x, 1, (sides.0, read.len()), *walk, y);
+                vit::activate(projector, activation, y);
+                for ((depthwise, map), (_, walk)) in self.pairs.iter().zip(&parts[1..]) {
+                    let len = walk.out.0 * walk.out.1 * channels;
+                    let mixed = room(&mut mixed, len);
+                    let x = &made[..shape.0 * shape.1 * channels];
+                    depthwise.apply_to(projector, x, shape, *walk, mixed);
+                    shape = walk.out;
+                    let y = room(&mut made, len);
+                    vit::multiply(projector, mixed, channels, &mut [(map, &mut *y)]);
+                    vit::activate(projector, activation, y);
+                }
+                let place = |t: usize, band: usize| t * bands + band;
+                rows_of_bands(projector, &made, bands, channels, place, flat);
+            }
+            vit::multiply(projector, flat, wide, &mut [(input, out)]);
+        }
+        (out, count)
+    }
+
     /// The places it makes of a picture of one channel, and their sides,
     /// with `activation` after the first convolution and after each pair.
+    #[cfg(test)]
     pub fn apply(
         &self,
         projector: &Projector,
@@ -331,7 +475,7 @@ impl Subsampling {
         sizes.map(|size| vec![0.0; size])
     }
 
-    /// [`apply`](Self::apply) for a stretch of a picture whose columns go on:
+    /// What it makes of a stretch of a picture whose columns go on, and the sides of that:
     /// `before` has the column just before it that each convolution reads, and
     /// gets the ones for the next stretch. Every stretch but the last has a
     /// whole number of eight columns.
@@ -384,25 +528,24 @@ fn with_column(before: &mut [f32], x: &[f32], width: usize, channels: usize) -> 
     out
 }
 
-/// A row for each step of time of the places of `x`, `channels` floats
-/// each: the bands of a channel side by side, channel after channel.
+/// Writes a row for each step of time of the places of `x`, `channels`
+/// floats each: the bands of a channel side by side, channel after channel.
 /// `place` says where a step and a band are.
 pub(crate) fn rows_of_bands(
     projector: &Projector,
     x: &[f32],
-    (time, bands): (usize, usize),
+    bands: usize,
     channels: usize,
     place: impl Fn(usize, usize) -> usize + Sync,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; time * bands * channels];
-    vit::in_pieces(projector, &mut out, bands * channels, &|t, row| {
+    out: &mut [f32],
+) {
+    vit::in_pieces(projector, out, bands * channels, &|t, row| {
         for band in 0..bands {
             let from = &x[place(t, band) * channels..][..channels];
             let to = row[band..].iter_mut().step_by(bands);
             to.zip(from).for_each(|(to, &value)| *to = value);
         }
     });
-    out
 }
 
 #[cfg(test)]
@@ -539,6 +682,57 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_the_lines_needs_a_part_of_the_picture() {
+        let (projector, _) = file();
+        let conv = Conv::bind(&projector, "c", 3).unwrap();
+        let kernel = Depthwise::bind(&projector, "d", 6, (3, 2)).unwrap();
+        let mut rng = Rng(13);
+        let (width, height) = (9, 11);
+        let x = rng.floats(width * height * 4, -1.0, 1.0);
+        let z = rng.floats(width * height * 6, -1.0, 1.0);
+        let walks = [
+            Walk::padded((width, height), 3, 1, 1),
+            Walk::padded((width, height), 3, 2, 1),
+            Walk {
+                stride: 2,
+                before: (1, 0),
+                out: (5, 6),
+            },
+        ];
+        let close = |got: &[f32], want: &[f32]| {
+            assert_eq!(got.len(), want.len());
+            let near = |(a, b): (&f32, &f32)| (a - b).abs() < 1e-5;
+            assert!(got.iter().zip(want).all(near));
+        };
+        for walk in walks {
+            let whole = conv.apply(&projector, &x, 1, (width, height), walk);
+            let spread = kernel.apply(&projector, &z, (width, height), walk);
+            let out_h = walk.out.1;
+            for made in (0..out_h).flat_map(|a| (a + 1..=out_h).map(move |b| a..b)) {
+                let part = |taps: usize| {
+                    let step = Step {
+                        walk,
+                        taps,
+                        lines: height,
+                    };
+                    let [(read, walk)] = for_lines(&[step], made.clone());
+                    assert!(read.len() <= made.len() * walk.stride + taps);
+                    (read, walk)
+                };
+                let lines = |line: usize| made.start * line..made.end * line;
+                let (read, walk) = part(3);
+                let x = &x[read.start * width * 4..read.end * width * 4];
+                let got = conv.apply(&projector, x, 1, (width, read.len()), walk);
+                close(&got, &whole[lines(walk.out.0 * 5)]);
+                let (read, walk) = part(2);
+                let z = &z[read.start * width * 6..read.end * width * 6];
+                let got = kernel.apply(&projector, z, (width, read.len()), walk);
+                close(&got, &spread[lines(walk.out.0 * 6)]);
+            }
+        }
+    }
+
+    #[test]
     fn a_kernel_over_time_reads_the_rows_around() {
         let (projector, _) = file();
         // Two channels, three taps each.
@@ -564,7 +758,9 @@ mod tests {
         let (projector, _) = file();
         // Two steps of three bands of two channels: a line for each step.
         let x: Vec<f32> = (0..12).map(|i| i as f32).collect();
-        let rows = rows_of_bands(&projector, &x, (2, 3), 2, |t, band| t * 3 + band);
+        let mut rows = [0.0; 12];
+        let place = |t: usize, band: usize| t * 3 + band;
+        rows_of_bands(&projector, &x, 3, 2, place, &mut rows);
         assert_eq!(
             rows,
             [0.0, 2.0, 4.0, 1.0, 3.0, 5.0, 6.0, 8.0, 10.0, 7.0, 9.0, 11.0]

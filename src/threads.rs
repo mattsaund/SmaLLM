@@ -279,6 +279,43 @@ impl ThreadPool {
             body(index * grain..((index + 1) * grain).min(n))
         });
     }
+
+    /// Calls `each` in parallel with the pieces of `out`, `len` values long but for the
+    /// last, and the number of each.
+    pub fn fill<T: Send>(
+        &self,
+        out: &mut [T],
+        len: usize,
+        each: &(dyn Fn(usize, &mut [T]) + Sync),
+    ) {
+        let (total, len) = (out.len(), len.max(1));
+        let at = SharedOut(out.as_mut_ptr());
+        self.ranges(total, len, &|range: Range<usize>| {
+            // SAFETY: the ranges are disjoint and lie inside `out`.
+            let piece = unsafe { at.slice(range.start, range.len()) };
+            each(range.start / len, piece);
+        });
+    }
+}
+
+/// Where the threads of a parallel loop write, each its own part.
+pub(crate) struct SharedOut<T = f32>(pub *mut T);
+
+// SAFETY: every unit of work writes a slice of its own.
+unsafe impl<T: Send> Sync for SharedOut<T> {}
+
+impl<T> SharedOut<T> {
+    /// The `len` values from `start` on.
+    ///
+    /// # Safety
+    ///
+    /// The range must lie inside the output, and no other thread may use it
+    /// at the same time.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn slice(&self, start: usize, len: usize) -> &mut [T] {
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
+    }
 }
 
 impl Shared {

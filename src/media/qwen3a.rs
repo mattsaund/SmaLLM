@@ -190,7 +190,7 @@ impl Qwen3Audio {
         let mel = LogMel::new(self.bands);
         let pieces: Vec<Vec<f32>> = match self.places {
             Places::Learned(_) => {
-                let (mel, frames) = mel.centered(samples);
+                let (mel, frames) = mel.centered(samples, projector.pool());
                 let windows = (0..frames).step_by(WINDOW);
                 let window = |first: usize| {
                     let count = WINDOW.min(frames - first);
@@ -216,7 +216,7 @@ impl Qwen3Audio {
     /// The rows that Fish Realtime's encoder makes of a sound at 16 kHz.
     fn turned_rows(&self, projector: &Projector, mel: &LogMel, samples: &[f32]) -> Vec<f32> {
         let frames = fish_frames(samples.len());
-        let lines = mel.following(samples, frames, FISH_PEAK);
+        let lines = mel.following(samples, frames, FISH_PEAK, projector.pool());
         let mut h = Vec::with_capacity(rows_for(frames) * self.vit.width);
         for lines in lines.chunks(CHUNKS_AT_ONCE * CHUNK * self.bands) {
             let at = |band: usize, frame: usize| lines[frame * self.bands + band];
@@ -260,11 +260,12 @@ impl Qwen3Audio {
         }
         // Each row of a chunk: its bands, channel after channel.
         let features = height * channels;
-        let steps = (chunks * width, height);
-        let rows = rows_of_bands(projector, &x, steps, channels, |step, band| {
+        let mut rows = vec![0.0f32; chunks * width * features];
+        let place = |step: usize, band: usize| {
             let (chunk, column) = (step / width, step % width);
             (chunk * height + band) * width + column
-        });
+        };
+        rows_of_bands(projector, &x, height, channels, place, &mut rows);
         let d = self.vit.width;
         let mut h = vec![0.0f32; chunks * width * d];
         vit::multiply(projector, &rows, features, &mut [(&self.project, &mut h)]);
@@ -323,6 +324,7 @@ mod tests {
     use crate::model::plain::{Plain, Small, add, attend, relative_error};
     use crate::tensor::TensorType;
     use crate::testing::{Rng, erf};
+    use crate::threads::ThreadPool;
 
     const BANDS: usize = 16;
     const WIDTH: usize = 8;
@@ -520,7 +522,7 @@ mod tests {
             let mut filled = sound.clone();
             filled.resize(samples.next_multiple_of(640), 0.0);
             let frames = (filled.len() - 400) / 160 + 1;
-            let mel = LogMel::new(BANDS).following(&filled, frames, FISH_PEAK);
+            let mel = LogMel::new(BANDS).following(&filled, frames, FISH_PEAK, projector.pool());
             let line = |line: &[f32]| line.iter().map(|&v| f64::from(v)).collect();
             let lines: Rows = mel.chunks(BANDS).map(line).collect();
             let expected = plain(&projector, &lines, true);
@@ -538,7 +540,7 @@ mod tests {
         // One window, and two.
         for samples in [16_000 + 77, 16_000 * 9] {
             let sound = Rng(samples as u64).floats(samples, -0.5, 0.5);
-            let (mel, frames) = LogMel::new(BANDS).centered(&sound);
+            let (mel, frames) = LogMel::new(BANDS).centered(&sound, projector.pool());
             let line = |frame: usize| {
                 let bands = mel.chunks(frames).map(|band| f64::from(band[frame]));
                 bands.collect::<Vec<f64>>()
@@ -556,7 +558,8 @@ mod tests {
     #[test]
     fn the_quietest_sound_has_the_least_log() {
         // The number of Fish Realtime's settings, plus four over four.
-        let lines = LogMel::new(BANDS).following(&[0.0; 640], 2, FISH_PEAK);
+        let pool = ThreadPool::new(1);
+        let lines = LogMel::new(BANDS).following(&[0.0; 640], 2, FISH_PEAK, &pool);
         for value in lines {
             assert!((value + 0.639_600_6).abs() < 1e-6, "{value}");
         }

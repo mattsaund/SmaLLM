@@ -35,7 +35,7 @@
 use std::sync::Arc;
 
 use super::conformers::{Described, OnCard};
-use super::convolve::{Depthwise, Subsampling, Walk, rows_of_bands};
+use super::convolve::{Depthwise, Subsampling, Walk};
 use super::vit::{self, Activation};
 use super::{Kind, Projector};
 use crate::audio::mel::{MagnitudeMel, Scale, hann, mel_filters};
@@ -44,6 +44,7 @@ use crate::model::{
     self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, DistanceRows, Distances,
     EndWeights, HalfWeights, Layout, Linear, Media, Norm, RowNorm, Scaled, Sines, Turns,
 };
+use crate::threads::ThreadPool;
 
 /// The frames of the spectrogram.
 const FFT: usize = 512;
@@ -205,7 +206,11 @@ pub(crate) fn nemo_mel(projector: &Projector, bands: usize) -> Result<MagnitudeM
 /// silence of half a frame at each end, the highs lifted after the first
 /// sample (pre-emphasis), and a frame every 160 samples and one more. Band
 /// after band, a row of frames each, and the count of frames.
-pub(crate) fn nemo_logs(mel: &MagnitudeMel, samples: &[f32]) -> (Vec<f32>, usize) {
+pub(crate) fn nemo_logs(
+    mel: &MagnitudeMel,
+    samples: &[f32],
+    pool: &ThreadPool,
+) -> (Vec<f32>, usize) {
     let n = samples.len();
     let pad = FFT / 2;
     let mut padded = vec![0.0f32; n + 2 * pad];
@@ -216,7 +221,7 @@ pub(crate) fn nemo_logs(mel: &MagnitudeMel, samples: &[f32]) -> (Vec<f32>, usize
         padded[pad + i] = samples[i] - 0.97 * samples[i - 1];
     }
     let frames = n / HOP + 1;
-    (mel.frames(&padded, frames), frames)
+    (mel.frames(&padded, frames, pool), frames)
 }
 
 /// Brings each band of `mel`, `frames` frames in a row, to a mean of nothing
@@ -447,7 +452,7 @@ impl Conformer {
         if kept < 2 {
             return Err(Error::invalid("the sound is too short to hear"));
         }
-        let (mut mel, frames) = nemo_logs(&self.mel, samples);
+        let (mut mel, frames) = nemo_logs(&self.mel, samples, projector.pool());
         // There is nothing after the frames of the sound, where Parakeet keeps
         // the ones after them as they come out.
         even_bands(&mut mel, frames, kept);
@@ -470,14 +475,9 @@ impl Conformer {
     /// The rows of a spectrogram of `frames` frames, each a line of bands.
     fn rows(&self, projector: &Projector, lines: &[f32], frames: usize) -> Vec<f32> {
         let sides = (self.bands, frames);
-        let (x, (freq, n)) = self
+        let (h, n) = self
             .subsampling
-            .apply(projector, lines, sides, Activation::Relu);
-        let c = self.subsampling.channels();
-        let flat = rows_of_bands(projector, &x, (n, freq), c, |t, band| t * freq + band);
-        let d = self.width;
-        let mut h = vec![0.0f32; n * d];
-        vit::multiply(projector, &flat, freq * c, &mut [(&self.input, &mut h)]);
+            .rows(projector, lines, sides, Activation::Relu, &self.input);
         // Parakeet attends to a window of rows either side of each past
         // 8,192 rows, and to every row before.
         let reach = match self.flavor == Flavor::Parakeet && n > LOCAL_FROM {

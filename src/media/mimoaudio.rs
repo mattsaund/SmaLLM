@@ -249,7 +249,7 @@ impl MimoAudio {
         }
         padded[pad..pad + n].copy_from_slice(samples);
         let frames = 1 + n / HOP;
-        let by_band = self.mel.frames(&padded, frames);
+        let by_band = self.mel.frames(&padded, frames, projector.pool());
         drop(padded);
         // Frames as rows of bands.
         let mut mel = vec![0.0f32; frames * self.bands];

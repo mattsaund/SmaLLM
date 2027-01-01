@@ -209,7 +209,7 @@ impl Transcribe {
             return Err(Error::invalid("the sound is too short to hear"));
         }
         // The frames of the sound, without the last of the padding.
-        let (logs, all) = nemo_logs(&self.mel, samples);
+        let (logs, all) = nemo_logs(&self.mel, samples, projector.pool());
         let frames = samples.len() / 160;
         let raw: Vec<f32> = logs
             .chunks(all)

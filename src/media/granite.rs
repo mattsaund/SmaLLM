@@ -378,7 +378,7 @@ impl GraniteSpeech {
             padded[pad + n + i] = samples[n.saturating_sub(2 + i)];
         }
         let frames = n / HOP + 1;
-        let mut mel = self.mel.frames(&padded, frames);
+        let mut mel = self.mel.frames(&padded, frames, projector.pool());
         let top = mel
             .iter()
             .fold(f64::MIN, |top, &value| top.max(f64::from(value)))
