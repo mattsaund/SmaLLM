@@ -932,7 +932,8 @@ The result is the same to the byte, because of three more rules:
   them. A context that holds part of a prompt already only counts as far as it was
   read in whole batches from the first token (`Whole` in `model/context.rs`), and
   not past a chunk that has been packed into 4 bits since. The size of a batch does
-  not follow the number of threads (`SessionConfig::steady`).
+  not follow the number of threads (`SessionConfig::steady`), nor who else waits
+  (`Session::read_evenly`).
 - **Nothing else of the run gets into an answer**: not how many requests there are
   at once, which the engine sees to, nor the clock. Templates that state the date
   are told when the job began. Names and seeds come from a hash of the request, the
@@ -1050,6 +1051,13 @@ threads runs all of them as one batch. Streaming the weights past the cores
 takes most of the time, and it is done once for all. Everything else, such
 as a part of a prompt, runs alone, and the two take turns. So a long prompt
 holds up the others for one batch of it at a time.
+
+A graphics card reads prompts faster in larger batches, and the others would wait
+longer. So a batch has 512 tokens there as long as another session runs, waits or
+generates, and up to 2,048 while none does. Who comes meanwhile waits for the end of
+one. That is never long, since a batch only has as many tokens as the card reads in a
+quarter of a second, by what the last ones took (`Shared::rows_to_read`). The buffers
+for so many are made where they take a small part of what is free on the card.
 
 Sessions that generate come back for their next step as soon as their token
 is sampled. The first one waits for those that were there the last time, at
@@ -1192,7 +1200,8 @@ The rows go through the forward pass like tokens, with four differences:
 - **Rows that see each other.** The rows of Gemma 3's images attend to each
   other both ways, and to what came before. They are read in one batch,
   for which the buffers grow if they must. A GPU's cannot, so there they
-  have to fit into its batch, which is 512 rows unless `--batch` says otherwise.
+  have to fit into its largest batch. That is 2,048 rows on a card with room for
+  them and 512 elsewhere, unless `--batch` says otherwise.
 - **Rows wider than the model.** A row of Qwen3-VL's images is four rows of
   the model's width side by side: the embedding, and one that each of the
   first three blocks adds to what it puts out (deepstack).

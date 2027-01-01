@@ -9,6 +9,7 @@ constant uint SCALED [[function_constant(3)]];
 // Everything is tiles.
 constant uint TILED [[function_constant(4)]];
 
+// The results may take the place of the gates that they are made of.
 struct Push {
     device const float4* gate;
     device const float4* up;

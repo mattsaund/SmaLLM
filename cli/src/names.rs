@@ -171,12 +171,11 @@ pub fn same(value: &str) -> Option<String> {
 }
 
 /// How many tokens are handed over at once. llama.cpp evaluates 512 of them together
-/// whatever this says, unless it is less.
+/// whatever this says, unless it is less. Here that is as many as suit the model and what
+/// runs it.
 fn handed_over(value: &str) -> Option<String> {
-    match value.parse::<usize>() {
-        Ok(tokens) => Some(tokens.min(512).to_string()),
-        Err(_) => Some(value.to_string()),
-    }
+    let many = value.parse::<usize>().is_ok_and(|tokens| tokens >= 512);
+    (!many).then(|| value.to_string())
 }
 
 /// How many layers a GPU gets.
@@ -482,7 +481,8 @@ mod tests {
         assert_eq!(read("-ngl", "99"), ours("99"));
         assert_eq!(read("-ngl", "auto"), None);
         assert_eq!(read("-ctk", "q8_0"), ours("q8"));
-        assert_eq!(read("--batch-size", "2048"), ours("512"));
+        assert_eq!(read("--batch-size", "2048"), None);
+        assert_eq!(read("--batch-size", "32"), ours("32"));
         assert_eq!(read("--reasoning", "off"), ours("off"));
         assert_eq!(read("--chat-template", "gpt-oss"), ours("harmony"));
         assert_eq!(read("--spec-type", "ngram-mod"), None);

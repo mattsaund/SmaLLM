@@ -763,6 +763,7 @@ fn run_loop(
     if prompt.is_empty() {
         return Err(Error::invalid("the prompt is empty"));
     }
+    session.read_evenly(options.exact);
     let model = Arc::clone(session.model());
     let tokenizer = model.tokenizer();
     let mut rail = None;

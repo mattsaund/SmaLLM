@@ -794,8 +794,9 @@ pub(super) struct Worker {
     batch_pool: Option<Arc<ThreadPool>>,
     /// How steps of one token are the fastest, unless a GPU runs layers.
     pace: Option<Pace>,
-    /// Tokens evaluated together at most.
+    /// Tokens of a prompt that are evaluated together, and how many there is room for.
     batch: usize,
+    most: usize,
     /// One past the last block that keeps something for later tokens: a
     /// key/value cache, a convolution state or a recurrent state. From that
     /// block on, only the rows whose output is wanted are computed in full.
@@ -845,12 +846,14 @@ impl Worker {
         let pool = new(threads);
         let batch_pool = (batch_threads != threads).then(|| new(batch_threads));
 
-        let scratch = Scratch::new(&model, batch, threads.max(batch_threads), n_ctx, rope);
+        let most = Devices::most_rows(&model, config, &shares, (n_ctx, batch), &rope);
+        let scratch = Scratch::new(&model, most, threads.max(batch_threads), n_ctx, rope);
         let state_end = (0..c.n_layer)
             .rev()
             .find(|&index| Context::keeps(c, index))
             .map_or(0, |index| index + 1);
-        let devices = Devices::open(&model, &shares, batch, &scratch.rope, state_end)?;
+        let devices = Devices::open(&model, &shares, (batch, most), &scratch.rope, state_end)?;
+        let most = devices.as_ref().map_or(batch, Devices::rows);
         // A GPU that runs layers takes its own time.
         let timed = devices.is_none();
         Ok(Worker {
@@ -860,6 +863,7 @@ impl Worker {
             pool,
             batch_pool,
             batch,
+            most,
             state_end,
             scratch,
             rows: Vec::new(),
@@ -882,9 +886,10 @@ impl Worker {
 
     /// Makes room for batches of `rows` tokens. Media whose rows attend to
     /// each other both ways has to be read in one batch. Returns false where
-    /// layers run on GPUs, whose buffers are made for the batch they have.
-    pub fn fit(&mut self, rows: usize) -> bool {
-        if rows <= self.batch {
+    /// layers run on GPUs, whose buffers are made for the batch they have, and
+    /// for a smaller one where its hidden state is wanted (`shown`).
+    pub fn fit(&mut self, rows: usize, shown: bool) -> bool {
+        if rows <= if shown { self.batch } else { self.most } {
             return true;
         }
         if self.devices.is_some() {
@@ -895,7 +900,7 @@ impl Worker {
         let acts = std::mem::take(&mut self.scratch.acts);
         self.scratch = Scratch::new(&self.model, rows, slots, self.n_ctx, rope);
         self.scratch.acts = acts;
-        self.batch = rows;
+        (self.batch, self.most) = (rows, rows);
         true
     }
 
@@ -914,9 +919,14 @@ impl Worker {
         self.kernels
     }
 
-    /// Tokens evaluated together at most.
+    /// Tokens of a prompt that are evaluated together while others wait.
     pub fn batch(&self) -> usize {
         self.batch
+    }
+
+    /// Tokens evaluated together at most.
+    pub fn most(&self) -> usize {
+        self.most
     }
 
     /// Threads that generate, at most.

@@ -23,19 +23,24 @@ layout(constant_id = 5) const uint PLAIN_UP = 0;
 // The tiles are those of experts, whose biases are added first.
 layout(constant_id = 6) const uint BIASED = 0;
 
-layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
+// The results may take the place of the gates that they are made of, so none of these is
+// `restrict`. Each element is read and written by one invocation alone.
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer PairsOut {
     uvec2 at[];
 };
-layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Pairs {
     uvec2 at[];
 };
-layout(buffer_reference, scalar, buffer_reference_align = 16) restrict writeonly buffer VecsOut {
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer VecsOut {
+    vec4 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Factors {
     vec4 at[];
 };
 
 layout(push_constant, scalar) uniform Push {
-    Vecs gate;
-    Vecs up;
+    Factors gate;
+    Factors up;
     VecsOut result;
     Floats scales;
     vec4 parameters;

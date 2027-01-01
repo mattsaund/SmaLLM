@@ -96,12 +96,14 @@ pub struct SessionConfig {
     pub batch_threads: usize,
     /// Tokens evaluated together while reading a prompt. Zero picks 64, or
     /// 128 for a model with experts, and twice that on more than eight threads.
+    /// It picks 512 where layers run on a GPU, and up to 2,048 on a card with
+    /// room for that while no other session has to wait.
     /// Larger batches read prompts faster and use more scratch memory.
     pub batch: usize,
-    /// Leave the number of threads out of that choice. The last digits of what
-    /// a prompt leaves depend on its batches, and with them now and then an
-    /// answer. So a prompt then leaves the same on any number of threads,
-    /// where it is read a little slower on more than eight.
+    /// Leave the number of threads and other sessions out of that choice. The
+    /// last digits of what a prompt leaves depend on its batches, and with them
+    /// now and then an answer. So a prompt then leaves the same on any number of
+    /// threads, where it is read a little slower on more than eight and on cards.
     pub steady: bool,
     /// The kernel backend. `None` picks the fastest one the CPU supports.
     pub kernels: Option<&'static Kernels>,
@@ -137,9 +139,11 @@ pub struct Session {
     context: Option<Box<Context>>,
     config: SessionConfig,
     n_ctx: usize,
-    /// Tokens evaluated together at most, and the threads that generate and
-    /// that read prompts, as the worker has them.
+    /// Tokens of a prompt that are evaluated together, and how many there is room
+    /// for. Then the threads that generate and that read prompts. All are as the
+    /// worker has them.
     batch: usize,
+    most: usize,
     threads: usize,
     batch_threads: usize,
     kernels: &'static Kernels,
@@ -159,6 +163,8 @@ pub struct Session {
     drafter: Option<Box<Drafter>>,
     /// Where the context is kept while a prompt is read, if anywhere.
     kept: Option<Arc<Kept>>,
+    /// Whether prompts are read in batches of the same size whatever else runs.
+    evenly: bool,
 }
 
 /// The start of a conversation that another can go on from. It shares the
@@ -358,6 +364,7 @@ impl Session {
             context: Some(Box::new(context)),
             logits: vec![0.0; model.config().n_vocab],
             batch: worker.batch(),
+            most: worker.most(),
             threads: worker.threads(),
             batch_threads: worker.batch_threads(),
             kernels: worker.kernels(),
@@ -372,6 +379,7 @@ impl Session {
             ran: None,
             drafter: None,
             kept: None,
+            evenly: false,
         }
     }
 
@@ -492,7 +500,8 @@ impl Session {
     fn run_together(&mut self, rows: &[f32], goal: Goal<'_>) -> Result<()> {
         let count = Input::Embeddings(rows).positions(self.model.config().n_embd)?;
         self.check_room(count)?;
-        let fits = self.shared.alone(self.number, |worker| worker.fit(count));
+        let shown = goal.shows_rows();
+        let fits = (self.shared).alone(self.number, |worker| worker.fit(count, shown));
         if !fits {
             return Err(Error::unsupported(
                 "more rows than a batch that attend both ways, on a GPU",
@@ -520,10 +529,10 @@ impl Session {
     ) -> Result<()> {
         debug_assert!(!self.model.config().causal);
         self.clear();
-        self.admit_prompt(prompt, 0)?;
+        self.admit_prompt(prompt, 0, true)?;
         if !self
             .shared
-            .alone(self.number, |worker| worker.fit(prompt.len()))
+            .alone(self.number, |worker| worker.fit(prompt.len(), true))
         {
             return Err(Error::unsupported(
                 "a prompt that is longer than a batch and read both ways, on a GPU",
@@ -717,6 +726,30 @@ impl Session {
     /// more. Tokens that are read again to go back are not to be kept.
     pub(crate) fn keep_in(&mut self, kept: Option<Arc<Kept>>) {
         self.kept = kept;
+    }
+
+    /// Has prompts read in batches of the same size, whatever other sessions do, or no
+    /// more. What a prompt leaves is the same to the last digit then.
+    pub(crate) fn read_evenly(&mut self, evenly: bool) {
+        self.evenly = evenly;
+    }
+
+    /// How many of the `left` tokens of a prompt come into the next batch at most. Where
+    /// that is more than a usual batch, a GPU has no room to show the rows.
+    fn rows_to_read(&self, goal: &Goal<'_>, left: usize) -> usize {
+        let many = match self.evenly {
+            true => self.batch,
+            false => (self.shared).rows_to_read(self.number, self.batch, self.most),
+        };
+        match goal {
+            Goal::Hidden(_) => self.batch,
+            // Only the last batch shows its rows.
+            Goal::End(_) => {
+                let before = left.saturating_sub(1) / self.batch * self.batch;
+                many.min(before.max(self.batch))
+            }
+            _ => many,
+        }
     }
 
     /// Brings the start of a prompt to the drive if it is kept and it is time to.
@@ -1249,7 +1282,7 @@ impl Session {
     /// [`eval_prompt`](Self::eval_prompt) for a goal of the last place, or of
     /// the media that ends the prompt.
     fn read_prompt(&mut self, prompt: &Prompt, from: usize, goal: Goal<'_>) -> Result<()> {
-        self.admit_prompt(prompt, from)?;
+        self.admit_prompt(prompt, from, goal.shows_rows())?;
         self.run_prompt(prompt, from, goal);
         Ok(())
     }
@@ -1281,7 +1314,7 @@ impl Session {
         let held = common(self.tokens(), prompt.tokens());
         self.truncate(prompt.floor(held.min(last)));
         let from = self.tokens().len();
-        self.admit_prompt(prompt, from)?;
+        self.admit_prompt(prompt, from, true)?;
         if from >= shared {
             return Ok(from);
         }
@@ -1290,9 +1323,9 @@ impl Session {
         Ok(shared)
     }
 
-    /// Whether places `from..` of `prompt` can be appended to the context.
-    /// Makes room for them.
-    fn admit_prompt(&mut self, prompt: &Prompt, from: usize) -> Result<()> {
+    /// Whether places `from..` of `prompt` can be appended to the context, and read for a
+    /// goal that [shows](Goal::shows_rows) rows, if `shown`. Makes room for them.
+    fn admit_prompt(&mut self, prompt: &Prompt, from: usize, shown: bool) -> Result<()> {
         if from >= prompt.len() {
             return Err(Error::invalid("nothing to evaluate"));
         }
@@ -1318,7 +1351,7 @@ impl Session {
             )));
         }
         let mut media = prompt.media().iter().filter(|placed| placed.start >= from);
-        media.try_for_each(|placed| self.check_media(&placed.media))?;
+        media.try_for_each(|placed| self.check_media(&placed.media, shown))?;
         self.check_room(tokens.len())?;
         let needed = self.tokens().len() + tokens.len();
         self.context_mut().kv.reserve_devices(needed)?;
@@ -1343,8 +1376,9 @@ impl Session {
         }
     }
 
-    /// Whether this session can read `media`.
-    fn check_media(&self, media: &Media) -> Result<()> {
+    /// Whether this session can read `media`, and show what it made of the rows, if
+    /// `shown`.
+    fn check_media(&self, media: &Media, shown: bool) -> Result<()> {
         self.takes_media()?;
         let config = self.model.config();
         if !config.takes_media_of(media.width()) {
@@ -1356,11 +1390,11 @@ impl Session {
         }
         // Rows that see each other are one batch, whose buffers on a GPU were
         // made for a size.
-        if media.is_together() && media.len() > self.batch && !self.places().is_empty() {
+        let most = if shown { self.batch } else { self.most };
+        if media.is_together() && media.len() > most && !self.places().is_empty() {
             return Err(Error::invalid(format!(
-                "media of {} rows that a GPU has to read at once, in batches of {}",
-                media.len(),
-                self.batch
+                "media of {} rows that a GPU has to read at once, in batches of {most}",
+                media.len()
             )));
         }
         // Rows that see each other are read in one batch, by attention.
@@ -1468,7 +1502,7 @@ impl Session {
         if place.together {
             // The buffers were checked to be the CPU's, which can grow.
             let rows = tokens.len();
-            self.shared.alone(self.number, |worker| worker.fit(rows));
+            (self.shared).alone(self.number, |worker| worker.fit(rows, goal.shows_rows()));
         }
         self.run_placed(&tokens, media.rows(), goal, last, place);
     }
@@ -1825,19 +1859,20 @@ impl Session {
         let keeps_state = !self.context().recurrent.is_empty();
         let held = tokens.len() > 1 && keeps_state && save && !place.together;
         let (head, last) = tokens.split_at(tokens.len() - usize::from(held));
-        let size = match place.together {
-            true => tokens.len(),
-            false => self.batch,
-        };
         let mut done = 0;
         while done < tokens.len() {
             if done == head.len() {
                 self.context_mut().save_recurrent();
             }
+            let left = head.len() - done.min(head.len());
+            let size = match place.together {
+                true => tokens.len(),
+                false => self.rows_to_read(&goal, left),
+            };
             // The adapters have one set of scales in a batch.
             let from = self.tokens().len();
             let alike = self.context().applied.next_change(from) - from;
-            let batch = match head.len() - done.min(head.len()) {
+            let batch = match left {
                 0 => last,
                 left => &head[done..done + left.min(size).min(alike)],
             };
@@ -1855,7 +1890,8 @@ impl Session {
             let context = self.context.as_mut().expect(HERE);
             let (logits, end) = (&mut self.logits, tokens.len());
             // Other sessions get their turn between two batches.
-            self.shared.alone(self.number, |worker| {
+            let took = self.shared.alone(self.number, |worker| {
+                let begun = Instant::now();
                 // Hidden states may be given of tokens whose last layers would
                 // not be computed. They are computed apart, so that the logits
                 // come out as they would without.
@@ -1907,7 +1943,11 @@ impl Session {
                     }
                 }
                 context.given = given.or(context.given.take());
+                begun.elapsed()
             });
+            if batch.len() >= self.batch {
+                self.shared.has_read(batch.len(), took);
+            }
             // Rows that take the place of tokens are read in batches of their
             // own, which other prompts need not have at the same places.
             let plain = embeddings.is_empty() && place.axes.is_empty() && !place.together;
@@ -2050,4 +2090,12 @@ enum Goal<'e> {
     Logits(Each<'e>),
     Some(&'e [usize], Each<'e>),
     Hidden(Each<'e>),
+}
+
+impl Goal<'_> {
+    /// Whether the hidden state of rows is read after the last layer. A GPU has room for
+    /// those of a usual batch.
+    fn shows_rows(&self) -> bool {
+        matches!(self, Goal::End(_) | Goal::Hidden(_))
+    }
 }

@@ -204,12 +204,28 @@ impl Devices {
         }
     }
 
-    /// Loads layers as planned, for batches of up to `batch` rows. Layers from
-    /// `state_end` on keep nothing for later tokens. `None` for no layers.
+    /// Rows that the buffers of planned layers should have room for. A `batch` of the
+    /// usual size has fewer, unless a size was asked for.
+    pub fn most_rows(
+        model: &Model,
+        config: &SessionConfig,
+        shares: &[Share],
+        (n_ctx, batch): (usize, usize),
+        rope: &RopeTables,
+    ) -> usize {
+        match config.batch == 0 && !config.steady {
+            true => plan::most_rows(model, shares, n_ctx, batch, rope),
+            false => batch,
+        }
+    }
+
+    /// Loads layers as planned, for batches of up to `most` rows where the devices have
+    /// matrix units, and of up to `batch` elsewhere. Layers from `state_end` on keep
+    /// nothing for later tokens. `None` for no layers.
     pub fn open(
         model: &Model,
         shares: &[Share],
-        batch: usize,
+        (batch, most): (usize, usize),
         rope: &RopeTables,
         state_end: usize,
     ) -> Result<Option<Devices>> {
@@ -220,7 +236,8 @@ impl Devices {
         let mut runners = Vec::with_capacity(shares.len());
         for share in shares {
             let layers = share.layers.clone();
-            let runner = Runner::new(model, &share.info, layers, batch, rope, state_end)?;
+            let rows = (batch, most);
+            let runner = Runner::new(model, &share.info, layers, rows, rope, state_end)?;
             runners.push(runner);
         }
         // What was read of the file to copy it is not needed here any more.
@@ -276,6 +293,12 @@ impl Devices {
     pub fn read_media(&self, model: &Model) -> bool {
         let reads = |runner: &Runner| model.reads_media_on(runner.info());
         self.runners.iter().all(reads)
+    }
+
+    /// The most rows of a batch.
+    pub fn rows(&self) -> usize {
+        let rows = self.runners.iter().map(Runner::batch).min();
+        rows.expect("layers that run there")
     }
 
     /// Bytes of device memory that the layers and their buffers take.

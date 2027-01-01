@@ -136,7 +136,9 @@ command, option and chat command in one place.
 model runs on it, and the CPU runs the layers that do not fit. `--device cpu`
 stays on the CPU, `--device 1,2` uses the GPUs of those numbers in
 `smallm devices`, and `--gpu-layers` limits the layers. It goes through Vulkan
-and Metal, without CUDA or another toolkit to install.
+and Metal, without CUDA or another toolkit to install. A card reads a long prompt in
+batches of 512 tokens, between which other conversations get their turn, and of up to
+2,048 while nobody else waits. `--batch` sets one size for all.
 
 **Reasoning output.** For models that emit reasoning before the answer
 (Qwen3, LFM3, Gemma 4, Inkling 2, DeepSeek R1, gpt-oss, K2 Horizon, Muse,
@@ -806,6 +808,7 @@ tokens, whatever was asked before it. It still starts from the cache, as far as 
 read in whole batches: a long system prompt was, and the model's own answers were not, so
 a conversation reads those again. The seed is 0 unless one is given. This holds for the
 same model file, options and kind of processor. `smallm batch` works like that by itself.
+A graphics card reads long prompts a little slower then, always in batches of 512 tokens.
 
 **OpenAI's Responses API.** `/v1/responses` takes a conversation as a list of
 items: messages, reasoning, calls of tools and what those gave. Coding agents and

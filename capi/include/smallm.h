@@ -67,7 +67,9 @@ typedef struct smallm_session_params {
     uint32_t n_ctx;     /* Context window in tokens. Any size is accepted. */
     uint32_t n_threads; /* Threads to generate with. */
     uint32_t n_batch;   /* Prompt tokens evaluated together. 0 picks 64, or
-                           128 for models with experts. */
+                           128 for models with experts, and 512 on GPUs, or
+                           up to 2048 on a card while no other session of the
+                           model waits. */
     uint32_t device;    /* Where to compute. 0 is the CPU, and others are the
                            GPUs, from 1 on. SMALLM_DEVICE_AUTO takes the
                            graphics cards, as far as they run the model. */

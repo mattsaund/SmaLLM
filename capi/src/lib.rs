@@ -162,7 +162,8 @@ pub struct SmallmSessionParams {
     pub n_ctx: u32,
     /// Threads to compute with.
     pub n_threads: u32,
-    /// Prompt tokens evaluated together.
+    /// Prompt tokens evaluated together. Zero picks as many as suit the model and what
+    /// runs it.
     pub n_batch: u32,
     /// Where to compute. Zero is the CPU, and other numbers are those of the
     /// GPUs, from one on. [`SMALLM_DEVICE_AUTO`] takes the graphics cards, as

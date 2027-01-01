@@ -385,6 +385,70 @@ fn allowed(exact: &[f32], fast: &[f32]) -> f32 {
     (2.0 * difference(exact, fast)).max(0.02)
 }
 
+/// A prompt leaves what it leaves in batches of the usual size when it is read in larger
+/// ones, as it is while nobody else waits. So do prompts that are read for their last
+/// hidden state, for all of them, or for the logits after each token.
+#[test]
+#[ignore = "needs a GPU"]
+fn larger_batches_of_a_prompt_leave_the_same() {
+    let Some(info) = device() else { return };
+    for arch in ["llama", "qwen2moe", "granitehybrid", "gemma3", "phi3"] {
+        for ty in [TensorType::F32, TensorType::Q8_0] {
+            let model = TinyModel::new(arch, ty).build();
+            let model = Arc::new(Model::from_bytes(model).unwrap());
+            let tokens = random_tokens(&model, 5001);
+            let read = |steady: bool| {
+                let config = SessionConfig {
+                    n_ctx: 8192,
+                    steady,
+                    kernels: Some(kernels::exact()),
+                    device: DeviceChoice::Devices(vec![info.clone()]),
+                    ..Default::default()
+                };
+                let mut session = Session::new(Arc::clone(&model), config).unwrap();
+                let bytes = session.device_bytes();
+                // How fast it reads is known after the first time.
+                let mut all = Vec::new();
+                for _ in 0..3 {
+                    session.clear();
+                    session.eval(&tokens).unwrap();
+                    all.push(session.logits().to_vec());
+                }
+                session.clear();
+                // The last batch of the first of these could be all of it.
+                for count in [2048, 5001] {
+                    let prompt = Prompt::from_tokens(tokens[..count].to_vec());
+                    all.push(session.read_to_end(&prompt, 0).unwrap());
+                }
+                session.clear();
+                let mut rows = Vec::new();
+                let input = Input::Tokens(&tokens[..3000]);
+                let each = |_: usize, row: &[f32]| rows.extend_from_slice(row);
+                session.eval_hidden(input, each).unwrap();
+                all.push(rows);
+                session.clear();
+                let mut rows = Vec::new();
+                let each = |_: usize, row: &[f32]| rows.extend_from_slice(row);
+                session.eval_each(&tokens[..1100], each).unwrap();
+                all.push(rows);
+                (all, bytes)
+            };
+            let ((usual, small), (larger, large)) = (read(true), read(false));
+            let pairs = usual.iter().zip(&larger);
+            let errors: Vec<f32> = pairs.map(|(a, b)| difference(a, b)).collect();
+            println!("{arch} {ty:?} {errors:?}, {small:?} and {large:?} bytes");
+            assert_eq!(usual[0], usual[2], "{arch} {ty:?}");
+            assert!(
+                errors.iter().all(|error| *error < 0.01),
+                "{arch} {ty:?}: {errors:?}"
+            );
+            if info.kind == DeviceKind::Card {
+                assert!(large > small, "{arch}: no room for larger batches");
+            }
+        }
+    }
+}
+
 /// Decoders read many texts in one batch there, each as if it were alone.
 #[test]
 #[ignore = "needs a GPU"]

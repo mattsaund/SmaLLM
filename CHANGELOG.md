@@ -191,6 +191,15 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   the time there, since the numbers that it reads at once come from different banks of
   the card's shared memory. Llama 3.2 1B gets 28,100 tokens/s on an RTX 4070 in place
   of 25,100, and Qwen3-VL 2B 17,500 in place of 17,100.
+- **Long prompts are read in larger batches on graphics cards** while no other
+  conversation waits, of up to 2,048 tokens in place of 512. An RTX 4070 reads prompts of
+  2,000 and 4,000 tokens 6 to 22 percent faster that way: Llama 3.2 1B gets 31,000
+  tokens/s, and Granite 3.1 1B with experts 40,000 in place of 33,000. What a prompt
+  leaves is the same. The buffers of a model of this size take about 100 MB more on the
+  card, and are only made where that is a small part of what is free. With `--batch`,
+  `--repeatable` or `smallm batch` all batches have the same size as before.
+- **Less memory on a graphics card for the same batches.** What a network's activation
+  makes takes the place of what it read.
 - **Qwen3-VL's encoder begins sooner.** The learned positions of its patches are
   resized to an image on all threads. For a photo that takes 1 ms on eight threads of an
   i7-14700K in place of 9.

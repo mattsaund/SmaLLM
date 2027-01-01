@@ -194,8 +194,10 @@ struct Recorded {
 /// The memory that batches of up to so many rows work in.
 #[derive(Default)]
 struct Buffers {
-    /// The most rows of a batch.
+    /// The most rows of a batch, and of one whose hidden state is read after the last
+    /// layer.
     batch: usize,
+    shown: usize,
     scratch: Scratch,
     /// Memory that the scratch buffers are in.
     blocks: Vec<Span>,
@@ -212,17 +214,19 @@ struct Buffers {
 }
 
 impl Buffers {
-    /// The memory for batches of up to `batch` rows. `turning` are the elements
-    /// that rotate under each set of rotary settings.
+    /// The memory for batches of up to `batch` rows, and `shown` where their hidden
+    /// state is read after the last layer. `turning` are the elements that rotate under
+    /// each set of rotary settings.
     fn new(
         device: &mut dyn Backend,
         model: &DeviceModel,
-        batch: usize,
+        (shown, batch): (usize, usize),
         turning: &[usize],
         place: (&DeviceInfo, bool, &StateLayout),
     ) -> Result<Buffers> {
         let mut buffers = Buffers {
             batch,
+            shown,
             ..Buffers::default()
         };
         match buffers.allocate(device, model, turning, place) {
@@ -314,7 +318,11 @@ impl Buffers {
         // where other layers follow elsewhere.
         let last = model.output.is_some();
         let [_, _, ends] = ends::sizes(model, batch);
-        let output = when(last, few * config.n_vocab).max(batch * d).max(ends);
+        let shown = match last {
+            true => self.shown,
+            false => batch,
+        };
+        let output = when(last, few * config.n_vocab).max(shown * d).max(ends);
         if last {
             scratch.output = device.allocate(float_bytes(output), Place::Device)?;
             self.blocks.push(scratch.output);
@@ -386,17 +394,22 @@ pub struct Runner {
 
 impl Runner {
     /// Loads some layers of a model onto a device. The output comes along
-    /// with the last one, and what makes embeddings with the first.
+    /// with the last one, and what makes embeddings with the first. Batches have up to
+    /// `most` rows where the device has matrix units, which gain by more than `batch`.
     pub fn new(
         model: &Model,
         info: &DeviceInfo,
         layers: Range<usize>,
-        batch: usize,
+        (batch, most): (usize, usize),
         rope: &RopeTables,
         state_end: usize,
     ) -> Result<Runner> {
         let (config, weights) = (model.config(), model.weights());
         let mut device = gpu::open(info)?;
+        let most = match device.multiplies_matrices() {
+            true => most,
+            false => batch,
+        };
         let mut loader = Loader::with(model.adapters());
         let model_layers = |index: usize| (&*weights.layers[index], &config.layers[index]);
         let layout = StateLayout::new(config, layers.clone());
@@ -465,7 +478,7 @@ impl Runner {
             Arc::new(Mutex::new(device)),
             info.clone(),
             model,
-            batch,
+            (batch, most),
             &rope.dims().collect::<Vec<usize>>(),
             (first_gain, layout),
         )
@@ -497,7 +510,8 @@ impl Runner {
             ends,
         };
         let nothing = (Vec::new(), layout);
-        Runner::with(device, info.clone(), model, batch, &[turning], nothing)
+        let rows = (batch, batch);
+        Runner::with(device, info.clone(), model, rows, &[turning], nothing)
     }
 
     /// The most rows of a batch.
@@ -519,6 +533,7 @@ impl Runner {
         self.buffers.free(&mut **device);
         self.buffers = Buffers::default();
         let place = (&self.info, self.matrices, &*self.layout);
+        let rows = (rows, rows);
         self.buffers = Buffers::new(&mut **device, &self.model, rows, &[turning], place)?;
         Ok(())
     }
@@ -619,20 +634,21 @@ impl Runner {
         &self.model.config
     }
 
-    /// Makes the buffers. `turning` are the elements that rotate under each set
+    /// Makes the buffers for so many rows, the first number for those whose hidden state
+    /// is read after the last layer. `turning` are the elements that rotate under each set
     /// of rotary settings.
     fn with(
         shared: SharedDevice,
         info: DeviceInfo,
         model: DeviceModel,
-        batch: usize,
+        rows: (usize, usize),
         turning: &[usize],
         (first_gain, layout): (Vec<f32>, Arc<StateLayout>),
     ) -> Result<Runner> {
         let mut device = lock(&shared);
-        let matrices = device.multiplies_matrices() && batch > FEW;
+        let matrices = device.multiplies_matrices() && rows.1 > FEW;
         let place = (&info, matrices, &*layout);
-        let buffers = Buffers::new(&mut **device, &model, batch, turning, place)?;
+        let buffers = Buffers::new(&mut **device, &model, rows, turning, place)?;
         let unified = device.unified();
         // A driver that runs on the CPU gains nothing from the timing, and
         // compiles each shape's shaders slowly.
@@ -774,7 +790,11 @@ impl Runner {
         goal: Goal<'_>,
     ) -> Result<()> {
         let count: usize = parts.iter().map(|part| part.tokens.len()).sum();
-        assert!(count <= self.buffers.batch, "a batch that fits");
+        let most = match goal {
+            Goal::Hidden(_) => self.buffers.shown,
+            _ => self.buffers.batch,
+        };
+        assert!(count <= most, "a batch that fits");
         for part in parts.iter_mut() {
             let end = part.first_position + part.tokens.len();
             part.cache.reserve(part.first_position, end)?;
@@ -1285,6 +1305,8 @@ pub struct Sizes {
     /// experts. They are in the same place.
     attention: [usize; 6],
     network: [usize; 14],
+    /// Whether what activations make has a place of its own, and not that of the gates.
+    apart: bool,
     /// Those of the convolutions and recurrent blocks, which may be beside
     /// attention: their projections, what their convolutions and scans
     /// give, and what their output projections read.
@@ -1421,6 +1443,12 @@ impl Sizes {
             // Updates of the streams are rows of floats for a few rows.
             update = update.max(rows * d);
         }
+        // The ends of an encoder have rows in both places at once.
+        let apart = !model.ends.is_empty();
+        let mut network = experts_sizes(model, batch, matrices, each(n_ff).max(between));
+        if !apart {
+            network[2] = 0;
+        }
         Sizes {
             common: [
                 each(d).max(read),
@@ -1447,7 +1475,8 @@ impl Sizes {
                 when(matrices, each(query)),
                 floats(q_dim),
             ],
-            network: experts_sizes(model, batch, matrices, each(n_ff).max(between)),
+            network,
+            apart,
             // Convolutions and scans give rows of floats for every row.
             mixers: [
                 each(mixed[0]),
@@ -1500,7 +1529,7 @@ impl Sizes {
             attended: b[5],
             gate: c[0],
             up: c[1],
-            act: c[2],
+            act: if self.apart { c[2] } else { c[0] },
             sorted: c[3],
             expert_out: c[4],
             shared_out: c[5],

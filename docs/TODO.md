@@ -217,10 +217,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] A device for the embedders of the C API and of Python, and many texts in one call.
 - [x] Many texts in a batch for decoders that make embeddings, such as Qwen3-Embedding.
 - [x] What the pairs of a reranking decoder begin with, read once for all on the CPU.
-- [ ] Larger batches for long prompts on graphics cards while nobody else waits. With `--batch 2048` in place of 512
-      an RTX 4070 reads prompts of 4,000 tokens 6 to 19 percent faster (Gemma 2 2B 6, Phi-4 mini 9, Llama 3.2 1B 10,
-      LFM2.5 1.2B 11, Qwen3-VL 2B 13, Granite 3.1 1B with experts 19), and the buffers of a small model take about
-      60 MB more. Other conversations would wait four times as long for their turn.
+- [x] Larger batches for long prompts on graphics cards while nobody else waits, up to 2,048 tokens in place of 512.
+- [ ] The same on Apple's GPUs, if it gains anything there. Their buffers are the system's memory.
 - [x] Control vectors on Vulkan.
 - [x] LoRA adapters on graphics cards through Vulkan, in every kind of block that runs there.
 - [ ] The same on Metal (`Feature::Adapters`: a product that is added to another, kind 3 of `MatMul`), and control

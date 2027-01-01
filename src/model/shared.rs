@@ -26,6 +26,7 @@
 //! A batch of steps has at most as many rows as compute, to the last bit,
 //! what single tokens do. So an answer does not depend on what else runs.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,10 @@ use crate::pulse;
 /// The shortest and the longest wait for sessions that are expected.
 const SHORTEST_WAIT: Duration = Duration::from_micros(200);
 const LONGEST_WAIT: Duration = Duration::from_millis(4);
+
+/// The longest that a larger batch of a prompt may take. Another session may come while
+/// it runs, and waits for its end.
+const LONGEST_BATCH: Duration = Duration::from_millis(250);
 
 /// Batches that a session may miss and still count as one that generates.
 const LONGEST_ABSENCE: u64 = 3;
@@ -128,6 +133,13 @@ impl Queue {
         self.latest.retain(|&(other, _)| other != session);
     }
 
+    /// Whether no session but this one runs, waits or generates.
+    fn is_free_for(&self, session: u64) -> bool {
+        let mut others = (self.latest.iter().map(|(other, _)| other)).chain(&self.expected);
+        let waits = self.alone > 0 || self.guessing > 0 || !self.waiting.is_empty();
+        !self.busy && !waits && others.all(|&other| other == session)
+    }
+
     /// Sessions that generate, at least one. Some of them may be late for a
     /// batch.
     fn generating(&self) -> usize {
@@ -142,6 +154,8 @@ pub(super) struct Shared {
     changed: Condvar,
     /// What steps and draft models took so far, whichever session they were of.
     cost: Mutex<Cost>,
+    /// Tokens of prompts a second in the last large batch. Zero before there was one.
+    speed: AtomicU32,
     /// How many rows a batch may have before a GPU has to make shaders for it.
     ready: Option<Arc<Ready>>,
     /// Rows of a batch of steps at most.
@@ -175,6 +189,7 @@ impl Shared {
             }),
             changed: Condvar::new(),
             cost: Mutex::new(Cost::new()),
+            speed: AtomicU32::new(0),
             ready,
             rows,
             together,
@@ -236,6 +251,24 @@ impl Shared {
             true => (self.rows / self.queue().generating()).max(1),
             false => self.rows,
         }
+    }
+
+    /// How many tokens of a prompt a session should read next. That is a `batch`, which
+    /// the others wait for. While there are no others, it is as many of those as take no
+    /// longer than [`LONGEST_BATCH`], up to `most` tokens.
+    pub fn rows_to_read(&self, session: u64, batch: usize, most: usize) -> usize {
+        if most <= batch || !self.queue().is_free_for(session) {
+            return batch;
+        }
+        let speed = self.speed.load(Ordering::Relaxed) as f32;
+        let in_time = (speed * LONGEST_BATCH.as_secs_f32()) as usize;
+        (in_time / batch * batch).clamp(batch, most)
+    }
+
+    /// Takes note of how long `rows` tokens of a prompt took, which were a batch or more.
+    pub fn has_read(&self, rows: usize, took: Duration) {
+        let speed = rows as f32 / took.as_secs_f32().max(1e-6);
+        self.speed.store(speed as u32, Ordering::Relaxed);
     }
 
     /// Runs `work` while nothing else runs.
@@ -477,5 +510,44 @@ fn logits(out: &mut [f32], top: bool) -> Want<'_> {
     match top {
         true => Want::Top(out),
         false => Want::Rows(out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Model, SessionConfig};
+    use crate::tensor::TensorType;
+    use crate::testing::TinyModel;
+
+    #[test]
+    fn a_prompt_reads_more_at_once_while_nobody_waits() {
+        let bytes = TinyModel::new("llama", TensorType::F32).build();
+        let model = Arc::new(Model::from_bytes(bytes).unwrap());
+        let worker = Worker::new(model, &SessionConfig::default(), 64).unwrap();
+        let shared = Shared::new(worker, 40);
+        let (own, other) = (shared.enter(), shared.enter());
+        let rows = || shared.rows_to_read(own, 512, 2048);
+        assert_eq!(rows(), 512, "nothing is known of the speed");
+        // As many as take a quarter of a second, in whole batches.
+        for (millis, expected) in [(20, 2048), (70, 1536), (100, 1024), (200, 512), (900, 512)] {
+            shared.has_read(512, Duration::from_millis(millis));
+            assert_eq!(rows(), expected, "{millis} ms for a batch");
+        }
+        shared.has_read(2048, Duration::from_millis(80));
+        assert_eq!(rows(), 2048);
+        assert_eq!(shared.rows_to_read(own, 512, 512), 512, "no room for more");
+        // Another one generates.
+        shared.queue().latest.push((other, 1));
+        assert_eq!(rows(), 512);
+        shared.rest(other);
+        assert_eq!(rows(), 2048);
+        // One waits to read a prompt.
+        shared.queue().alone = 1;
+        assert_eq!(rows(), 512);
+        shared.queue().alone = 0;
+        // One reads.
+        shared.alone(other, |_| assert_eq!(rows(), 512));
+        assert_eq!(rows(), 2048);
     }
 }
