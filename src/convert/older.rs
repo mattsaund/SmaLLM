@@ -3,6 +3,7 @@
 //! llama.cpp learned to run these before most models had the settings of Llama. So each
 //! of them has a few settings, in an order of its own.
 
+use super::config::times;
 use super::settings::{Settings, Told};
 use crate::error::Result;
 use crate::json::Json;
@@ -15,7 +16,7 @@ impl Settings {
         told.whole("block_count", self.layers);
         told.whole("context_length", config.needed(&["n_ctx", "n_positions"])?);
         told.whole("embedding_length", width);
-        told.whole("feed_forward_length", 4 * width);
+        told.whole("feed_forward_length", times(4, width)?);
         told.whole("attention.head_count", self.heads()?);
         told.maybe_real(
             "attention.layer_norm_epsilon",
@@ -87,7 +88,7 @@ impl Settings {
             config.needed(&["n_positions", "max_position_embeddings"])?,
         );
         told.whole("embedding_length", width);
-        told.whole("feed_forward_length", 4 * width);
+        told.whole("feed_forward_length", times(4, width)?);
         told.whole("block_count", self.layers);
         told.whole("attention.head_count", heads);
         told.whole("attention.head_count_kv", heads);

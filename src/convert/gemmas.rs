@@ -7,7 +7,7 @@
 use std::f32::consts::SQRT_2;
 use std::f64::consts::FRAC_2_SQRT_PI;
 
-use super::config::few;
+use super::config::{few, times};
 use super::family::Kind;
 use super::settings::{Settings, Told};
 use crate::error::{Error, Result};
@@ -136,9 +136,10 @@ impl Settings {
         let is_wider = config.get("use_double_wide_mlp").and_then(Json::as_bool);
         if is_wider == Some(true) {
             let width = config.needed(&["intermediate_size"])?;
-            let of_layer = |layer| match layer + shared < self.layers {
+            let (wide, own) = (times(2, width)?, self.layers.saturating_sub(shared));
+            let of_layer = |layer| match layer < own {
                 true => width as i32,
-                false => 2 * width as i32,
+                false => wide as i32,
             };
             let widths: Vec<i32> = (0..self.layers).map(of_layer).collect();
             told.set("feed_forward_length", &widths[..]);

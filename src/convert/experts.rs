@@ -1,6 +1,7 @@
 //! What a GGUF file says about how to run a GLM-4.5 or a DeepSeek, whose layers are made of
 //! experts.
 
+use super::config::plus;
 use super::family::Kind;
 use super::settings::{SIGMOID, Settings, Told};
 use crate::error::Result;
@@ -94,9 +95,9 @@ impl Settings {
         // For the engine the short vector is the only head, and has all that is kept.
         for (name, width) in [
             ("attention.kv_lora_rank", rank),
-            ("attention.key_length", rank + turned),
+            ("attention.key_length", plus(rank, turned)?),
             ("attention.value_length", rank),
-            ("attention.key_length_mla", key + turned),
+            ("attention.key_length_mla", plus(key, turned)?),
             ("attention.value_length_mla", value),
         ] {
             told.whole(name, width);

@@ -4,7 +4,7 @@
 //! and Nemotron-H have one kind of them, Qwen3-Next and Qwen3.5 have another one. This
 //! has their settings, and what becomes of their tensors beyond a new name.
 
-use super::config::few;
+use super::config::{few, plus, times};
 use super::family::Kind;
 use super::rows::{Change, Rows};
 use super::settings::{Settings, Told};
@@ -157,10 +157,10 @@ impl Settings {
         let width = || self.config.needed(&["hidden_size", "d_model", "dim"]);
         let expand = || self.of_mamba(&["expand"]).unwrap_or(2);
         let inner = match self.family.kind {
-            Kind::GraniteHybrid => expand() * width()?,
+            Kind::GraniteHybrid => times(expand(), width()?)?,
             Kind::NemotronH => {
                 let heads = self.of_mamba(&["num_heads"]).unwrap_or(0);
-                heads * self.config.needed(&["mamba_head_dim"])?
+                times(heads, self.config.needed(&["mamba_head_dim"])?)?
             }
             Kind::Mamba2 | Kind::FalconH1 => {
                 let own = self
@@ -168,7 +168,7 @@ impl Settings {
                     .first(&["mamba_d_ssm", "intermediate_size", "d_inner"]);
                 match own.and_then(Json::as_usize).filter(|inner| *inner != 0) {
                     Some(inner) => inner,
-                    None => expand() * width()?,
+                    None => times(expand(), width()?)?,
                 }
             }
             _ => return Ok(None),
@@ -186,8 +186,9 @@ impl Settings {
     pub fn tell_mamba(&self, file_type: u32, told: &mut Told<'_>) -> Result<()> {
         let width = self.config.needed(&["hidden_size", "d_model"])?;
         let inner = self.of_mamba(&["intermediate_size", "d_inner"]);
-        let inner = inner.unwrap_or(2 * width);
-        if inner != 2 * width {
+        let usual = times(2, width)?;
+        let inner = inner.unwrap_or(usual);
+        if inner != usual {
             return Err(Error::unsupported(format!(
                 "a Mamba with {inner} inner values for {width} outer ones"
             )));
@@ -420,6 +421,10 @@ impl Settings {
         };
         few(heads.keys[0].max(heads.values[0]), "heads")?;
         let [keys, values] = [heads.keys, heads.values];
+        // A layer makes a query and a key, and a value and its gate, for all heads at once. So
+        // what they have together has to be a size as well.
+        let half = plus(times(keys[0], keys[1])?, times(values[0], values[1])?)?;
+        times(2, half)?;
         if [keys, values].concat().contains(&0) || values[0] % keys[0] != 0 {
             return Err(Error::format(format!(
                 "config.json has {} heads for values and {} for keys",
@@ -604,7 +609,9 @@ impl Settings {
             // Its rows are for the gate, for what is read, for what goes into the state and
             // comes out of it, and for how long that is kept. Each has a factor of its own.
             let inner = self.mamba2()?.map_or(0, |sizes| sizes.inner);
-            let state = config.needed(&["mamba_n_groups"])? * config.needed(&["mamba_d_state"])?;
+            let [groups, state] =
+                ["mamba_n_groups", "mamba_d_state"].map(|key| config.needed(&[key]));
+            let state = times(groups?, state?)?;
             let mut start = 0_usize;
             for (at, len) in [inner, inner, state, state, usize::MAX]
                 .into_iter()

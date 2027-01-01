@@ -8,8 +8,8 @@ use crate::json::Json;
 
 /// No model has more layers, heads or experts than this, and none has a head that is wider.
 /// What has something for each of them is made before the weights tell how many there are, and
-/// a wrong number must not fill the memory.
-const MANY: usize = 1 << 16;
+/// a wrong number must not fill the memory. Two of them multiplied fit into 32 bits.
+const MANY: usize = u16::MAX as usize;
 
 /// The number of `what` that the settings of a model say, unless no model has so many.
 pub fn few(count: usize, what: &str) -> Result<usize> {
@@ -21,11 +21,37 @@ pub fn few(count: usize, what: &str) -> Result<usize> {
     }
 }
 
-/// A whole number, if a GGUF file has room for it. Such a file has 32 bits for each. Two of
-/// them multiplied still fit into 64.
+/// A whole number, if a GGUF file has room for it. Such a file has 32 bits for each.
 fn whole(value: &Json) -> Option<usize> {
-    let number = value.as_usize()?;
-    u32::try_from(number).is_ok().then_some(number)
+    value.as_usize().filter(has_room)
+}
+
+/// Whether a GGUF file has room for a size.
+fn has_room(size: &usize) -> bool {
+    u32::try_from(*size).is_ok()
+}
+
+/// `a` times `b`, two sizes that come from the settings of a model. Those may be anything,
+/// and some systems have no room for more than 32 bits either.
+pub fn times(a: usize, b: usize) -> Result<usize> {
+    let product = a.checked_mul(b).filter(has_room);
+    product.ok_or_else(|| too_large(&format!("{a} times {b}")))
+}
+
+/// The sum of two such sizes.
+pub fn plus(a: usize, b: usize) -> Result<usize> {
+    let sum = a.checked_add(b).filter(has_room);
+    sum.ok_or_else(|| too_large(&format!("{a} and {b}")))
+}
+
+/// The smallest multiple of `multiple` that is not below `size`.
+pub fn filled(size: usize, multiple: usize) -> Result<usize> {
+    let multiple = multiple.max(1);
+    times(size.div_ceil(multiple), multiple)
+}
+
+fn too_large(sizes: &str) -> Error {
+    Error::format(format!("config.json has sizes that are too large: {sizes}"))
 }
 
 /// Settings in their order.
@@ -134,5 +160,29 @@ impl Config {
 
     pub fn text(&self, key: &str) -> Option<&str> {
         self.get(key)?.as_str()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_that_no_file_has_room_for_are_refused() {
+        let most = u32::MAX as usize;
+        assert_eq!(times(3, 5).unwrap(), 15);
+        assert_eq!(times(MANY, MANY).unwrap(), 4_294_836_225_u32 as usize);
+        assert_eq!(times(1, most).unwrap(), most);
+        for (a, b) in [(2, most), (most, most), (usize::MAX, 2)] {
+            let error = times(a, b).unwrap_err().to_string();
+            assert!(error.contains(&format!("{a} times {b}")), "{error}");
+        }
+        assert_eq!(plus(3, 5).unwrap(), 8);
+        assert!(plus(1, most).is_err() && plus(usize::MAX, 1).is_err());
+        assert_eq!(
+            [filled(0, 8), filled(17, 8), filled(17, 0)].map(Result::unwrap),
+            [0, 24, 17]
+        );
+        assert!(filled(most, 2).is_err());
     }
 }

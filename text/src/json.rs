@@ -85,10 +85,11 @@ impl Json {
         }
     }
 
-    /// The value as a whole non-negative number.
+    /// The value as a whole non-negative number, if this system has room for it.
     pub fn as_usize(&self) -> Option<usize> {
         let number = self.as_f64()?;
-        (number >= 0.0 && number.fract() == 0.0 && number < 1e15).then_some(number as usize)
+        let is_whole = number >= 0.0 && number.fract() == 0.0 && number < 1e15;
+        is_whole.then(|| usize::try_from(number as u64).ok())?
     }
 
     pub fn as_bool(&self) -> Option<bool> {
@@ -526,6 +527,9 @@ mod tests {
         assert_eq!(Json::Number(42.0).as_usize(), Some(42));
         assert_eq!(Json::Number(-1.0).as_usize(), None);
         assert_eq!(Json::Number(1.5).as_usize(), None);
+        // Systems of 32 bits have no room for this one.
+        let large = usize::try_from(5_000_000_000_u64).ok();
+        assert_eq!(Json::Number(5e9).as_usize(), large);
         assert_eq!(Json::string("42").as_usize(), None);
     }
 }

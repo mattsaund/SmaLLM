@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use super::config::{Config, few};
+use super::config::{Config, few, filled, times};
 use super::facts::{Fact, Facts};
 use super::family::{Family, Kind};
 use super::rope::rope_of;
@@ -122,8 +122,8 @@ impl Settings {
         few(self.experts(), "experts")?;
         if let Some(multiple) = self.multiple_of_tokens()? {
             let tokens = self.config.needed(&["vocab_size"])?;
-            let filled = tokens.next_multiple_of(multiple.max(1));
-            self.config.set("vocab_size", Json::Whole(filled as i128));
+            let all = filled(tokens, multiple)?;
+            self.config.set("vocab_size", Json::Whole(all as i128));
             // A Granite still says how many it has without the ones that fill up.
             let tokens = Json::Whole(tokens as i128);
             self.config.set("unfilled_vocab_size", tokens);
@@ -759,9 +759,8 @@ fn feed_forward_of_lfm2(config: &Config) -> Result<usize> {
         return Ok(size);
     }
     let factor = config.number("block_ffn_dim_multiplier").unwrap_or(1.0);
-    let size = (factor * (2 * size / 3) as f64) as u32 as usize;
-    let multiple = config.needed(&["block_multiple_of"])?.max(1);
-    Ok(size.next_multiple_of(multiple))
+    let size = (factor * (times(2, size)? / 3) as f64) as u32 as usize;
+    filled(size, config.needed(&["block_multiple_of"])?)
 }
 
 /// How a model for embeddings makes one vector of a text, if the model in `folder` is

@@ -3,6 +3,7 @@
 //! Some models have the matrices of several experts in one tensor, two matrices one after
 //! the other, or two of them in turns. Others have rows where a GGUF file has columns.
 
+use super::config::{plus, times};
 use super::experts::ShortHeads;
 use super::family::Kind;
 use super::packed::Packed;
@@ -206,13 +207,14 @@ impl Parts<'_> {
             rank,
         } = self.settings.short_heads()?;
         let weight = &self.weights.list[index];
-        let head = key + value;
-        if weight.shape != [heads * head, rank] {
+        let head = plus(key, value)?;
+        let all = times(heads, head)?;
+        if weight.shape != [all, rank] {
             return Err(Error::format(format!(
                 "tensor {} has the shape {:?}, and {heads} heads need {:?}",
                 weight.name,
                 weight.shape,
-                [heads * head, rank]
+                [all, rank]
             )));
         }
         let keys = (0..heads).map(|at| (index, at * head * rank)).collect();

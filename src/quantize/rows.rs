@@ -1,6 +1,7 @@
 //! Packs the rows of a tensor on all cores, while those before them are written.
 
 use std::io::Write;
+use std::panic::resume_unwind;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
@@ -76,6 +77,9 @@ impl Rows<'_> {
     /// Writes them to `out`. Returns how far they are from what they were: the root of
     /// the mean square, against that of the weights.
     pub fn write(&self, pool: &ThreadPool, out: &mut dyn Write) -> Result<f32> {
+        if self.cols == 0 {
+            return Ok(0.0);
+        }
         // Those that are packed go to this thread, which writes them while others
         // are packed. Then their memory goes back.
         let (full, to_write) = mpsc::sync_channel(1);
@@ -88,9 +92,8 @@ impl Rows<'_> {
             // It stops by itself when nobody takes what it has.
             let wrote = write_all(out, to_write, &written);
             drop(written);
-            let packed = packs.join().unwrap_or_else(|_| {
-                Err(Error::invalid("the thread that packs the weights has died"))
-            });
+            // A panic there is a fault of this program, and goes on here.
+            let packed = packs.join().unwrap_or_else(|panic| resume_unwind(panic));
             wrote?;
             packed
         })
@@ -249,4 +252,48 @@ pub(super) fn encoder(ty: TensorType) -> Option<Encoder> {
         TensorType::Q2_0 => blocks::q2_0,
         TensorType::Pq2_0 => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoWeights;
+
+    impl ReadRows for NoWeights {
+        fn read_row(&self, _: usize, row: usize, _: &mut [f32]) {
+            panic!("there is no row {row}");
+        }
+    }
+
+    fn matrix(rows: usize, cols: usize) -> Rows<'static> {
+        Rows {
+            weights: &NoWeights,
+            tensor: 0,
+            ty: TensorType::Q8_0,
+            cols,
+            rows,
+            of_expert: rows,
+            importance: None,
+            is_exact: false,
+        }
+    }
+
+    #[test]
+    fn a_matrix_without_weights_takes_no_bytes() {
+        let pool = ThreadPool::new(2);
+        for (rows, cols) in [(3, 0), (0, 32), (0, 0)] {
+            let mut out = Vec::new();
+            let matrix = matrix(rows, cols);
+            assert_eq!(matrix.write(&pool, &mut out).unwrap(), 0.0);
+            assert_eq!(out, []);
+        }
+    }
+
+    /// Nobody else would hear of it.
+    #[test]
+    #[should_panic(expected = "there is no row")]
+    fn a_panic_of_the_thread_that_packs_goes_on() {
+        let _ = matrix(1, 32).write(&ThreadPool::new(1), &mut Vec::new());
+    }
 }
