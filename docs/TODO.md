@@ -216,8 +216,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       on Metal.
 - [x] A device for the embedders of the C API and of Python, and many texts in one call.
 - [x] Many texts in a batch for decoders that make embeddings, such as Qwen3-Embedding.
-- [ ] What the pairs of a reranking decoder begin with, read once for all. Those of Qwen3-Reranker begin with the same
-      60 tokens or more, which are most of a pair when the document is short.
+- [x] What the pairs of a reranking decoder begin with, read once for all on the CPU.
 - [ ] Larger batches for long prompts on graphics cards while nobody else waits. With `--batch 2048` in place of 512
       an RTX 4070 reads prompts of 4,000 tokens 6 to 19 percent faster (Gemma 2 2B 6, Phi-4 mini 9, Llama 3.2 1B 10,
       LFM2.5 1.2B 11, Qwen3-VL 2B 13, Granite 3.1 1B with experts 19), and the buffers of a small model take about

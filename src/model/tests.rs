@@ -4398,6 +4398,52 @@ fn decoders_embed_like_the_oracle() {
     }
 }
 
+/// A text that begins like the one before is read on from there, and gives the same bits
+/// as if it were read whole, wherever batches end.
+#[test]
+fn texts_that_begin_alike_are_read_on() {
+    let text = |from: u32, len: u32| -> Vec<u32> {
+        (from..from + len)
+            .map(|i| 3 + (i * 7 + from) % 30)
+            .collect()
+    };
+    for ty in [TensorType::F32, TensorType::Q8_0, TensorType::Q4K] {
+        let model = load(&TinyModel::new("qwen3", ty));
+        for batch in [4, 16, 32] {
+            let config = SessionConfig {
+                threads: 2,
+                batch,
+                ..Default::default()
+            };
+            let embedder = || {
+                let model = Arc::clone(&model);
+                Embedder::with_config(model, &config, Pooling::Last).unwrap()
+            };
+            // Ends of all kinds, for the texts and for what they have in common.
+            let mut texts = Vec::new();
+            for common in [1, 7, 8, 15, 16, 17, 30, 32, 33, 40, 47, 60] {
+                for (number, rest) in [1, 2, 8, 9, 20, 41, 3, 64].into_iter().enumerate() {
+                    let begin = text(0, common);
+                    texts.push([begin, text(100 + number as u32, rest)].concat());
+                }
+            }
+            texts.push(texts[5].clone());
+            texts.push(texts[5].clone());
+            let all = embedder().embed_all(&texts).unwrap();
+            let mut alone = embedder();
+            for (number, (tokens, got)) in texts.iter().zip(&all).enumerate() {
+                // Nothing of this begins like a text.
+                alone.embed(&[1, 2, 1, 2]).unwrap();
+                let expected = alone.embed(tokens).unwrap();
+                assert!(
+                    got == &expected,
+                    "{ty:?}, batches of {batch}, text {number}"
+                );
+            }
+        }
+    }
+}
+
 /// In every model whose tokens learn of others by attention alone, and to the last bit
 /// if there are no experts. How many rows an expert gets depends on the company, and a
 /// few have kernels of their own.

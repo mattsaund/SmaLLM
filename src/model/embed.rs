@@ -12,6 +12,7 @@ use super::encoder::{Encoder, Runner};
 use super::forward::DEFAULT_BATCH_DEVICES;
 use super::matmul::TILE_BATCH;
 use super::rwkv::layer_norm;
+use super::session::common;
 use super::{CacheType, Input, Model, Scales, Session, SessionConfig};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
@@ -241,6 +242,8 @@ impl Embedder {
 
     /// What [`embed`](Self::embed) gives for each of several inputs. Many short ones
     /// are read at once, which takes little longer on a graphics card than one does.
+    /// On the CPU one that begins like the one before is read on from there, as the
+    /// pairs of a reranking decoder are, which all begin with the same instruction.
     pub fn embed_all(&mut self, inputs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
         if let Runs::Encoder(runner) = &mut self.runs {
             let inputs: Vec<Input<'_>> =
@@ -278,12 +281,31 @@ impl Embedder {
             false => 1,
         };
         let most = session.batch().min(session.n_ctx());
+        let goes_on = self.goes_on(session);
         let mut rows = 0;
+        let mut before: &[u32] = &[];
         let fitting = inputs.iter().take_while(|tokens| {
             rows += tokens.len();
-            tokens.len() >= least && rows <= most
+            // One that has most of its tokens from the one before is read after it.
+            let apart = goes_on && 2 * common(before, tokens) > tokens.len();
+            before = tokens;
+            tokens.len() >= least && rows <= most && !apart
         });
         fitting.count().max(1)
+    }
+
+    /// Whether a text is read on from where it begins to differ from the last one that
+    /// `session` read. That takes a model whose tokens see all before them and none
+    /// after, and a result that is made of the last token alone. A card reads texts
+    /// together.
+    fn goes_on(&self, session: &Session) -> bool {
+        let last = match self.pooling {
+            Pooling::Rank => !averages(&self.model, self.pooling),
+            pooling => pooling == Pooling::Last,
+        };
+        let config = self.model.config();
+        let sees_all = config.causal && config.layers.iter().all(|layer| layer.window == 0);
+        last && sees_all && self.model.reads_texts_together() && session.places().is_empty()
     }
 
     /// Reads `inputs` in one batch, which has room for them.
@@ -308,6 +330,10 @@ impl Embedder {
         if count == 0 {
             return Err(Error::invalid("the input is empty"));
         }
+        let goes_on = match &self.runs {
+            Runs::Decoder(Some(session)) => self.goes_on(session),
+            _ => false,
+        };
         let session = match &mut self.runs {
             Runs::Encoder(runner) => {
                 let mut made = runner.embed(&self.model, &self.scales, &[input], self.pooling)?;
@@ -327,17 +353,64 @@ impl Embedder {
             *session = Some(Box::new(larger));
         }
         let session = session.as_mut().expect("there is one by now");
-        session.clear();
         let tokens = match input {
             Input::Tokens(tokens) => tokens,
             Input::Embeddings(_) => &[],
         };
-        session.adapt(self.model.adapters().over(tokens, &self.scales));
+        let applied = self.model.adapters().over(tokens, &self.scales);
+        let batch = session.batch();
+        let held = match goes_on {
+            true => session.held(tokens, &applied),
+            false => 0,
+        };
+        let held = reusable(held, session.tokens().len(), count, batch);
+        session.truncate(held);
+        session.adapt(applied);
         let mut pools = Pools::new(&self.model, self.pooling, vec![count]);
-        session.eval_hidden(input, |index, hidden| pools.add(0, index, hidden))?;
+        if held == 0 {
+            session.eval_hidden(input, |index, hidden| pools.add(0, index, hidden))?;
+        }
+        // The batches end where those of the whole text do.
+        let mut from = held;
+        while from > 0 && from < count {
+            let to = (from / batch * batch + batch).min(count);
+            let each = |index: usize, hidden: &[f32]| pools.add(0, from + index, hidden);
+            session.eval_hidden(Input::Tokens(&tokens[from..to]), each)?;
+            from = to;
+        }
         let mut made = pools.finish(session);
         Ok(made.pop().expect("one for the input"))
     }
+}
+
+/// How many tokens of a text of `count` need not be read again, if the rest is to give
+/// the same bits as the whole text. The context has the first `held` of them from a
+/// text of `before`. Batches end at multiples of `batch`, and those of fewer than
+/// [`TILE_BATCH`] rows have kernels of their own, which round in another way.
+fn reusable(held: usize, before: usize, count: usize, batch: usize) -> usize {
+    let mut held = held.min(before).min(count - 1);
+    if held == 0 {
+        return 0;
+    }
+    for len in [before, count] {
+        let last = (len - 1) / batch * batch;
+        if len - last < TILE_BATCH {
+            held = held.min(last);
+        }
+    }
+    let start = held / batch * batch;
+    let end = (start + batch).min(count);
+    match held == start {
+        true => held,
+        false => held.min(end.saturating_sub(TILE_BATCH).max(start)),
+    }
+}
+
+/// Whether the result is the average of all tokens. That is what some rerankers'
+/// classifiers read, too.
+fn averages(model: &Model, pooling: Pooling) -> bool {
+    let averaged = model.weights().head.prediction.is_some();
+    pooling == Pooling::Mean || pooling == Pooling::Rank && averaged
 }
 
 /// What the tokens of some texts give, pooled for each text.
@@ -366,17 +439,10 @@ impl<'m> Pools<'m> {
         }
     }
 
-    /// Whether the result is the average of all tokens. That is what some
-    /// rerankers' classifiers read, too.
-    fn averages(&self) -> bool {
-        let averaged = self.model.weights().head.prediction.is_some();
-        self.pooling == Pooling::Mean || self.pooling == Pooling::Rank && averaged
-    }
-
     /// Takes the output of token `index` of a text.
     fn add(&mut self, text: usize, index: usize, hidden: &[f32]) {
         let chosen = match self.pooling {
-            _ if self.averages() => true,
+            _ if averages(self.model, self.pooling) => true,
             Pooling::Each => return self.pooled[text].extend_from_slice(hidden),
             Pooling::Cls => index == 0,
             _ => index + 1 == self.counts[text],
@@ -391,7 +457,7 @@ impl<'m> Pools<'m> {
     /// What the model's maps after the pooling make of each text, on the threads of
     /// `session`.
     fn finish(mut self, session: &Session) -> Vec<Vec<f32>> {
-        if self.averages() {
+        if averages(self.model, self.pooling) {
             for (pooled, &count) in self.pooled.iter_mut().zip(&self.counts) {
                 let share = 1.0 / count as f32;
                 pooled.iter_mut().for_each(|value| *value *= share);

@@ -2001,7 +2001,7 @@ impl Drop for Session {
 }
 
 /// How many tokens two lists begin with that are the same.
-fn common(a: &[u32], b: &[u32]) -> usize {
+pub(super) fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
 }
 

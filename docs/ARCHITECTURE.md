@@ -329,6 +329,12 @@ On the CPU a text gives the same bits in any company, unless the model has exper
 The blocks that attention is computed in are counted from the beginning of each text
 for that, and texts of fewer than eight tokens are read alone.
 
+On the CPU a text that begins like the one before it is read on from there, where the
+result is made of the last token alone. The pairs of a reranking decoder begin with the
+same instruction and question, which are most of a pair when the document is short. The
+rest is read in batches that end where those of the whole text would, so that it gives
+the same bits (`reusable` in `model/embed.rs`).
+
 Three choices keep it fast:
 
 - **Matrices that read the same input run together.** The query, key and

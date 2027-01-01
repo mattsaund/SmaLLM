@@ -139,6 +139,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   with Qwen3-Embedding 0.6B, where it took 1.36 seconds one text after the other. Such a
   model takes room on a card for texts of 8,192 tokens at first, not for the whole context
   that it was trained with, and more when a longer text comes.
+- **What the pairs of a reranking decoder begin with is read once** on the CPU. Those of
+  Qwen3-Reranker all begin with the same instruction and question. Twenty short documents
+  take 1.8 seconds on eight cores of a desktop, where they took 4.7, and the scores are
+  the same. Texts for embeddings that begin with one instruction gain as well.
 - **Gemma Embedding 2 runs on graphics cards.** The program for a card asked for room that
   this model does not need, and stopped.
 - **The embedders of the C API and of Python** run on graphics cards too
