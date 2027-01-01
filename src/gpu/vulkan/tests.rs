@@ -23,6 +23,19 @@ fn list() {
     }
 }
 
+/// NVIDIA's driver may crash where several threads make the first pipelines of a
+/// process at once.
+#[test]
+#[ignore = "needs a GPU"]
+fn the_first_pipeline_is_made_alone() {
+    let Some(mut vulkan) = device() else { return };
+    let norms = [36, 164, 165].map(|flags| (Kernel::Norm, [0, flags, 1, 0, 0, 0, 0]));
+    vulkan.start_making(norms.to_vec(), 2).unwrap();
+    assert_eq!(vulkan.pipelines.len(), 1);
+    assert!(vulkan.take_made(true));
+    assert_eq!(vulkan.pipelines.len(), 3);
+}
+
 /// Writes floats to new memory, with room for a whole number of groups.
 fn floats(vulkan: &mut Vulkan, values: &[f32]) -> Span {
     let mut bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();

@@ -13,7 +13,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -400,6 +400,12 @@ type Key = (Kernel, [u32; CONSTANTS]);
 const MAKERS: usize = 8;
 const MAKERS_BESIDE: usize = 4;
 
+/// Held while a device's first pipeline is made, with no other thread beside.
+///
+/// NVIDIA's driver sets its compiler up with the first pipeline of a process.
+/// Version 620.85 now and then crashed in that, where several threads came at once.
+static FIRST: Mutex<()> = Mutex::new(());
+
 /// Makes pipelines, on any thread.
 ///
 /// The driver compiles a kernel for each set of constants. An RTX 4070's takes 40
@@ -756,6 +762,7 @@ impl Vulkan {
             return Ok(*pipeline);
         }
         let module = self.module(kernel)?;
+        let _alone = self.pipelines.is_empty().then(|| FIRST.lock());
         let pipeline = self.maker().make(module, constants)?;
         self.pipelines.insert(key, pipeline);
         Ok(pipeline)
@@ -790,8 +797,13 @@ impl Vulkan {
         missing
     }
 
-    /// Has up to `threads` threads make `missing` pipelines.
-    fn start_making(&mut self, missing: Vec<Key>, threads: usize) -> Result<()> {
+    /// Has up to `threads` threads make `missing` pipelines. This one makes the first
+    /// of a device before they start.
+    fn start_making(&mut self, mut missing: Vec<Key>, threads: usize) -> Result<()> {
+        if self.pipelines.is_empty() && !missing.is_empty() {
+            let (kernel, constants) = missing.remove(0);
+            self.pipeline(kernel, &constants)?;
+        }
         let mut wanted = Vec::with_capacity(missing.len());
         for key in missing {
             wanted.push((key, self.module(key.0)?));
