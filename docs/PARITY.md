@@ -388,9 +388,9 @@ embeddings and reranking, reasoning output, and full-context handling.
 
 **Behind, ordered by how much each blocks users:**
 
-1. Encoders of images and sounds that are no plain transformer, which do most of
-   their work on the CPU, and synthesizers, which do all of it there. The others run
-   on graphics cards through Vulkan, but not on Apple's.
+1. Encoders of images and sounds that are neither a transformer nor a Conformer,
+   which do most of their work on the CPU, and synthesizers, which do all of it
+   there. The others run on graphics cards through Vulkan, but not on Apple's.
 2. Models that run on the CPU, also where there is a GPU: RWKV, sparse
    attention and T5's encoder, and on Apple's GPUs Gemma 3n and 4, latent
    attention, text encoders, media, and models with LoRA adapters. Experts

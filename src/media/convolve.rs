@@ -216,6 +216,17 @@ impl Depthwise {
         self.across
     }
 
+    /// The taps and the biases where each channel is multiplied by `scale` and added `shift`
+    /// after it was convolved: a row of every channel's weight for each tap.
+    pub fn scaled(&self, scale: &[f32], shift: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let rows = self.weights.chunks_exact(scale.len());
+        let taps = rows.flat_map(|row| row.iter().zip(scale).map(|(weight, by)| weight * by));
+        let bias = |channel: usize| self.bias.as_ref().map_or(0.0, |bias| bias[channel]);
+        let shifts = shift.iter().zip(scale).enumerate();
+        let shifts = shifts.map(|(channel, (shift, by))| bias(channel) * by + shift);
+        (taps.collect(), shifts.collect())
+    }
+
     /// The places it makes of `x`, `width` by `height` places.
     pub fn apply(
         &self,

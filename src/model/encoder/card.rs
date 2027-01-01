@@ -66,6 +66,7 @@ impl<'a> Parts<'a> {
             },
             norms_stay: !encoder.pre_norms,
             activation: encoder.activation,
+            sines: None,
         };
         let blocks: Vec<BlockWeights<'_>> = encoder.block_weights().collect();
         Some(Parts {
@@ -237,6 +238,7 @@ impl Encoder {
                     down: &dense.down,
                     after: [NOTHING, NOTHING],
                     limits: None,
+                    conformer: None,
                 })
             })
     }

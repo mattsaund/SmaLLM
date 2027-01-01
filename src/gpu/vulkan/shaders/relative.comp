@@ -1,0 +1,208 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "tiles.glsl"
+
+// Attention whose scores also depend on how far two rows are apart, as the encoders of
+// sounds that are Conformers have it:
+//
+//     score(i, j) = (q_i * a + b) . k_j + (q_i * c + d) . p(j - i)
+//     out_i = the sum of v_j over the rows j that row i sees, by the softmax of its scores
+//
+// `a` to `d` are learned numbers for each element of a head, and `p` has a row for each
+// distance. A workgroup does one head for 16 rows, a row of tiles. It goes over the rows
+// that they see, as many at a time as a subgroup has invocations.
+
+layout(local_size_x = 128) in;
+// Elements of a head, a multiple of 16 up to 256.
+layout(constant_id = 1) const uint DIM = 64;
+// 1: scores are softly capped. 2: the rows for the distances are products of a matrix in
+// tiles, and not rows of floats. 4: all heads have the same.
+layout(constant_id = 2) const uint PARTS = 0;
+layout(constant_id = 3) const uint SUBGROUPS = 4;
+
+const uint ROWS = 16;
+const uint QUADS = DIM / 4;
+// Rows that a step looks at, and the queries that each subgroup scores them for.
+const uint KEYS = 128 / SUBGROUPS;
+const uint EACH = ROWS / SUBGROUPS;
+// Groups of four elements that an invocation adds up. Those of one invocation are the same
+// elements of several rows where a head has as many groups as divide a workgroup.
+const uint SUMS = (ROWS * QUADS + 127) / 128;
+const bool ALIKE = 128 % QUADS == 0;
+// A score below all others, of a row that is not seen.
+const float NOTHING = -1e30;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Pairs {
+    uvec2 at[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer PairsOut {
+    uvec2 at[];
+};
+
+// Where a row of the batch stands, see `heads.glsl`. Only the rows that it sees matter here.
+// The table is an address there, so a row takes a multiple of eight bytes.
+struct Row {
+    uvec2 table;
+    uint stride;
+    uint position;
+    uint end;
+    float temperature;
+    uint first;
+    uint unused;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Rows {
+    Row at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    Pairs q;
+    Pairs k;
+    Pairs v;
+    PairsOut result;
+    Rows rows;
+    // `a`, `b`, `c` and `d`, `width` numbers each. They have all factors of the scores.
+    Vecs against;
+    Vecs distances;
+    // Elements of a row of all heads, a multiple of 32.
+    uint width;
+    // The same for the rows for the distances, and the one for a row itself.
+    uint distance_width;
+    uint zero;
+    // Rows of the batch.
+    uint count;
+    float cap;
+};
+
+// The queries as they meet the keys, and as they meet the distances.
+shared vec4 near[ROWS * QUADS];
+shared vec4 far[ROWS * QUADS];
+shared float weights[ROWS * KEYS];
+// What a row's sums so far are multiplied by, and at the end what its sums are.
+shared float factors[ROWS];
+
+// Group `i` of four elements of the head's row for a distance.
+vec4 distance_at(uint row, uint i) {
+    if ((PARTS & 4) == 0) {
+        i += gl_WorkGroupID.x * QUADS;
+    }
+    if ((PARTS & 2) != 0) {
+        return halves4(Pairs(distances).at[tile_of_four(row, i, distance_width)]);
+    }
+    return distances.at[row * (distance_width / 4) + i];
+}
+
+void main() {
+    uint me = gl_LocalInvocationIndex;
+    uint column = gl_WorkGroupID.x * QUADS;
+    uint row = gl_WorkGroupID.y * ROWS;
+    uint part = width / 4;
+    for (uint n = me; n < ROWS * QUADS; n += 128) {
+        uint i = column + n % QUADS;
+        vec4 value = halves4(q.at[tile_of_four(row + n / QUADS, i, width)]);
+        near[n] = fma(value, against.at[i], against.at[part + i]);
+        far[n] = fma(value, against.at[2 * part + i], against.at[3 * part + i]);
+    }
+    // What the queries of this subgroup see, and what any of the workgroup does.
+    uint mine = gl_SubgroupID * EACH;
+    uvec2 seen[8];
+    [[unroll]] for (uint t = 0; t < 8; t++) {
+        seen[t] = uvec2(0);
+    }
+    uint from = count;
+    uint to = 0;
+    for (uint t = 0; t < ROWS; t++) {
+        if (row + t < count) {
+            uvec2 sees = uvec2(rows.at[row + t].first, rows.at[row + t].end);
+            if (sees.x < sees.y) {
+                from = min(from, sees.x);
+                to = max(to, sees.y);
+            }
+            if (t / EACH == gl_SubgroupID) {
+                seen[t % EACH] = sees;
+            }
+        }
+    }
+    barrier();
+
+    float best[8];
+    float total[8];
+    vec4 sums[8];
+    [[unroll]] for (uint t = 0; t < 8; t++) {
+        best[t] = NOTHING;
+        total[t] = 0.0;
+        sums[t] = vec4(0.0);
+    }
+    for (uint start = from / KEYS * KEYS; start < to; start += KEYS) {
+        uint key = start + gl_SubgroupInvocationID;
+        vec4 products[8];
+        uint apart[8];
+        bool sees[8];
+        [[unroll]] for (uint t = 0; t < EACH; t++) {
+            products[t] = vec4(0.0);
+            sees[t] = key >= seen[t].x && key < seen[t].y;
+            // There may be no row for the distance to what is not seen.
+            apart[t] = sees[t] ? zero + key - (row + mine + t) : zero;
+        }
+        if (key < to) {
+            for (uint i = 0; i < QUADS; i++) {
+                vec4 value = halves4(k.at[tile_of_four(key, column + i, width)]);
+                [[unroll]] for (uint t = 0; t < EACH; t++) {
+                    uint at = (mine + t) * QUADS + i;
+                    products[t] = fma(near[at], value, products[t]);
+                    products[t] = fma(far[at], distance_at(apart[t], i), products[t]);
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0; t < EACH; t++) {
+            float score = sum_of(products[t]);
+            if ((PARTS & 1) != 0) {
+                score = cap * tanh(clamp(score / cap, -20.0, 20.0));
+            }
+            score = sees[t] ? score : NOTHING;
+            float high = max(best[t], subgroupMax(score));
+            float factor = exp(best[t] - high);
+            float weight = sees[t] ? exp(score - high) : 0.0;
+            total[t] = fma(total[t], factor, subgroupAdd(weight));
+            best[t] = high;
+            weights[(mine + t) * KEYS + gl_SubgroupInvocationID] = weight;
+            if (gl_SubgroupInvocationID == 0) {
+                factors[mine + t] = factor;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint n = 0; n < SUMS; n++) {
+            sums[n] *= factors[min((me + 128 * n) / QUADS, ROWS - 1)];
+        }
+        // What is behind the last row may be no number, which zero times does not help.
+        uint last = min(KEYS, to - start);
+        for (uint j = 0; j < last; j++) {
+            vec4 value = vec4(0.0);
+            [[unroll]] for (uint n = 0; n < SUMS; n++) {
+                uint item = me + 128 * n;
+                if (n == 0 || !ALIKE) {
+                    uint i = column + item % QUADS;
+                    value = halves4(v.at[tile_of_four(start + j, i, width)]);
+                }
+                uint query = min(item / QUADS, ROWS - 1);
+                sums[n] = fma(vec4(weights[query * KEYS + j]), value, sums[n]);
+            }
+        }
+        barrier();
+    }
+
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint t = 0; t < EACH; t++) {
+            factors[mine + t] = total[t] > 0.0 ? 16.0 / total[t] : 0.0;
+        }
+    }
+    barrier();
+    [[unroll]] for (uint n = 0; n < SUMS; n++) {
+        uint item = me + 128 * n;
+        if (item < ROWS * QUADS) {
+            uint query = item / QUADS;
+            uint to = tile_of_four(row + query, column + item % QUADS, width);
+            result.at[to] = packed4(sums[n] * factors[query]);
+        }
+    }
+}

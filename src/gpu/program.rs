@@ -81,6 +81,12 @@ pub enum Kernel {
     AttendMany,
     /// Rotates back what that adds up where the values of the cache are rotated.
     Turn,
+    /// Attention whose scores depend on how far two rows are apart, in encoders of
+    /// sounds.
+    Relative,
+    /// The gates and the convolution between the two maps of a Conformer's convolution
+    /// module.
+    Convolve,
     /// Chooses the experts of each row from its router's scores.
     Choose,
     /// Sorts the pairs of a row and an expert by expert, for the matrix

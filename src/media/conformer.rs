@@ -34,27 +34,32 @@
 
 use std::sync::Arc;
 
+use super::conformers::{Described, OnCard};
 use super::convolve::{Depthwise, Subsampling, Walk, rows_of_bands};
 use super::vit::{self, Activation};
 use super::{Kind, Projector};
 use crate::audio::mel::{MagnitudeMel, Scale, hann, mel_filters};
 use crate::error::{Error, Result};
-use crate::model::{Layout, Linear, Media, Norm};
+use crate::model::{
+    self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, DistanceRows, Distances,
+    EndWeights, HalfWeights, Layout, Linear, Media, Norm, RowNorm, Scaled, Sines, Turns,
+};
 
 /// The frames of the spectrogram.
 const FFT: usize = 512;
 const WINDOW: usize = 400;
 const HOP: usize = 160;
 
-/// The epsilon of the layer norms.
+/// The epsilon of the layer norms, and that of the RMS norm of Parakeet's adapter.
 const EPS: f32 = 1e-5;
+const ADAPTER_EPS: f32 = 1e-6;
 
 /// The width of LFM2-Audio's sines of the distances, which llama.cpp fixes.
 const POSITIONS: usize = 512;
 
 /// The rows past which Parakeet attends to a window, and how far either side.
-const LOCAL_FROM: usize = 8192;
-const LOCAL_REACH: usize = 128;
+const LOCAL_FROM: usize = if cfg!(test) { 256 } else { 8192 };
+const LOCAL_REACH: usize = if cfg!(test) { 40 } else { 128 };
 
 /// Whose FastConformer it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +82,25 @@ enum BatchNorm {
 }
 
 impl BatchNorm {
+    /// What it multiplies each channel by, and what it adds then.
+    fn folded(&self) -> (Vec<f32>, Vec<f32>) {
+        match self {
+            BatchNorm::Folded { scale, shift } => (scale.clone(), shift.clone()),
+            BatchNorm::Running {
+                mean,
+                deviation,
+                gain,
+                bias,
+            } => {
+                let scale = gain.iter().zip(deviation).map(|(gain, by)| gain / by);
+                let scale: Vec<f32> = scale.collect();
+                let shift = scale.iter().zip(mean).zip(bias);
+                let shift = shift.map(|((scale, mean), bias)| bias - mean * scale);
+                (scale.clone(), shift.collect())
+            }
+        }
+    }
+
     /// The norm of a row, a value for each channel.
     fn apply(&self, row: &mut [f32]) {
         match self {
@@ -110,7 +134,7 @@ enum Adapter {
     },
     /// An RMS norm, a map, squared ReLU and a map (Parakeet).
     ReluSquared {
-        gains: Vec<f32>,
+        norm: Norm,
         up: Linear,
         down: Linear,
     },
@@ -235,6 +259,8 @@ pub(crate) struct Conformer {
     /// D1-Omni's residual network after the adapter: a layer norm, a map,
     /// an exact GELU and a map, added to the rows (`d1omni_a`).
     residual: Option<(Norm, Linear, Linear)>,
+    /// The blocks and the adapter on a graphics card.
+    card: OnCard,
 }
 
 /// D1-Omni reads at most 30 seconds, and at least half a second.
@@ -358,7 +384,10 @@ impl Conformer {
             Flavor::Parakeet => {
                 let output = rows("mm.a.mlp.2.weight")?;
                 let adapter = Adapter::ReluSquared {
-                    gains: projector.vector("mm.a.norm_pre.weight", width)?,
+                    norm: Norm {
+                        gain: projector.vector("mm.a.norm_pre.weight", width)?,
+                        bias: Vec::new(),
+                    },
                     up: map("mm.a.mlp.1", hidden, width)?,
                     down: map("mm.a.mlp.2", output, hidden)?,
                 };
@@ -389,6 +418,7 @@ impl Conformer {
             heads,
             flavor,
             adapter,
+            card: OnCard::default(),
         })
     }
 
@@ -454,6 +484,144 @@ impl Conformer {
             true => LOCAL_REACH,
             false => n - 1,
         };
+        let sees = |row: usize| row.saturating_sub(reach)..(row + reach + 1).min(n);
+        let on_card = || Some(self.described());
+        let made = self.card.run_to_ends(projector, &h, &[], &sees, &on_card);
+        let mut out = match made.and_then(|mut made| made.pop()) {
+            Some(out) => out,
+            None => self.run(projector, h, reach),
+        };
+        if let Some((norm, up_map, down_map)) = &self.residual {
+            let width = down_map.rows;
+            let mut normed = vec![0.0f32; out.len()];
+            vit::layer_norm_rows(projector, &out, norm, EPS, &mut normed);
+            let inner = up_map.rows;
+            let mut h = vec![0.0f32; n * inner];
+            vit::multiply(projector, &normed, width, &mut [(up_map, &mut h)]);
+            vit::activate(projector, Activation::GeluErf, &mut h);
+            let mut added = vec![0.0f32; n * width];
+            vit::multiply(projector, &h, inner, &mut [(down_map, &mut added)]);
+            vit::add(&mut out, &added);
+        }
+        out
+    }
+
+    /// The blocks and the adapter as a graphics card takes them.
+    fn described(&self) -> Described<'_> {
+        let (width, head_dim) = (self.width, self.width / self.heads);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let sines = match self.flavor {
+            Flavor::Lfm2 => Sines {
+                width: POSITIONS,
+                rows: |reach, _| sines_of(Flavor::Lfm2, reach, POSITIONS),
+            },
+            Flavor::Parakeet => Sines {
+                width,
+                rows: |reach, width| sines_of(Flavor::Parakeet, reach, width),
+            },
+        };
+        fn half(half: &Half) -> HalfWeights<'_> {
+            HalfWeights {
+                norm: &half.norm,
+                gate: None,
+                up: &half.up,
+                down: &half.down,
+                after: Some(Scaled::Times(0.5)),
+                limits: None,
+            }
+        }
+        let blocks = self.blocks.iter().map(|block| {
+            let scaled = |bias: &[f32]| bias.iter().map(|bias| bias * scale).collect();
+            let even = || vec![scale; width];
+            let (by, shift) = block.batch_norm.folded();
+            let (taps, bias) = block.depthwise.scaled(&by, &shift);
+            let second = half(&block.second);
+            BlockWeights {
+                norms: [Some(&block.attention_norm), Some(second.norm)],
+                q: &block.q,
+                k: &block.k,
+                v: &block.v,
+                out: &block.out,
+                qk_gains: [None, None],
+                up: second.up,
+                gate: None,
+                down: second.down,
+                after: [None, second.after],
+                limits: None,
+                conformer: Some(ConformerWeights {
+                    first: half(&block.first),
+                    distances: Some(Distances {
+                        meets: [even(), scaled(&block.bias_u), even(), scaled(&block.bias_v)],
+                        rows: DistanceRows::Mapped(&block.position),
+                        cap: None,
+                    }),
+                    convolution: ConvolutionWeights {
+                        norm: &block.conv_norm,
+                        gated: &block.pw1,
+                        taps,
+                        before: block.depthwise.across() / 2,
+                        bias: Some(bias),
+                        normed: None,
+                        out: &block.pw2,
+                        after: None,
+                        limits: None,
+                    },
+                    last: Some(&block.out_norm),
+                }),
+            }
+        });
+        let (norm, maps, activation) = match &self.adapter {
+            Adapter::Gelu { norm, up, down } => {
+                let norm = RowNorm {
+                    norm,
+                    rms: false,
+                    eps: EPS,
+                };
+                (norm, [up, down], model::Activation::GeluExact)
+            }
+            Adapter::ReluSquared { norm, up, down } => {
+                let norm = RowNorm {
+                    norm,
+                    rms: true,
+                    eps: ADAPTER_EPS,
+                };
+                (norm, [up, down], model::Activation::ReluSquared)
+            }
+        };
+        Described {
+            shape: BlocksShape {
+                width,
+                heads: self.heads,
+                kv_heads: self.heads,
+                head_dim,
+                layer_norm: true,
+                eps: EPS,
+                value_norm: false,
+                score_scale: scale,
+                alibi: 0.0,
+                norms_stay: false,
+                activation: model::Activation::Silu,
+                sines: Some(sines),
+            },
+            turns: Turns::None,
+            blocks: blocks.collect(),
+            ends: vec![EndWeights {
+                block: self.blocks.len() - 1,
+                averaged: 1,
+                each: Some(norm),
+                joined: 1,
+                interleaved: false,
+                whole: None,
+                maps: vec![(maps[0], Some(activation)), (maps[1], None)],
+            }],
+        }
+    }
+
+    /// The blocks and the adapter on the CPU. Each row attends to those up to `reach` rows
+    /// before and after it.
+    fn run(&self, projector: &Projector, mut h: Vec<f32>, reach: usize) -> Vec<f32> {
+        let d = self.width;
+        let n = h.len() / d;
         let sines = sines(projector, self.flavor, reach, self.width);
         for block in &self.blocks {
             self.half(projector, &block.first, &mut h);
@@ -469,9 +637,9 @@ impl Conformer {
                 vit::layer_norm_rows(projector, &h, norm, EPS, &mut normed);
                 (normed, up, down)
             }
-            Adapter::ReluSquared { gains, up, down } => {
+            Adapter::ReluSquared { norm, up, down } => {
                 let mut normed = h;
-                vit::rms_norm_rows(projector, &mut normed, d, Some(gains), 1e-6);
+                vit::rms_norm_rows(projector, &mut normed, d, Some(&norm.gain), ADAPTER_EPS);
                 (normed, up, down)
             }
         };
@@ -487,18 +655,6 @@ impl Conformer {
         }
         let mut out = vec![0.0f32; n * down_map.rows];
         vit::multiply(projector, &up, hidden, &mut [(down_map, &mut out)]);
-        if let Some((norm, up_map, down_map)) = &self.residual {
-            let width = down_map.rows;
-            let mut normed = vec![0.0f32; out.len()];
-            vit::layer_norm_rows(projector, &out, norm, EPS, &mut normed);
-            let inner = up_map.rows;
-            let mut h = vec![0.0f32; n * inner];
-            vit::multiply(projector, &normed, width, &mut [(up_map, &mut h)]);
-            vit::activate(projector, Activation::GeluErf, &mut h);
-            let mut added = vec![0.0f32; n * width];
-            vit::multiply(projector, &h, inner, &mut [(down_map, &mut added)]);
-            vit::add(&mut out, &added);
-        }
         out
     }
 
@@ -624,41 +780,215 @@ impl Conformer {
 /// 512, in double precision until the angle, and for Parakeet a row of the
 /// encoder's `width`, in single precision.
 fn sines(projector: &Projector, flavor: Flavor, reach: usize, width: usize) -> Vec<f32> {
-    let rows = 2 * reach + 1;
-    match flavor {
-        Flavor::Lfm2 => {
-            let half = POSITIONS / 2;
-            let step = -(10_000f64.ln() / POSITIONS as f32 as f64);
-            let frequencies: Vec<f64> = (0..half)
-                .map(|i| (step * f64::from(2.0f32 * i as f32)).exp())
-                .collect();
-            let mut out = vec![0.0f32; rows * POSITIONS];
-            vit::in_pieces(projector, &mut out, POSITIONS, &|row, values| {
-                let distance = reach as f64 - row as f64;
-                for (i, frequency) in frequencies.iter().enumerate() {
-                    let angle = (distance * frequency) as f32;
-                    values[2 * i] = angle.sin();
-                    values[2 * i + 1] = angle.cos();
-                }
-            });
-            out
+    let width = match flavor {
+        Flavor::Lfm2 => POSITIONS,
+        Flavor::Parakeet => width,
+    };
+    let mut out = vec![0.0f32; (2 * reach + 1) * width];
+    let rows = SineRows::new(flavor, reach, width);
+    vit::in_pieces(projector, &mut out, width, &|index, values| {
+        rows.write(index, values);
+    });
+    out
+}
+
+/// The same without threads.
+fn sines_of(flavor: Flavor, reach: usize, width: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; (2 * reach + 1) * width];
+    let rows = SineRows::new(flavor, reach, width);
+    for (index, values) in out.chunks_exact_mut(width).enumerate() {
+        rows.write(index, values);
+    }
+    out
+}
+
+/// What writes those rows.
+struct SineRows {
+    flavor: Flavor,
+    reach: usize,
+    /// That of each pair. Parakeet's were rounded to single precision.
+    frequencies: Vec<f64>,
+}
+
+impl SineRows {
+    fn new(flavor: Flavor, reach: usize, width: usize) -> SineRows {
+        let step = -(10_000f64.ln() / width as f32 as f64);
+        let log = 10_000f32.ln();
+        let frequency = |pair: usize| match flavor {
+            Flavor::Lfm2 => (step * f64::from(2.0f32 * pair as f32)).exp(),
+            Flavor::Parakeet => f64::from((-((2 * pair) as f32 * log / width as f32)).exp()),
+        };
+        SineRows {
+            flavor,
+            reach,
+            frequencies: (0..width / 2).map(frequency).collect(),
         }
-        Flavor::Parakeet => {
-            let half = width / 2;
-            let log = 10_000f32.ln();
-            let frequencies: Vec<f32> = (0..half)
-                .map(|k| (-((2 * k) as f32 * log / width as f32)).exp())
-                .collect();
-            let mut out = vec![0.0f32; rows * width];
-            vit::in_pieces(projector, &mut out, width, &|row, values| {
-                let distance = reach as f32 - row as f32;
-                for (i, frequency) in frequencies.iter().enumerate() {
-                    let angle = frequency * distance;
-                    values[2 * i] = angle.sin();
-                    values[2 * i + 1] = angle.cos();
+    }
+
+    fn write(&self, index: usize, values: &mut [f32]) {
+        for (pair, &frequency) in values.chunks_exact_mut(2).zip(&self.frequencies) {
+            let angle = match self.flavor {
+                Flavor::Lfm2 => ((self.reach as f64 - index as f64) * frequency) as f32,
+                Flavor::Parakeet => frequency as f32 * (self.reach as f32 - index as f32),
+            };
+            (pair[0], pair[1]) = (angle.sin(), angle.cos());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::conformers::tests::{Writer, same_on_card};
+    use crate::tensor::TensorType;
+    use crate::testing::Rng;
+
+    const BLOCKS: usize = 2;
+    const BANDS: usize = 16;
+    /// Channels of the first convolutions, and the width of the rows that come out.
+    const CHANNELS: usize = 8;
+    const OUTPUT: usize = 48;
+
+    /// A tiny Conformer with random weights.
+    #[derive(Clone, Copy, Debug)]
+    struct Tiny {
+        kind: &'static str,
+        ty: TensorType,
+        width: usize,
+        heads: usize,
+        n_ff: usize,
+        taps: usize,
+    }
+
+    impl Tiny {
+        fn projector(&self) -> Projector {
+            let (width, n_ff, ty) = (self.width, self.n_ff, self.ty);
+            let mut file = Writer::new(
+                self.kind,
+                &[
+                    ("embedding_length", width),
+                    ("feed_forward_length", n_ff),
+                    ("block_count", BLOCKS),
+                    ("attention.head_count", self.heads),
+                    ("num_mel_bins", BANDS),
+                ],
+            );
+            for (number, sides) in [
+                (0, [3, 3, 1, CHANNELS]),
+                (2, [3, 3, 1, CHANNELS]),
+                (3, [1, 1, CHANNELS, CHANNELS]),
+                (5, [3, 3, 1, CHANNELS]),
+                (6, [1, 1, CHANNELS, CHANNELS]),
+            ] {
+                let name = format!("a.conv1d.{number}");
+                file.floats(&format!("{name}.weight"), &sides, (-0.6, 0.6));
+                file.floats(&format!("{name}.bias"), &[CHANNELS], (-0.3, 0.3));
+            }
+            let read = BANDS / 8 * CHANNELS;
+            file.map("a.pre_encode.out", (read, width), TensorType::F32);
+            let parakeet = self.kind == "parakeet";
+            let positions = if parakeet { width } else { POSITIONS };
+            for block in 0..BLOCKS {
+                let name = |part: &str| format!("a.blk.{block}.{part}");
+                for suffix in ["", "_1"] {
+                    file.norm(&name(&format!("ffn_norm{suffix}")), width);
+                    file.map(&name(&format!("ffn_up{suffix}")), (width, n_ff), ty);
+                    file.map(&name(&format!("ffn_down{suffix}")), (n_ff, width), ty);
                 }
-            });
-            out
+                for map in ["attn_q", "attn_k", "attn_v", "attn_out", "conv_pw2"] {
+                    file.map(&name(map), (width, width), ty);
+                }
+                file.map(&name("conv_pw1"), (width, 2 * width), ty);
+                file.map(&name("linear_pos"), (positions, width), ty);
+                for norm in ["ln1", "norm_conv", "ln2", "conv_norm"] {
+                    file.norm(&name(norm), width);
+                }
+                for bias in ["pos_bias_u", "pos_bias_v"] {
+                    file.floats(&name(bias), &[width], (-0.5, 0.5));
+                }
+                file.floats(&name("conv_dw.weight"), &[self.taps, width], (-0.5, 0.5));
+                file.floats(&name("conv_dw.bias"), &[width], (-0.3, 0.3));
+                if parakeet {
+                    file.floats(&name("conv_norm_mean"), &[width], (-0.3, 0.3));
+                    file.floats(&name("conv_norm_var"), &[width], (0.2, 1.5));
+                }
+            }
+            match parakeet {
+                true => {
+                    file.floats("a.mel_filters", &[FFT / 2 + 1, BANDS], (0.0, 0.1));
+                    file.floats("a.window", &[WINDOW], (0.0, 1.0));
+                    file.floats("mm.a.norm_pre.weight", &[width], (0.5, 1.5));
+                    file.map("mm.a.mlp.1", (width, 256), ty);
+                    file.map("mm.a.mlp.2", (256, OUTPUT), ty);
+                }
+                false => {
+                    file.norm("mm.a.mlp.0", width);
+                    file.map("mm.a.mlp.1", (width, 256), ty);
+                    file.map("mm.a.mlp.3", (256, OUTPUT), ty);
+                }
+            }
+            file.projector()
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_card_computes_what_the_cpu_does() {
+        let lfm2 = Tiny {
+            kind: "lfm2a",
+            ty: TensorType::F16,
+            width: 64,
+            heads: 4,
+            n_ff: 128,
+            taps: 9,
+        };
+        let parakeet = Tiny {
+            kind: "parakeet",
+            ..lfm2
+        };
+        let tinies = [
+            lfm2,
+            Tiny {
+                ty: TensorType::Q8_0,
+                width: 256,
+                ..lfm2
+            },
+            Tiny {
+                ty: TensorType::Q4K,
+                width: 256,
+                heads: 2,
+                n_ff: 512,
+                taps: 31,
+                ..lfm2
+            },
+            Tiny {
+                width: 384,
+                heads: 2,
+                n_ff: 300,
+                ..lfm2
+            },
+            parakeet,
+            Tiny {
+                ty: TensorType::Q8_0,
+                width: 1024,
+                heads: 8,
+                n_ff: 2048,
+                ..parakeet
+            },
+        ];
+        for tiny in tinies {
+            let encoder = Conformer::bind(&tiny.projector()).unwrap();
+            // Parakeet attends to a window in the longest one.
+            same_on_card(
+                &format!("{tiny:?}"),
+                &|| tiny.projector(),
+                &encoder.card,
+                &|projector, count| {
+                    let frames = 8 * count;
+                    let lines = Rng(count as u64).floats(frames * BANDS, -2.0, 2.0);
+                    encoder.rows(projector, &lines, frames)
+                },
+            );
         }
     }
 }

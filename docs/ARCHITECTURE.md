@@ -1347,6 +1347,17 @@ where the rows stand, the rotary tables and the tokens.
   the first image, if the card has room for them besides what the conversation
   may still grow to, and otherwise the CPU runs them. It also runs those with
   parts that have no shader (`media/vit/card.rs`).
+- **Conformers**, which most encoders of sounds are, have such blocks with more in
+  them (`device/conformer.rs`): half a network before attention, a convolution over the
+  rows after it, and often a norm at the end. Two shaders of their own do what no other
+  block needs. One is attention whose scores also depend on how far two rows are apart
+  (`relative.comp`). The models have that in three ways, which are one formula with other
+  numbers in it, so the shader knows that formula alone. The rows for the distances are
+  given, or a map makes them of sines, as a step of the program. The other convolves
+  every channel over the rows with weights of its own, behind a gate (`convolve.comp`).
+  A batch norm after it is folded into those weights and a bias. The CPU makes the
+  spectrogram and the first convolutions over it, which are now most of what a sound
+  takes.
 - **Text encoders** (BERT's relatives) run through the same programs
   (`encoder/card.rs`). Their blocks normalize what each half adds up to, where the
   others normalize before it. The sum of a half and the norm after it are the same as
@@ -1876,7 +1887,7 @@ prompt with one.
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- Of encoders that are no plain transformer, such as Conformers, SAM and
+- Of encoders that are neither a transformer nor a Conformer, such as SAM and
   MobileNet, only the large products run on a GPU. Synthesizers run on the CPU
   alone.
 - It is little-endian only, like the GGUF files themselves.

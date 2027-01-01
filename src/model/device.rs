@@ -15,6 +15,7 @@
 //! | `device/streams.rs`  | Gemma 3n's residual streams as programs.       |
 //! | `device/runner.rs`   | Some layers on one GPU, and how they are run.  |
 //! | `device/blocks.rs`   | The blocks of an encoder of images or sounds.  |
+//! | `device/conformer.rs` | What blocks of a Conformer have besides.      |
 //! | `device/ends.rs`     | What follows some blocks of an encoder there.  |
 //! | `device/maps.rs`     | Single maps of an encoder, for large products. |
 //!
@@ -26,6 +27,7 @@ mod adapters;
 mod bind;
 mod blocks;
 mod cache;
+mod conformer;
 mod ends;
 mod latent;
 mod load;
@@ -52,6 +54,9 @@ use crate::error::{Error, Result};
 use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
 pub(crate) use blocks::{BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, Scaled, Turns};
 pub use cache::DeviceCache;
+pub(crate) use conformer::{
+    ConformerWeights, ConvolutionWeights, DistanceRows, Distances, HalfWeights, Sines,
+};
 pub(crate) use ends::{EndWeights, RowNorm};
 pub(crate) use maps::{DeviceMaps, Opened};
 pub use plan::Share;

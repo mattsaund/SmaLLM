@@ -27,7 +27,7 @@ use crate::model::weights::Linear;
 use crate::threads::ThreadPool;
 
 /// Rows of a tile, and its columns (`tiles.glsl`).
-const TILE: usize = 16;
+pub(super) const TILE: usize = 16;
 
 /// The exponent of a half float. It is all ones in what is no number.
 const EXPONENT: u16 = 0x7C00;

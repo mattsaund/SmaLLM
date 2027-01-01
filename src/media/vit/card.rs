@@ -21,11 +21,11 @@ use crate::model::{
 
 /// Rows from which a card runs the blocks. The way to it and back takes longer
 /// than fewer rows do on the CPU.
-const CARD_FROM: usize = 16;
+pub(in crate::media) const CARD_FROM: usize = 16;
 
 /// The blocks of an encoder on a graphics card.
 #[derive(Default)]
-pub(super) enum Card {
+pub(in crate::media) enum Card {
     /// No image came yet.
     #[default]
     Untried,
@@ -252,6 +252,7 @@ impl Vit {
             alibi: 0.0,
             norms_stay: false,
             activation,
+            sines: None,
         };
         fn after<'a>(norm: &'a Option<Norm>, gains: &'a Option<Vec<f32>>) -> Option<Scaled<'a>> {
             let norm = norm.as_ref().map(|norm| Scaled::Norm(&norm.gain));
@@ -280,6 +281,7 @@ impl Vit {
                     after(&extras.ffn_post_norm, &extras.ls2),
                 ],
                 limits: limits_of(extras, gate.is_some()).unwrap_or_default(),
+                conformer: None,
             })
         });
         let weights: Vec<BlockWeights<'_>> = weights.collect();

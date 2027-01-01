@@ -102,6 +102,7 @@ pub fn bind_layer(
         per_layer,
         output_scale: layer.output_scale,
         altup: None,
+        conformer: None,
         direction: None,
         windowed: false,
         limits: None,

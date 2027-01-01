@@ -891,6 +891,8 @@ impl Vulkan {
             Kernel::Query => include_bytes!("spirv/query.bin"),
             Kernel::AttendMany => include_bytes!("spirv/attend_many.bin"),
             Kernel::Turn => include_bytes!("spirv/turn.bin"),
+            Kernel::Relative => include_bytes!("spirv/relative.bin"),
+            Kernel::Convolve => include_bytes!("spirv/convolve.bin"),
             Kernel::Bias => include_bytes!("spirv/bias.bin"),
             Kernel::Embed => include_bytes!("spirv/embed.bin"),
             Kernel::Choose => include_bytes!("spirv/choose.bin"),

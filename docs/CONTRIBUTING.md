@@ -249,6 +249,7 @@ SmaLLM/
 │   │   ├── device/latent.rs latent attention as programs
 │   │   ├── device/streams.rs  Gemma 3n's residual streams as programs
 │   │   ├── device/blocks.rs the blocks of an encoder of images or sounds there
+│   │   ├── device/conformer.rs  what the blocks of a Conformer have besides those of others
 │   │   ├── device/ends.rs   what follows some blocks of an encoder there
 │   │   ├── device/maps.rs   single large products of an encoder there
 │   │   ├── device/runner.rs some layers on one GPU, and how they are run
@@ -344,6 +345,7 @@ SmaLLM/
 │   │   ├── gemma4a.rs       Gemma 4's and Gemma 3n's encoders of sounds, Conformers
 │   │   ├── granite.rs       Granite Speech's Conformer and Q-Former
 │   │   ├── conformer.rs     NVIDIA's FastConformer: LFM2-Audio's and Parakeet, encoders of sounds
+│   │   ├── conformers.rs    the blocks of all Conformers on a graphics card
 │   │   ├── lfm3a.rs         LFM3's encoder of sounds, built like LFM2's layers, and
 │   │   │                    LFM3-Audio's writing in turns with the sound
 │   │   ├── cohereasr.rs     Cohere Transcribe's Conformer, where it cuts a long sound, and

@@ -23,6 +23,7 @@
 use std::sync::Arc;
 
 use super::conformer::{self, even_bands, lines_of_bands, nemo_logs, nemo_mel};
+use super::conformers::{Described, OnCard};
 use super::convolve::{Depthwise, Subsampling, Walk, rows_of_bands};
 use super::hearing::name_of_piece;
 use super::scribe::{self, Desk, Until, likeliest};
@@ -30,7 +31,10 @@ use super::vit::{self, Activation};
 use super::{Kind, Projector};
 use crate::audio::mel::MagnitudeMel;
 use crate::error::{Error, Result};
-use crate::model::{Layout, Linear, Media, Model};
+use crate::model::{
+    self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, EndWeights, HalfWeights,
+    Layout, Linear, Media, Model, Norm, RowNorm, Scaled, Turns,
+};
 
 /// Samples a second, and from one frame of the spectrogram to the next.
 const RATE: usize = 16_000;
@@ -56,7 +60,7 @@ const LONGEST: usize = 512;
 
 /// A SwiGLU network and the norm before it.
 struct Network {
-    norm: Vec<f32>,
+    norm: Norm,
     gate: Linear,
     up: Linear,
     down: Linear,
@@ -65,14 +69,14 @@ struct Network {
 /// One block.
 struct Block {
     first: Network,
-    attention_norm: Vec<f32>,
+    attention_norm: Norm,
     q: Linear,
     k: Linear,
     v: Linear,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     out: Linear,
-    conv_norm: Vec<f32>,
+    conv_norm: Norm,
     /// To the values and their gates.
     into: Linear,
     kernel: Depthwise,
@@ -93,8 +97,10 @@ pub(crate) struct CohereAsr {
     width: usize,
     heads: usize,
     eps: f32,
-    last_norm: Vec<f32>,
+    last_norm: Norm,
     output: Linear,
+    /// The blocks and what follows them on a graphics card.
+    card: OnCard,
 }
 
 /// Where the first piece of `samples` ends, if they are more than one holds:
@@ -126,6 +132,14 @@ pub(crate) fn rows_for(samples: usize) -> usize {
     conformer::rows_of(samples.min(MOST) / HOP)
 }
 
+/// The RMS norm `name`, which has gains alone.
+fn gains(projector: &Projector, name: &str, width: usize) -> Result<Norm> {
+    Ok(Norm {
+        gain: projector.vector(&format!("{name}.weight"), width)?,
+        bias: Vec::new(),
+    })
+}
+
 impl Network {
     fn bind(projector: &Projector, name: &dyn Fn(&str) -> String, second: bool) -> Result<Network> {
         let part = |part: &str| match second {
@@ -135,7 +149,7 @@ impl Network {
         let settings = projector.settings(Kind::Sound);
         let (width, n_ff) = settings.map_or((0, 0), |s| (s.width, s.n_ff));
         Ok(Network {
-            norm: projector.vector(&format!("{}.weight", part("ffn_norm")), width)?,
+            norm: gains(projector, &part("ffn_norm"), width)?,
             gate: projector.linear(&part("ffn_gate"), n_ff, width)?,
             up: projector.linear(&part("ffn_up"), n_ff, width)?,
             down: projector.linear(&part("ffn_down"), width, n_ff)?,
@@ -173,14 +187,14 @@ impl CohereAsr {
             let map = |part: &str, rows: usize| projector.linear(&name(part), rows, width);
             blocks.push(Block {
                 first: Network::bind(projector, &name, false)?,
-                attention_norm: vector("ln1.weight", width)?,
+                attention_norm: gains(projector, &name("ln1"), width)?,
                 q: map("attn_q", width)?,
                 k: map("attn_k", width)?,
                 v: map("attn_v", width)?,
                 q_norm: vector("attn_q_norm.weight", head_dim)?,
                 k_norm: vector("attn_k_norm.weight", head_dim)?,
                 out: map("attn_out", width)?,
-                conv_norm: vector("norm_conv.weight", width)?,
+                conv_norm: gains(projector, &name("norm_conv"), width)?,
                 into: map("conv_pw1", 2 * width)?,
                 kernel: Depthwise::bind(projector, &name("conv_dw"), width, (taps, 1))?,
                 scale: vector("conv_norm.weight", width)?,
@@ -202,8 +216,9 @@ impl CohereAsr {
             width,
             heads,
             eps: settings.eps,
-            last_norm: projector.vector("a.post_ln.weight", width)?,
+            last_norm: gains(projector, "a.post_ln", width)?,
             output: projector.linear("mm.a.fc", output, width)?,
+            card: OnCard::default(),
         })
     }
 
@@ -253,23 +268,118 @@ impl CohereAsr {
         let d = self.width;
         let mut h = vec![0.0f32; n * d];
         vit::multiply(projector, &flat, freq * c, &mut [(&self.input, &mut h)]);
+        self.run(projector, h)
+    }
+
+    /// The blocks, the norm and the map after them, over the rows `h`.
+    fn run(&self, projector: &Projector, mut h: Vec<f32>) -> Vec<f32> {
+        let d = self.width;
+        let n = h.len() / d;
         let rope = vit::line_angles(n, d / self.heads, ROPE_BASE);
+        let (sees, described) = (|_| 0..n, || Some(self.described()));
+        let made = self
+            .card
+            .run_to_ends(projector, &h, &rope, &sees, &described);
+        if let Some(out) = made.and_then(|mut made| made.pop()) {
+            return out;
+        }
         for block in &self.blocks {
             self.half_step(projector, &block.first, &mut h);
             self.attend(projector, block, &rope, &mut h);
             self.convolve(projector, block, &mut h);
             self.half_step(projector, &block.second, &mut h);
         }
-        vit::rms_norm_rows(projector, &mut h, d, Some(&self.last_norm), self.eps);
+        vit::rms_norm_rows(projector, &mut h, d, Some(&self.last_norm.gain), self.eps);
         let mut out = vec![0.0f32; n * self.output()];
         vit::multiply(projector, &h, d, &mut [(&self.output, &mut out)]);
         out
     }
 
-    /// The rows of `x` after the RMS norm of `gains`.
-    fn normed(&self, projector: &Projector, x: &[f32], gains: &[f32]) -> Vec<f32> {
+    /// The same as a graphics card takes it.
+    fn described(&self) -> Described<'_> {
+        let (width, head_dim) = (self.width, self.width / self.heads);
+        let half = Some(Scaled::Times(0.5));
+        let blocks = self.blocks.iter().map(|block| {
+            let (first, second) = (&block.first, &block.second);
+            let (taps, bias) = block.kernel.scaled(&block.scale, &block.shift);
+            BlockWeights {
+                norms: [Some(&block.attention_norm), Some(&second.norm)],
+                q: &block.q,
+                k: &block.k,
+                v: &block.v,
+                out: &block.out,
+                qk_gains: [Some(&block.q_norm), Some(&block.k_norm)],
+                up: &second.up,
+                gate: Some(&second.gate),
+                down: &second.down,
+                after: [None, half],
+                limits: None,
+                conformer: Some(ConformerWeights {
+                    first: HalfWeights {
+                        norm: &first.norm,
+                        gate: Some(&first.gate),
+                        up: &first.up,
+                        down: &first.down,
+                        after: half,
+                        limits: None,
+                    },
+                    distances: None,
+                    convolution: ConvolutionWeights {
+                        norm: &block.conv_norm,
+                        gated: &block.into,
+                        taps,
+                        before: block.kernel.across() / 2,
+                        bias: Some(bias),
+                        normed: None,
+                        out: &block.back,
+                        after: None,
+                        limits: None,
+                    },
+                    last: None,
+                }),
+            }
+        });
+        Described {
+            shape: BlocksShape {
+                width,
+                heads: self.heads,
+                kv_heads: self.heads,
+                head_dim,
+                layer_norm: false,
+                eps: self.eps,
+                value_norm: false,
+                score_scale: 1.0 / (head_dim as f32).sqrt(),
+                alibi: 0.0,
+                norms_stay: false,
+                activation: model::Activation::Silu,
+                sines: None,
+            },
+            turns: Turns::Halves {
+                span: 0..head_dim,
+                parts: 1,
+            },
+            blocks: blocks.collect(),
+            ends: vec![EndWeights {
+                block: self.blocks.len() - 1,
+                averaged: 1,
+                each: Some(RowNorm {
+                    norm: &self.last_norm,
+                    rms: true,
+                    eps: self.eps,
+                }),
+                joined: 1,
+                interleaved: false,
+                whole: None,
+                maps: vec![(&self.output, None)],
+            }],
+        }
+    }
+
+    /// The rows of `x` after the RMS norm `norm`.
+    fn normed(&self, projector: &Projector, x: &[f32], norm: &Norm) -> Vec<f32> {
         let mut normed = x.to_vec();
-        vit::rms_norm_rows(projector, &mut normed, self.width, Some(gains), self.eps);
+        let gains = Some(&norm.gain[..]);
+        vit::rms_norm_rows(projector, &mut normed, self.width, gains, self.eps);
         normed
     }
 
@@ -556,6 +666,7 @@ mod tests {
     use crate::audio::wav::Sound;
     use crate::gguf::Gguf;
     use crate::media::Piece;
+    use crate::media::conformers::tests::{Writer, same_on_card};
     use crate::media::scribe::Hand as _;
     use crate::media::scribe::tests::write;
     use crate::model::plain::{Plain, Small, add, attend, relative_error};
@@ -1066,5 +1177,83 @@ mod tests {
         let model = TinyModel::new("llama", TensorType::F32).build();
         let model = Model::from_bytes(model).unwrap();
         assert!(Hand::new(&projector, &model).is_err());
+    }
+
+    /// A larger one with random weights: the width of its rows, its heads and the width of
+    /// its networks.
+    fn larger((width, heads, n_ff): (usize, usize, usize), ty: TensorType) -> Projector {
+        let mut file = Writer::new(
+            "cohere_asr_v2",
+            &[
+                ("embedding_length", width),
+                ("feed_forward_length", n_ff),
+                ("block_count", BLOCKS),
+                ("attention.head_count", heads),
+                ("num_mel_bins", BANDS),
+                ("conv_kernel_size", TAPS),
+            ],
+        );
+        file.floats("a.mel_filters", &[257, BANDS], (0.0, 0.1));
+        file.floats("a.window", &[400], (0.0, 1.0));
+        for (number, sides) in [
+            (0, [3, 3, 1, CHANNELS]),
+            (2, [3, 3, 1, CHANNELS]),
+            (3, [1, 1, CHANNELS, CHANNELS]),
+            (5, [3, 3, 1, CHANNELS]),
+            (6, [1, 1, CHANNELS, CHANNELS]),
+        ] {
+            file.floats(&format!("a.conv1d.{number}.weight"), &sides, (-0.6, 0.6));
+        }
+        file.map("a.pre_encode.out", (2 * CHANNELS, width), TensorType::F32);
+        for block in 0..BLOCKS {
+            let name = |part: &str| format!("a.blk.{block}.{part}");
+            for suffix in ["", "_1"] {
+                let name = |part: &str| name(&format!("{part}{suffix}"));
+                file.map(&name("ffn_gate"), (width, n_ff), ty);
+                file.map(&name("ffn_up"), (width, n_ff), ty);
+                file.map(&name("ffn_down"), (n_ff, width), ty);
+            }
+            for map in ["attn_q", "attn_k", "attn_v"] {
+                file.plain_map(&name(map), (width, width), ty);
+            }
+            file.map(&name("attn_out"), (width, width), ty);
+            file.map(&name("conv_pw1"), (width, 2 * width), ty);
+            file.map(&name("conv_pw2"), (width, width), ty);
+            file.floats(&name("conv_dw.weight"), &[TAPS, width], (-0.5, 0.5));
+            file.floats(&name("conv_dw.bias"), &[width], (-0.3, 0.3));
+            file.norm(&name("conv_norm"), width);
+            for norm in ["ffn_norm", "ffn_norm_1", "ln1", "norm_conv"] {
+                file.floats(&name(&format!("{norm}.weight")), &[width], (0.5, 1.5));
+            }
+            for norm in ["attn_q_norm", "attn_k_norm"] {
+                let name = name(&format!("{norm}.weight"));
+                file.floats(&name, &[width / heads], (0.5, 1.5));
+            }
+        }
+        file.floats("a.post_ln.weight", &[width], (0.5, 1.5));
+        file.plain_map("mm.a.fc", (width, 48), ty);
+        file.projector()
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_card_computes_what_the_cpu_does() {
+        for (dims, ty) in [
+            ((64, 4, 300), TensorType::F16),
+            ((256, 8, 1024), TensorType::Q8_0),
+            ((256, 2, 512), TensorType::Q4K),
+            ((768, 8, 2304), TensorType::Q8_0),
+        ] {
+            let encoder = CohereAsr::bind(&larger(dims, ty)).unwrap();
+            same_on_card(
+                &format!("{dims:?} in {ty:?}"),
+                &|| larger(dims, ty),
+                &encoder.card,
+                &|projector, count| {
+                    let rows = Rng(count as u64).floats(count * dims.0, -2.0, 2.0);
+                    encoder.run(projector, rows)
+                },
+            );
+        }
     }
 }

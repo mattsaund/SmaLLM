@@ -15,7 +15,7 @@
 //! that have parts which are only here. The maps that follow them in most encoders
 //! are in `vit/ends.rs`.
 
-mod card;
+pub(super) mod card;
 mod ends;
 
 use std::borrow::Cow;
@@ -139,6 +139,12 @@ impl Clamp {
         input: (f32::MIN, f32::MAX),
         output: (f32::MIN, f32::MAX),
     };
+
+    /// The limits of the input and those of the output, where there are any.
+    pub fn limits(clamp: Option<Clamp>) -> [(f32, f32); 2] {
+        let clamp = clamp.unwrap_or(Clamp::NONE);
+        [clamp.input, clamp.output]
+    }
 
     /// `x` clamped to the limits of the input: `x` itself where all of it is
     /// within them, and a copy otherwise.

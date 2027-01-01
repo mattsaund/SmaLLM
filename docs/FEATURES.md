@@ -450,11 +450,12 @@ needs an encoder, and `--mmproj` names it then.
 The blocks of an encoder, most of its work, run on a graphics card through
 Vulkan where one has room for them besides the model, and so do large products
 around them. `--device` names the card for both, `--mmproj-device` another one
-for the encoder, and `--no-mmproj-offload` keeps it on the CPU. Encoders that are
-no plain transformer have only their large products there. Those are the
-Conformers of most models that hear, and the encoders of images of Gemma 3n,
-Mage-VL, LFM3 and, for their first half, DeepSeek-OCR. Synthesizers run on the
-CPU.
+for the encoder, and `--no-mmproj-offload` keeps it on the CPU. That goes for
+encoders that are transformers and for the Conformers of LFM2-Audio, D1-Omni,
+Nemotron, Granite Speech, Gemma 3n and 4 and Cohere Transcribe. Others have only
+their large products there: the encoders of images of Gemma 3n, Mage-VL, LFM3
+and, for their first half, DeepSeek-OCR, and those of sounds of LFM3, Muse Spark,
+VibeVoice and Voxtral Realtime. Synthesizers run on the CPU.
 
 The model that reads what an encoder makes runs where it would without one.
 CogVLM, DeepSeek V4 and models on Apple's GPUs cannot do that yet. With

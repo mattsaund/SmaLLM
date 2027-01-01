@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use super::adapters::{Adding, room_between};
 use super::bind::{bind_altup, bind_altup_layer, bind_inputs, bind_layer, bind_norm};
 use super::cache::{DeviceCache, LayerShape, SharedDevice, lock};
+use super::conformer::Sines;
 use super::ends::{self, DeviceEnd, Made};
 use super::finish_logits;
 use super::load::Loader;
@@ -358,6 +359,14 @@ impl Buffers {
                 device.end_writes();
             }
         }
+        // The sines of the distances between as many rows, which stay the same.
+        if let Some(sines) = &model.sines {
+            let bytes = sines.table(batch);
+            scratch.sines = device.allocate(bytes.len() as u64, Place::Device)?;
+            self.blocks.push(scratch.sines);
+            device.write(&scratch.sines, &bytes)?;
+            device.end_writes();
+        }
         scratch.seen = scratch.output;
         if !device.unified() {
             scratch.seen = device.allocate(float_bytes(output), Place::Readback)?;
@@ -502,6 +511,7 @@ impl Runner {
             altup,
             precise: false,
             ends: Vec::new(),
+            sines: None,
         };
         model.take_norms_apart(device.fuses_recurrent());
         let first_gain = match model.first_gain() {
@@ -526,8 +536,8 @@ impl Runner {
         (device, info): (SharedDevice, &DeviceInfo),
         map: &Mapping,
         (config, loader, layers, ends): (Config, Loader, Vec<DeviceLayer>, Vec<DeviceEnd>),
-        batch: usize,
-        turning: usize,
+        sines: Option<Sines>,
+        (batch, turning): (usize, usize),
     ) -> Result<Runner> {
         let weights = loader.load(&mut **lock(&device), map)?;
         let layout = Arc::new(StateLayout::new(&config, 0..0));
@@ -544,6 +554,7 @@ impl Runner {
             altup: None,
             precise: true,
             ends,
+            sines,
         };
         let nothing = (Vec::new(), layout);
         let rows = (batch, batch);
@@ -1392,6 +1403,10 @@ impl Sizes {
             query = query.max(tiled_heads(&layer.spec));
             if let Some(ffn) = &layer.ffn {
                 n_ff = n_ff.max(ffn.width(&model.weights));
+            }
+            if let Some(w) = &layer.conformer {
+                n_ff = n_ff.max(padded(model.weights.matrix(w.widest()).rows));
+                widen(w.widths(layer.spec.q_dim(), batch));
             }
             match &layer.mixer {
                 DeviceMixer::Attention(w) => {

@@ -21,13 +21,14 @@ use std::ops::Range;
 
 use super::bind::bind_norm;
 use super::cache::{DeviceCache, lock};
+use super::conformer::{ConformerWeights, DeviceConformer, Sines, bind_after};
 use super::ends::{DeviceEnd, EndWeights};
 use super::fresh;
 use super::load::{Loaded, Loader};
 use super::maps::{Opened, able};
 use super::plan::{BLOCK, budget};
 use super::record::{
-    After, DeviceAttention, DeviceDense, DeviceFfn, DeviceLayer, DeviceMixer, Limits, NormKind,
+    DeviceAttention, DeviceDense, DeviceFfn, DeviceLayer, DeviceMixer, Limits, NormKind,
 };
 use super::runner::Runner;
 use crate::error::{Error, Result};
@@ -67,6 +68,8 @@ pub(crate) struct BlocksShape {
     /// the half that reads it joins that.
     pub norms_stay: bool,
     pub activation: Activation,
+    /// The sines of distances that a Conformer's maps make rows of.
+    pub sines: Option<Sines>,
 }
 
 /// What the output of a half of a block goes through before it joins the rows.
@@ -76,6 +79,10 @@ pub(crate) enum Scaled<'a> {
     Norm(&'a [f32]),
     /// These gains alone.
     Gains(&'a [f32]),
+    /// The same gain for all numbers.
+    Times(f32),
+    /// An RMS norm with these gains, each times a factor.
+    NormTimes(&'a [f32], f32),
 }
 
 /// The weights of a block.
@@ -96,6 +103,9 @@ pub(crate) struct BlockWeights<'a> {
     pub after: [Option<Scaled<'a>>; 2],
     /// What the rows that the maps read and make are kept between.
     pub limits: Option<Limits>,
+    /// What it has besides where it is a block of a Conformer. Attention and the network
+    /// above are then what comes between the other parts.
+    pub conformer: Option<ConformerWeights<'a>>,
 }
 
 /// How the numbers of a head turn by the angles of their row.
@@ -108,6 +118,14 @@ pub(crate) enum Turns {
     /// Those in `span`, which has so many parts. The first half of each part
     /// turns with its second.
     Halves { span: Range<usize>, parts: usize },
+}
+
+impl BlockWeights<'_> {
+    /// How wide its networks are, the wider one where there are two.
+    fn n_ff(&self) -> usize {
+        let first = self.conformer.as_ref().map_or(0, |w| w.first.up.rows);
+        self.up.rows.max(first)
+    }
 }
 
 impl Turns {
@@ -163,21 +181,34 @@ pub(crate) struct DeviceBlocks {
     turns: Turns,
     /// Which blocks see only a part of the rows.
     windowed: Vec<bool>,
-    /// The widest network of a block.
-    n_ff: usize,
-    /// The ends, and how many numbers they make of each row that they read.
+    /// What decides how much memory each row takes.
+    widths: Widths,
+    /// How many ends there are.
     ends: usize,
-    made: usize,
     /// Bytes that have to stay free on the device.
     spare: u64,
     /// Whether the device failed in the middle of a run.
     failed: bool,
 }
 
-/// Bytes that the buffers for `rows` rows take, reckoned from the widest of them
-/// and from what the ends make of each row, which is there twice.
-fn row_bytes(rows: usize, width: usize, n_ff: usize, made: usize) -> u64 {
-    (4 * rows * (10 * width + 3 * n_ff + 2 * made)) as u64
+/// What decides how much memory each row takes.
+#[derive(Clone, Copy)]
+struct Widths {
+    /// The width of the rows, and that of the widest network of a block.
+    rows: usize,
+    n_ff: usize,
+    /// How many numbers the ends make of each row that they read.
+    made: usize,
+    /// Numbers of a row that the other parts of a Conformer's block have at once.
+    more: usize,
+}
+
+impl Widths {
+    /// Bytes that the buffers for `count` rows take, reckoned from the widest of them
+    /// and from what the ends make of each row, which is there twice.
+    fn bytes(&self, count: usize) -> u64 {
+        (4 * count * (10 * self.rows + 3 * self.n_ff + 2 * self.made + self.more)) as u64
+    }
 }
 
 /// The blocks of an encoder and the ends after some of them as a device takes them,
@@ -189,11 +220,8 @@ struct Bound {
     loader: Loader<'static>,
     layers: Vec<DeviceLayer>,
     ends: Vec<DeviceEnd>,
-    /// The width of the rows, and that of the widest network of a block.
-    width: usize,
-    n_ff: usize,
-    /// How many numbers the ends make of each row that they read.
-    made: usize,
+    sines: Option<Sines>,
+    widths: Widths,
 }
 
 impl Bound {
@@ -233,13 +261,21 @@ impl Bound {
                 ..layer
             }
         });
+        let layers: Vec<DeviceLayer> = layers.collect();
+        let conformers = layers.iter().filter_map(|layer| layer.conformer.as_deref());
+        let more = conformers.map(|conformer| conformer.widths(spec.q_dim(), ROWS).iter().sum());
+        let widths = Widths {
+            rows: shape.width,
+            n_ff: blocks.iter().map(BlockWeights::n_ff).max().unwrap_or(0),
+            made: ends.iter().map(EndWeights::made).sum(),
+            more: more.max().unwrap_or(0) + shape.sines.map_or(0, |sines| sines.width),
+        };
         Bound {
-            layers: layers.collect(),
+            layers,
             turning: spec.rope_dims,
             ends: ends.iter().map(|end| end.bind(&mut loader)).collect(),
-            width: shape.width,
-            n_ff: blocks.iter().map(|w| w.up.rows).max().unwrap_or(0),
-            made: ends.iter().map(EndWeights::made).sum(),
+            sines: shape.sines,
+            widths,
             config,
             loader,
         }
@@ -249,8 +285,7 @@ impl Bound {
     /// more.
     fn fits(&self, info: &DeviceInfo, rows: usize, spare: u64) -> bool {
         let weights = self.loader.total(BLOCK, info.backend == "Metal");
-        let rows = row_bytes(rows, self.width, self.n_ff, self.made);
-        weights + rows + spare <= budget(info)
+        weights + self.widths.bytes(rows) + spare <= budget(info)
     }
 }
 
@@ -308,9 +343,9 @@ impl DeviceBlocks {
             return Ok(None);
         };
         let map = file.mapping();
-        let (turning, n_ff, made) = (bound.turning, bound.n_ff, bound.made);
+        let (turning, widths) = (bound.turning, bound.widths);
         let parts = (bound.config, bound.loader, bound.layers, bound.ends);
-        let runner = Runner::of_blocks(device, map, parts, rows, turning)?;
+        let runner = Runner::of_blocks(device, map, parts, bound.sines, (rows, turning))?;
         // What was read of the file to copy it is not needed here any more.
         map.forget();
         Ok(Some(DeviceBlocks {
@@ -318,9 +353,8 @@ impl DeviceBlocks {
             runner,
             turns,
             windowed,
-            n_ff,
+            widths,
             ends: ends.len(),
-            made,
             spare: *spare,
             failed: false,
         }))
@@ -335,6 +369,15 @@ impl DeviceBlocks {
     /// Whether they were loaded with so many ends, and can run those.
     pub fn has_ends(&self, count: usize) -> bool {
         self.ends == count
+    }
+
+    /// How many blocks there are, and how wide their rows are.
+    pub fn count(&self) -> usize {
+        self.windowed.len()
+    }
+
+    pub fn width(&self) -> usize {
+        self.widths.rows
     }
 
     /// The device that they run on.
@@ -434,14 +477,14 @@ impl DeviceBlocks {
         let count = x.len() / width;
         // What a block takes: its maps for every row, and a score and a sum for
         // every two rows and every number of the queries and values.
-        let maps = width * (2 * spec.q_dim() + 2 * spec.kv_dim() + 3 * self.n_ff);
+        let maps = width * (2 * spec.q_dim() + 2 * spec.kv_dim() + 3 * self.widths.n_ff);
         let products = count as u64 * (maps + 2 * count * spec.q_dim()) as u64;
         let at_once = (PRODUCTS / products.max(1)).clamp(1, 1 << 16) as usize;
 
         let room = self.runner.batch();
         if count > room {
             let more = count.next_multiple_of(ROWS);
-            let bytes = |rows: usize| row_bytes(rows, width, self.n_ff, self.made);
+            let bytes = |rows: usize| self.widths.bytes(rows);
             let taken = bytes(more) - bytes(room) + self.spare;
             let now = fresh(std::slice::from_ref(self.runner.info()));
             if now.first().is_none_or(|info| taken > budget(info)) {
@@ -495,10 +538,6 @@ fn bind_block(
     };
     let [q_gains, k_gains] = w.qk_gains;
     let (q_norm, k_norm) = (norm(loader, q_gains), norm(loader, k_gains));
-    let after = |loader: &mut Loader, scaled: Option<Scaled<'_>>| match scaled? {
-        Scaled::Norm(gains) => Some(After::Norm(loader.floats(gains))),
-        Scaled::Gains(gains) => Some(After::Gains(loader.floats(gains))),
-    };
     let v: Loaded = loader.matrix(w.v);
     DeviceLayer {
         // All blocks have the cache of layer 0, and none has another one after
@@ -517,14 +556,14 @@ fn bind_block(
             out: loader.matrix(w.out),
         }),
         beside: None,
-        attn_after: after(loader, w.after[0]),
+        attn_after: bind_after(loader, w.after[0], w.out.rows),
         ffn_norm: w.norms[1].map(|norm| bind_norm(loader, norm)),
         ffn: Some(DeviceFfn::Dense(DeviceDense {
             gate: w.gate.map(|gate| loader.matrix(gate)),
             up: loader.matrix(w.up),
             down: loader.matrix(w.down),
         })),
-        ffn_after: after(loader, w.after[1]),
+        ffn_after: bind_after(loader, w.after[1], w.down.rows),
         attn_apart: None,
         ffn_apart: None,
         state: 0,
@@ -534,6 +573,10 @@ fn bind_block(
         direction: None,
         windowed: false,
         limits: w.limits.map(Box::new),
+        conformer: w
+            .conformer
+            .as_ref()
+            .map(|w| Box::new(DeviceConformer::bind(loader, w))),
     }
 }
 

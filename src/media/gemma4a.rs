@@ -37,8 +37,10 @@
 //! without gains make the language model's rows: 188 for every 30 seconds,
 //! the rows past the sound's being those of its padding token.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use super::conformers::{Described, OnCard};
 use super::convolve::{Conv, Depthwise, Walk};
 use super::hearing::name_of_piece;
 use super::vit::{self, Activation, Clamp};
@@ -47,7 +49,10 @@ use crate::audio::fft::{Complex, RealFft};
 use crate::audio::mel::{MagnitudeMel, Scale, mel_filters};
 use crate::error::{Error, Result};
 use crate::kernels::tanh_approx;
-use crate::model::{Layout, Linear, Media, Norm};
+use crate::model::{
+    self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, DistanceRows, Distances,
+    HalfWeights, Layout, Limits, Linear, Media, Norm, Scaled, Turns,
+};
 
 /// Samples of a piece of the sound: 30 seconds.
 const SEGMENT: usize = 30 * 16_000;
@@ -117,15 +122,31 @@ impl Map {
 
 /// Half a feed-forward network, before attention or after the convolution.
 struct HalfNetwork {
-    norm: Vec<f32>,
+    norm: Norm,
     up: Map,
     down: Map,
     post: Option<Vec<f32>>,
 }
 
+impl HalfNetwork {
+    /// What it makes goes through this before it joins the rows.
+    fn after(&self) -> Scaled<'_> {
+        match &self.post {
+            Some(gains) => Scaled::NormTimes(gains, 0.5),
+            None => Scaled::Times(0.5),
+        }
+    }
+
+    /// The limits of its maps.
+    fn limits(&self) -> Limits {
+        let (up, down) = (self.up.clamp, self.down.clamp);
+        Limits::of_network(Clamp::limits(up), Clamp::limits(down))
+    }
+}
+
 /// Attention to the rows near each.
 struct Attention {
-    norm: Option<Vec<f32>>,
+    norm: Option<Norm>,
     q: Map,
     k: Map,
     v: Map,
@@ -138,9 +159,20 @@ struct Attention {
     post: Option<Vec<f32>>,
 }
 
+impl Attention {
+    /// The keys of the distances, if it has any: row `r` for a distance of `PAST - r`.
+    fn far(&self, projector: &Projector, sines: &[f32]) -> Option<Vec<f32>> {
+        self.relative.as_ref().map(|map| {
+            let mut out = vec![0.0f32; (PAST + 1) * map.rows];
+            vit::multiply(projector, sines, map.matrix.cols, &mut [(map, &mut out)]);
+            out
+        })
+    }
+}
+
 /// The convolution module.
 struct Convolution {
-    norm: Vec<f32>,
+    norm: Norm,
     pw1: Map,
     depthwise: Depthwise,
     after: Option<Vec<f32>>,
@@ -153,7 +185,7 @@ struct Block {
     attention: Attention,
     convolution: Convolution,
     second: HalfNetwork,
-    out_norm: Option<Vec<f32>>,
+    out_norm: Option<Norm>,
 }
 
 /// One of the two convolutions of 3 by 3 that make a row of four frames, and
@@ -267,6 +299,8 @@ pub(crate) struct Gemma4Audio {
     /// The rows a key reaches back, itself included.
     keys: usize,
     three_n: Option<Box<Gemma3n>>,
+    /// The blocks on a graphics card.
+    card: OnCard,
 }
 
 /// The rows the encoder makes of a piece of `frames` frames: two halvings.
@@ -351,12 +385,22 @@ impl Gemma4Audio {
         let mut blocks = Vec::with_capacity(settings.layers);
         for index in 0..settings.layers {
             let name = |part: &str| format!("a.blk.{index}.{part}");
-            let vector = |part: &str| projector.vector(&name(part), width);
+            // RMS norms have gains alone.
+            let norm = |part: &str| -> Result<Norm> {
+                Ok(Norm {
+                    gain: projector.vector(&name(part), width)?,
+                    bias: Vec::new(),
+                })
+            };
+            let optional_norm = |part: &str| -> Result<Option<Norm>> {
+                let there = file.tensor(&name(part)).is_some();
+                there.then(|| norm(part)).transpose()
+            };
             let half = |suffix: &str| -> Result<HalfNetwork> {
                 let up = name(&format!("ffn_up{suffix}"));
                 let n_ff = rows(&format!("{up}.weight"))?;
                 Ok(HalfNetwork {
-                    norm: vector(&format!("ffn_norm{suffix}.weight"))?,
+                    norm: norm(&format!("ffn_norm{suffix}.weight"))?,
                     up: Map::bind(projector, &up, n_ff, width)?,
                     down: Map::bind(projector, &name(&format!("ffn_down{suffix}")), width, n_ff)?,
                     post: optional(&name(&format!("ffn_post_norm{suffix}.weight")), width)?,
@@ -380,9 +424,9 @@ impl Gemma4Audio {
                 .into_iter()
                 .find(|part| file.tensor(&name(&format!("{part}.weight"))).is_some());
             let attention = Attention {
-                norm: match optional(&name("attn_pre_norm.weight"), width)? {
+                norm: match optional_norm("attn_pre_norm.weight")? {
                     Some(norm) => Some(norm),
-                    None => optional(&name("ln1.weight"), width)?,
+                    None => optional_norm("ln1.weight")?,
                 },
                 q: Map::bind(projector, &name("attn_q"), width, width)?,
                 k: Map::bind(projector, &name("attn_k"), width, width)?,
@@ -406,7 +450,7 @@ impl Gemma4Audio {
                 .map(|tensor| tensor.cols())
                 .ok_or_else(|| Error::format(format!("block {index} has no convolution")))?;
             let convolution = Convolution {
-                norm: vector("conv_norm.weight")?,
+                norm: norm("conv_norm.weight")?,
                 pw1: Map::bind(projector, &name("conv_pw1"), 2 * width, width)?,
                 depthwise: Depthwise::bind(projector, &name("conv_dw"), width, (taps, 1))?,
                 after: optional(&name("norm_conv.weight"), width)?,
@@ -418,8 +462,8 @@ impl Gemma4Audio {
                 convolution,
                 second: half("_1")?,
                 out_norm: match three_n {
-                    true => optional(&name("layer_pre_norm.weight"), width)?,
-                    false => optional(&name("ln2.weight"), width)?,
+                    true => optional_norm("layer_pre_norm.weight")?,
+                    false => optional_norm("ln2.weight")?,
                 },
             });
         }
@@ -514,6 +558,7 @@ impl Gemma4Audio {
                 None => PAST,
             },
             three_n,
+            card: OnCard::default(),
         })
     }
 
@@ -604,27 +649,7 @@ impl Gemma4Audio {
         }
         let d = self.width;
         let mut h = self.input.apply(projector, &x, x.len() / time);
-        let n = time;
-        let relative_rows = sines(d);
-        for block in &self.blocks {
-            self.half(projector, &block.first, &mut h);
-            self.attend(
-                projector,
-                &block.attention,
-                &relative_rows,
-                &mut h,
-                n,
-                masked,
-            );
-            if masked {
-                h[..d].fill(0.0);
-            }
-            self.convolve(projector, &block.convolution, &mut h, n);
-            self.half(projector, &block.second, &mut h);
-            if let Some(norm) = &block.out_norm {
-                vit::rms_norm_rows(projector, &mut h, d, Some(norm), EPS);
-            }
-        }
+        self.run(projector, &mut h, masked);
         // Gemma 3n keeps every fourth row.
         if self.three_n.is_some() {
             h = h
@@ -657,11 +682,160 @@ impl Gemma4Audio {
         rows
     }
 
+    /// Runs the blocks, on a graphics card where one does.
+    fn run(&self, projector: &Projector, h: &mut [f32], masked: bool) {
+        let d = self.width;
+        let n = h.len() / d;
+        // No row attends to a masked one. The convolutions read zeros there, as they do before
+        // the first row, unless the map before them adds to those. So a card gets the rows
+        // after it. It becomes the padding's row in the end.
+        let mut maps = self.blocks.iter().map(|block| &block.convolution.pw1);
+        let skipped = usize::from(masked) * d;
+        let plain = !masked || maps.all(|map| map.linear.bias.is_none());
+        let sees = |row: usize| (row + 1).saturating_sub(self.keys)..row + 1;
+        let described = || self.described(projector);
+        let (all, rows) = (0..self.blocks.len(), &mut h[skipped..]);
+        if plain && self.card.run(projector, rows, all, &sees, &described) {
+            return;
+        }
+        let sines = sines(d);
+        for block in &self.blocks {
+            self.half(projector, &block.first, h);
+            self.attend(projector, &block.attention, &sines, h, n, masked);
+            if masked {
+                h[..d].fill(0.0);
+            }
+            self.convolve(projector, &block.convolution, h, n);
+            self.half(projector, &block.second, h);
+            if let Some(norm) = &block.out_norm {
+                vit::rms_norm_rows(projector, h, d, Some(&norm.gain), EPS);
+            }
+        }
+    }
+
+    /// The blocks as a graphics card takes them. `None` where one lacks a part that those of
+    /// all known files have, or where maps that read the same rows clamp them differently.
+    fn described(&self, projector: &Projector) -> Option<Described<'_>> {
+        let (width, head_dim) = (self.width, self.width / self.heads);
+        let (q_scale, k_scale) = self.scales();
+        let (sines, ones) = (sines(width), vec![1.0; head_dim]);
+        let blocks = self.blocks.iter().map(|block| {
+            let (first, second) = (&block.first, &block.second);
+            let (attention, convolution) = (&block.attention, &block.convolution);
+            let maps = [&attention.q, &attention.k, &attention.v, &attention.out];
+            let [q, k, v, out] = maps.map(|map| Clamp::limits(map.clamp));
+            if q[0] != k[0] || q[0] != v[0] {
+                return None;
+            }
+            // What a query is multiplied by for the distances, and for the keys.
+            let of_q = attention.q_scale.as_ref().unwrap_or(&ones);
+            let of_k = attention.k_scale.as_ref().unwrap_or(&ones);
+            let far: Vec<f32> = of_q.iter().map(|by| q_scale * by).collect();
+            let near: Vec<f32> = far.iter().zip(of_k).map(|(q, k)| q * k_scale * k).collect();
+            let shift = vec![0.0; width];
+            let (taps, bias) = convolution.depthwise.scaled(&vec![1.0; width], &shift);
+            Some(BlockWeights {
+                norms: [attention.norm.as_ref(), Some(&second.norm)],
+                q: &attention.q.linear,
+                k: &attention.k.linear,
+                v: &attention.v.linear,
+                out: &attention.out.linear,
+                qk_gains: [None, None],
+                up: &second.up.linear,
+                gate: None,
+                down: &second.down.linear,
+                after: [
+                    attention.post.as_deref().map(Scaled::Norm),
+                    Some(second.after()),
+                ],
+                limits: Some(Limits {
+                    heads: q[0],
+                    q: q[1],
+                    k: k[1],
+                    v: v[1],
+                    attended: out[0],
+                    out: out[1],
+                    ..second.limits()
+                }),
+                conformer: Some(ConformerWeights {
+                    first: HalfWeights {
+                        norm: &first.norm,
+                        gate: None,
+                        up: &first.up.linear,
+                        down: &first.down.linear,
+                        after: Some(first.after()),
+                        limits: Some(first.limits()),
+                    },
+                    distances: Some(Distances {
+                        meets: [
+                            near.repeat(self.heads),
+                            shift.clone(),
+                            far.repeat(self.heads),
+                            shift,
+                        ],
+                        rows: DistanceRows::Given {
+                            rows: Cow::Owned(attention.far(projector, &sines)?),
+                            width,
+                            zero: PAST,
+                        },
+                        cap: Some(SOFTCAP),
+                    }),
+                    convolution: ConvolutionWeights {
+                        norm: &convolution.norm,
+                        gated: &convolution.pw1.linear,
+                        taps,
+                        before: convolution.depthwise.across() - 1,
+                        bias: Some(bias),
+                        normed: convolution.after.as_deref(),
+                        out: &convolution.pw2.linear,
+                        after: None,
+                        limits: Some([
+                            Clamp::limits(convolution.pw1.clamp),
+                            Clamp::limits(convolution.pw2.clamp),
+                        ]),
+                    },
+                    last: block.out_norm.as_ref(),
+                }),
+            })
+        });
+        Some(Described {
+            shape: BlocksShape {
+                width,
+                heads: self.heads,
+                kv_heads: self.heads,
+                head_dim,
+                layer_norm: false,
+                eps: EPS,
+                value_norm: false,
+                score_scale: 1.0,
+                alibi: 0.0,
+                norms_stay: false,
+                activation: model::Activation::Silu,
+                sines: None,
+            },
+            turns: Turns::None,
+            blocks: blocks.collect::<Option<Vec<_>>>()?,
+            ends: Vec::new(),
+        })
+    }
+
+    /// What all numbers of the queries and of the keys are multiplied by. Gemma 4 scales its
+    /// keys too, Gemma 3n not.
+    fn scales(&self) -> (f32, f32) {
+        let head_dim = self.width / self.heads;
+        let q_scale = (1.0f32 / (head_dim as f32).sqrt()) / 2.0f32.ln();
+        let k_scale = match self.three_n {
+            Some(_) => 1.0,
+            None => (1.0f32 + 1.0f32.exp()).ln() / 2.0f32.ln(),
+        };
+        (q_scale, k_scale)
+    }
+
     /// Half a network, added at half its weight.
     fn half(&self, projector: &Projector, net: &HalfNetwork, x: &mut [f32]) {
         let d = self.width;
         let mut normed = x.to_vec();
-        vit::rms_norm_rows(projector, &mut normed, d, Some(&net.norm), EPS);
+        vit::rms_norm_rows(projector, &mut normed, d, Some(&net.norm.gain), EPS);
         let mut up = net.up.apply(projector, &normed, d);
         vit::activate(projector, Activation::Silu, &mut up);
         let mut down = net.down.apply(projector, &up, net.up.linear.rows);
@@ -687,17 +861,12 @@ impl Gemma4Audio {
         let head_dim = d / heads;
         let mut normed = x.to_vec();
         if let Some(norm) = &att.norm {
-            vit::rms_norm_rows(projector, &mut normed, d, Some(norm), EPS);
+            vit::rms_norm_rows(projector, &mut normed, d, Some(&norm.gain), EPS);
         }
         let mut q = att.q.apply(projector, &normed, d);
         let mut k = att.k.apply(projector, &normed, d);
         let v = att.v.apply(projector, &normed, d);
-        let q_scale = (1.0f32 / (head_dim as f32).sqrt()) / 2.0f32.ln();
-        // Gemma 4 scales its keys too, Gemma 3n not.
-        let k_scale = match self.three_n {
-            Some(_) => 1.0,
-            None => (1.0f32 + 1.0f32.exp()).ln() / 2.0f32.ln(),
-        };
+        let (q_scale, k_scale) = self.scales();
         for (values, scale, dims) in [
             (&mut q, q_scale, &att.q_scale),
             (&mut k, k_scale, &att.k_scale),
@@ -711,12 +880,7 @@ impl Gemma4Audio {
                 }
             });
         }
-        // The keys of the distances: row `r` for a distance of `PAST - r`.
-        let relative = att.relative.as_ref().map(|map| {
-            let mut out = vec![0.0f32; (PAST + 1) * d];
-            vit::multiply(projector, sines, d, &mut [(map, &mut out)]);
-            out
-        });
+        let relative = att.far(projector, sines);
         // A masked first row is left out on both sides.
         let skipped = usize::from(masked) * d;
         let (q, k, v) = (&q[skipped..], &k[skipped..], &v[skipped..]);
@@ -755,7 +919,7 @@ impl Gemma4Audio {
     fn convolve(&self, projector: &Projector, conv: &Convolution, x: &mut [f32], n: usize) {
         let d = self.width;
         let mut normed = x.to_vec();
-        vit::rms_norm_rows(projector, &mut normed, d, Some(&conv.norm), EPS);
+        vit::rms_norm_rows(projector, &mut normed, d, Some(&conv.norm.gain), EPS);
         let doubled = conv.pw1.apply(projector, &normed, d);
         let gated = vit::glu(projector, &doubled, d);
         // Each channel over the rows just before each and the row.
@@ -813,6 +977,115 @@ fn sines(d: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::conformers::tests::{Writer, same_on_card};
+    use crate::tensor::TensorType;
+    use crate::testing::Rng;
+
+    /// Bands of the tiny encoders' spectrograms.
+    const BANDS: usize = 16;
+
+    /// A tiny encoder with random weights, Gemma 4's with clamps that each change some of the
+    /// numbers, or Gemma 3n's. `dims` has the width of its rows, its heads and the width of
+    /// its networks.
+    fn tiny(kind: &str, (width, heads, n_ff): (usize, usize, usize), ty: TensorType) -> Projector {
+        let mut file = Writer::new(
+            kind,
+            &[
+                ("embedding_length", width),
+                ("feed_forward_length", n_ff),
+                ("block_count", 2),
+                ("attention.head_count", heads),
+                ("num_mel_bins", BANDS),
+            ],
+        );
+        let (three_n, gains, channels) = (kind == "gemma3na", (0.5, 1.5), 8);
+        for (number, inputs) in [(0, 1), (1, channels)] {
+            let name = format!("a.conv1d.{number}");
+            let dims = [3, 3, inputs, channels];
+            file.floats(&format!("{name}.weight"), &dims, (-0.6, 0.6));
+            file.floats(&format!("{name}.norm.weight"), &[channels], gains);
+        }
+        let (input, read) = ("a.input_projection", BANDS / 4 * channels);
+        file.plain_map(input, (read, width), TensorType::F32);
+        for block in 0..2 {
+            let name = |part: &str| format!("a.blk.{block}.{part}");
+            for (map, cols, rows, limits) in [
+                ("ffn_up", width, n_ff, (1.25, 2.0)),
+                ("ffn_down", n_ff, width, (1.0, 1.75)),
+                ("attn_q", width, width, (1.5, 2.0)),
+                ("attn_k", width, width, (1.5, 1.75)),
+                ("attn_v", width, width, (1.5, 1.5)),
+                ("attn_out", width, width, (0.75, 1.0)),
+                ("conv_pw1", width, 2 * width, (1.5, 1.75)),
+                ("conv_pw2", width, width, (1.0, 1.5)),
+                ("ffn_up_1", width, n_ff, (1.5, 1.75)),
+                ("ffn_down_1", n_ff, width, (1.25, 1.5)),
+            ] {
+                file.plain_map(&name(map), (cols, rows), ty);
+                if !three_n {
+                    file.clamps(&name(map), limits);
+                }
+            }
+            let (far, norms) = match three_n {
+                true => ("linear_pos", ["ln1", "ln2", "layer_pre_norm"]),
+                false => ("attn_k_rel", ["attn_pre_norm", "attn_post_norm", "ln2"]),
+            };
+            file.plain_map(&name(far), (width, width), ty);
+            file.floats(&name("per_dim_scale.weight"), &[width / heads], gains);
+            let others = ["ffn_norm", "ffn_post_norm", "ffn_norm_1", "ffn_post_norm_1"];
+            for norm in norms
+                .iter()
+                .chain(&others)
+                .chain(&["conv_norm", "norm_conv"])
+            {
+                file.floats(&name(&format!("{norm}.weight")), &[width], gains);
+            }
+            file.floats(&name("conv_dw.weight"), &[5, width], (-0.5, 0.5));
+        }
+        let after = match three_n {
+            true => {
+                file.floats("mm.a.embedding.weight", &[width, 3], (-1.0, 1.0));
+                file.floats("mm.a.hard_emb_norm.weight", &[width], gains);
+                file.floats("mm.a.soft_emb_norm.weight", &[width], gains);
+                width
+            }
+            false => {
+                file.map("a.pre_encode.out", (width, 96), ty);
+                96
+            }
+        };
+        file.plain_map("mm.a.input_projection", (after, 48), TensorType::F32);
+        file.projector()
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_card_computes_what_the_cpu_does() {
+        for (kind, dims, ty) in [
+            ("gemma4a", (64, 4, 300), TensorType::F16),
+            ("gemma4a", (256, 2, 1024), TensorType::Q8_0),
+            ("gemma3na", (64, 2, 128), TensorType::F16),
+            ("gemma3na", (256, 8, 512), TensorType::Q4K),
+        ] {
+            // The first row of a sound that Gemma 3n reads may be in the padding.
+            for masked in [false, true] {
+                if masked && kind == "gemma4a" {
+                    continue;
+                }
+                let encoder = Gemma4Audio::bind(&tiny(kind, dims, ty)).unwrap();
+                same_on_card(
+                    &format!("{kind} {dims:?} in {ty:?}, {masked}"),
+                    &|| tiny(kind, dims, ty),
+                    &encoder.card,
+                    &|projector, count| {
+                        let frames = 4 * count;
+                        let x = Rng(count as u64).floats(frames * BANDS, -2.0, 2.0);
+                        encoder.rows(projector, x, frames, masked)
+                    },
+                );
+            }
+        }
+    }
 
     #[test]
     fn gemma_3n_filters_are_its_extractors() {

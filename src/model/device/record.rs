@@ -25,6 +25,7 @@
 use std::ops::Range;
 
 use super::adapters::Adding;
+use super::conformer::{DeviceConformer, Sines};
 use super::ends::DeviceEnd;
 pub use super::latent::DeviceLatent;
 use super::load::{DeviceMatrix, Loaded, Weights};
@@ -226,9 +227,30 @@ pub struct Limits {
     pub down: Limit,
 }
 
+impl Limits {
+    /// Those of a network alone: for what its first map reads and makes, and for what the
+    /// one that takes it back does.
+    pub fn of_network([network, up]: [Limit; 2], [act, down]: [Limit; 2]) -> Limits {
+        let none = (f32::MIN, f32::MAX);
+        Limits {
+            heads: none,
+            q: none,
+            k: none,
+            v: none,
+            attended: none,
+            out: none,
+            network,
+            up,
+            gate: none,
+            act,
+            down,
+        }
+    }
+}
+
 /// How rows are stored.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stored {
+pub(super) enum Stored {
     Floats,
     /// Tiles of half floats, which a product with many rows reads.
     Tiles,
@@ -283,6 +305,8 @@ pub struct DeviceLayer {
     pub windowed: bool,
     /// What its rows are kept between.
     pub limits: Option<Box<Limits>>,
+    /// What it has besides where it is a block of a Conformer.
+    pub conformer: Option<Box<DeviceConformer>>,
 }
 
 impl DeviceLayer {
@@ -348,6 +372,8 @@ pub struct DeviceModel {
     pub precise: bool,
     /// What the rows of an encoder go through after some of its blocks.
     pub ends: Vec<DeviceEnd>,
+    /// The sines that maps of a Conformer make the rows for its distances of.
+    pub sines: Option<Sines>,
 }
 
 /// Buffers for a batch, in device memory. Rows are padded to whole groups.
@@ -441,6 +467,8 @@ pub struct Scratch {
     pub low: Span,
     /// What the ends of an encoder make, one after the other.
     pub ends: Span,
+    /// The sines of the distances between as many rows as a batch has, as tiles.
+    pub sines: Span,
 }
 
 /// Width of a row of `width` floats with its padding.
@@ -805,6 +833,15 @@ pub(super) struct Parts {
     pub(super) ranges: usize,
     /// Groups of four elements from one range's results to the next one's.
     pub(super) region: usize,
+}
+
+/// Where a norm of the hidden state goes.
+enum Normed {
+    /// There is none.
+    Nowhere,
+    Tiles(Span),
+    /// The hidden state is normalized itself.
+    InPlace,
 }
 
 /// What a matrix is multiplied by.
@@ -1903,7 +1940,7 @@ impl Recorder<'_> {
     }
 
     /// Keeps the numbers of `count` rows of `width` between two limits.
-    fn limit(
+    pub(super) fn limit(
         &mut self,
         (low, high): Limit,
         rows: Span,
@@ -2323,6 +2360,9 @@ impl Recorder<'_> {
             self.add_pending();
             self.predict(w, inputs.clone());
         }
+        if let Some(w) = &layer.conformer {
+            self.first_half(w, &active);
+        }
         // The projections.
         let limits = layer.limits.as_deref();
         let h = scratch.h.floats(0, tiles(kept, d));
@@ -2390,14 +2430,18 @@ impl Recorder<'_> {
         }
         let attended = scratch.attended.floats(0, tiles(count, q_dim));
         let route = Route::Many { whole: shape.whole };
-        self.attend(
-            layer,
-            &None,
-            (q, k, values),
-            attended,
-            (&inputs, &active),
-            route,
-        );
+        let conformer = layer.conformer.as_deref();
+        match conformer.and_then(|w| w.distances.as_ref()) {
+            Some(w) => self.attend_by_distance(layer, w, (q, k, values), attended, count),
+            None => self.attend(
+                layer,
+                &None,
+                (q, k, values),
+                attended,
+                (&inputs, &active),
+                route,
+            ),
+        }
         if count == 0 {
             return;
         }
@@ -2413,6 +2457,9 @@ impl Recorder<'_> {
         if let (Some(w), Some(laurel)) = (&layer.altup, laurel) {
             self.add_pending();
             self.join_laurel(w, (laurel, true), (h, true), active.clone());
+        }
+        if let Some(w) = conformer {
+            self.convolve_gated(w, &active);
         }
         let Some(ffn) = &layer.ffn else {
             return;
@@ -2434,9 +2481,12 @@ impl Recorder<'_> {
         }
         self.network_of_many(layer, ffn, input, active.clone());
         match (&layer.altup, &layer.per_layer) {
-            (Some(w), Some(per_layer)) => self.correct_many(layer, w, per_layer, active),
-            (None, Some(w)) => self.per_layer_many(layer, w, active),
+            (Some(w), Some(per_layer)) => self.correct_many(layer, w, per_layer, active.clone()),
+            (None, Some(w)) => self.per_layer_many(layer, w, active.clone()),
             _ => {}
+        }
+        if let Some(w) = conformer {
+            self.last_norm(w, active);
         }
     }
 
@@ -2674,7 +2724,7 @@ impl Recorder<'_> {
     /// A feed-forward network on `count` rows of tiles. What it puts out
     /// goes to the hidden state's update, in ranges for what adds it, or as
     /// tiles to `to`. Its gates are sparse when `sparsity` is not zero.
-    fn dense_many(
+    pub(super) fn dense_many(
         &mut self,
         w: &DeviceDense,
         (activation, sparsity, limits): (Activation, f32, Option<&Limits>),
@@ -2721,7 +2771,7 @@ impl Recorder<'_> {
     /// The product of the last matrix of a half of a block with many rows, into
     /// the hidden state's update. `limits` are for what it reads and for what
     /// it makes. That is not split into parts then, whose sum they are for.
-    fn last_of_many(
+    pub(super) fn last_of_many(
         &mut self,
         matrix: &DeviceMatrix,
         x: Span,
@@ -2757,7 +2807,15 @@ impl Recorder<'_> {
             None => None,
         };
         let norm = norm.map_or((None, None, false), |norm| (norm.gain, norm.bias, true));
-        self.combine(pending, norm, rows, Some(out));
+        self.combine(pending, norm, rows, Normed::Tiles(out));
+    }
+
+    /// Normalizes rows of the hidden state where they are. What they still have to be added
+    /// joins them first.
+    pub(super) fn normalize_in_place(&mut self, norm: &DeviceNorm, rows: Range<usize>) {
+        let pending = self.pending.take();
+        let norm = (norm.gain, norm.bias, true);
+        self.combine(pending, norm, rows, Normed::InPlace);
     }
 
     /// Clears rows before something else than a product with matrix units writes them, if
@@ -2774,32 +2832,38 @@ impl Recorder<'_> {
     pub(super) fn add_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             let rows = pending.rows.clone();
-            self.combine(Some(pending), (None, None, false), rows, None);
+            self.combine(Some(pending), (None, None, false), rows, Normed::Nowhere);
         }
     }
 
-    /// Adds an update to rows of the hidden state, and normalizes them into
-    /// `out` as tiles. The norm is its gains, its bias, and whether there is
-    /// one.
+    /// Adds an update to rows of the hidden state, and normalizes them to where `out`
+    /// says. The norm is its gains, its bias, and whether there is one.
     fn combine(
         &mut self,
         pending: Option<Pending>,
         (gain, bias, norm): (Option<Loaded>, Option<Loaded>, bool),
         rows: Range<usize>,
-        out: Option<Span>,
+        out: Normed,
     ) {
         let (model, config) = (self.model, &self.model.config);
         let d = padded(config.n_embd);
         let count = rows.len();
         let x = self.scratch.x.floats(rows.start * d, count * d);
         let span = |loaded: Option<Loaded>| loaded.map_or(x, |loaded| model.weights.span(loaded));
-        if let Some(out) = out {
+        let tiled = matches!(out, Normed::Tiles(_));
+        if let Normed::Tiles(out) = out {
             self.clear_rest(out, config.n_embd);
         }
+        let out = match out {
+            Normed::Nowhere => None,
+            Normed::Tiles(out) => Some(out),
+            Normed::InPlace => Some(x),
+        };
         let mut parts = 0;
         let mut set = |on: bool, part: u32| parts |= if on { part } else { 0 };
         set(pending.is_some(), 1);
-        set(out.is_some(), 4 | 128);
+        set(out.is_some(), 4);
+        set(tiled, 128);
         set(out.is_some() && norm && config.layer_norm, 8);
         set(bias.is_some(), 16);
         set(gain.is_some(), 32);

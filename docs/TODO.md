@@ -83,9 +83,12 @@ The leads in speed, memory and size have to hold. These come first:
       M-RoPE and Engram.
 - [x] The model that reads images and sounds on a Vulkan GPU.
 - [x] The encoders there too: the blocks of every one that is a plain transformer, and the large products of the others.
-- [ ] The rest of those others on GPUs: the Conformers of most encoders of sounds, SAM's attention with relative
-      positions (DeepSeek-OCR), Gemma 3n's MobileNetV5, Mage-VL's two angles, LFM3's gated convolutions and the
-      Q-Formers of Granite. Synthesizers. Everything on Apple's GPUs.
+- [x] The Conformers of most encoders of sounds there: LFM2-Audio's, D1-Omni's, Parakeet, Granite Speech's,
+      Gemma 3n's and 4's and Cohere Transcribe's.
+- [ ] The rest of those others on GPUs: SAM's attention with relative positions (DeepSeek-OCR), Gemma 3n's MobileNetV5,
+      Mage-VL's two angles, LFM3's gated convolutions, the Q-Formers of Granite, and the encoders of sounds of Muse
+      Spark, VibeVoice and Voxtral Realtime. Synthesizers. Everything on Apple's GPUs.
+- [ ] What comes before the blocks of a Conformer there as well: the spectrogram and the first convolutions.
 - [x] What follows the blocks of most encoders in the same program as those: the last norm and the projector.
 - [ ] What comes before them there too: the patches and the positions. Several tiles of an image at once. The ends
       with parts of their own: a norm after the projector, averages of four squares, gates.

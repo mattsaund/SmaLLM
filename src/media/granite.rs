@@ -15,15 +15,20 @@
 //! each window of 15 rows attend to each other and then to the window, and
 //! a map makes each the model's width.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::conformers::{Described, OnCard};
 use super::convolve::{Depthwise, Walk};
 use super::vit::{self, Activation, Heads, Sight};
 use super::{Kind, Projector};
 use crate::audio::mel::{MagnitudeMel, SAMPLE_RATE, Scale, hann, mel_filters};
 use crate::error::{Error, Result};
-use crate::model::{Layout, Linear, Media, Norm};
+use crate::model::{
+    self, BlockWeights, BlocksShape, ConformerWeights, ConvolutionWeights, DistanceRows, Distances,
+    HalfWeights, Layout, Linear, Media, Norm, Scaled, Turns,
+};
 
 /// The samples of a frame of the transform, of its window, and between
 /// frames.
@@ -231,6 +236,8 @@ pub(crate) struct GraniteSpeech {
     qformer: Vec<QFormerLayer>,
     window: usize,
     projection: Linear,
+    /// The blocks on a graphics card.
+    card: OnCard,
 }
 
 impl GraniteSpeech {
@@ -352,6 +359,7 @@ impl GraniteSpeech {
             qformer,
             window,
             projection: projector.linear("a.proj_linear", settings.output, width)?,
+            card: OnCard::default(),
         })
     }
 
@@ -403,29 +411,11 @@ impl GraniteSpeech {
         let mut h = vec![0.0f32; n * d];
         vit::multiply(projector, x, 2 * BANDS, &mut [(&self.input, &mut h)]);
         let middle = self.blocks.len() / 2;
-        for (index, block) in self.blocks.iter().enumerate() {
-            self.half(
-                projector,
-                &block.first_norm,
-                &block.first_up,
-                &block.first_down,
-                &mut h,
-            );
-            self.attend(projector, block, &mut h, n);
-            self.convolve(projector, block, &mut h, n);
-            self.half(
-                projector,
-                &block.second_norm,
-                &block.second_up,
-                &block.second_down,
-                &mut h,
-            );
-            let input = h.clone();
-            vit::layer_norm_rows(projector, &input, &block.out_norm, self.eps, &mut h);
-            if index + 1 == middle {
-                self.ctc(projector, &mut h, n);
-            }
+        self.run(projector, &mut h, n, 0..middle);
+        if middle > 0 {
+            self.ctc(projector, &mut h, n);
         }
+        self.run(projector, &mut h, n, middle..self.blocks.len());
         // Windows of rows, zeros after the last, and the queries of each.
         let windows = n.div_ceil(self.window);
         h.resize(windows * self.window * d, 0.0);
@@ -440,6 +430,115 @@ impl GraniteSpeech {
         let mut out = vec![0.0f32; windows * count * self.projection.rows];
         vit::multiply(projector, &queries, d, &mut [(&self.projection, &mut out)]);
         out
+    }
+
+    /// Runs some of the blocks over the `n` rows, on a graphics card where one does.
+    fn run(&self, projector: &Projector, h: &mut [f32], n: usize, blocks: Range<usize>) {
+        let sees = |row: usize| {
+            let start = row / self.context * self.context;
+            start..(start + self.context).min(n)
+        };
+        let described = || Some(self.described());
+        if blocks.is_empty()
+            || self
+                .card
+                .run(projector, h, blocks.clone(), &sees, &described)
+        {
+            return;
+        }
+        for block in &self.blocks[blocks] {
+            self.half(
+                projector,
+                &block.first_norm,
+                &block.first_up,
+                &block.first_down,
+                h,
+            );
+            self.attend(projector, block, h, n);
+            self.convolve(projector, block, h, n);
+            self.half(
+                projector,
+                &block.second_norm,
+                &block.second_up,
+                &block.second_down,
+                h,
+            );
+            let input = h.to_vec();
+            vit::layer_norm_rows(projector, &input, &block.out_norm, self.eps, h);
+        }
+    }
+
+    /// The blocks as a graphics card takes them.
+    fn described(&self) -> Described<'_> {
+        let (width, head_dim) = (self.width, self.width / self.heads);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let (even, none) = (vec![scale; width], vec![0.0; width]);
+        let blocks = self.blocks.iter().map(|block| {
+            let (taps, bias) = block.depthwise.scaled(&block.scale, &block.shift);
+            BlockWeights {
+                norms: [Some(&block.attention_norm), Some(&block.second_norm)],
+                q: &block.q,
+                k: &block.k,
+                v: &block.v,
+                out: &block.out,
+                qk_gains: [None, None],
+                up: &block.second_up,
+                gate: None,
+                down: &block.second_down,
+                after: [None, Some(Scaled::Times(0.5))],
+                limits: None,
+                conformer: Some(ConformerWeights {
+                    first: HalfWeights {
+                        norm: &block.first_norm,
+                        gate: None,
+                        up: &block.first_up,
+                        down: &block.first_down,
+                        after: Some(Scaled::Times(0.5)),
+                        limits: None,
+                    },
+                    distances: Some(Distances {
+                        meets: [even.clone(), none.clone(), even.clone(), none.clone()],
+                        rows: DistanceRows::Given {
+                            rows: Cow::Borrowed(&block.distances),
+                            width: head_dim,
+                            zero: self.max_pos,
+                        },
+                        cap: None,
+                    }),
+                    convolution: ConvolutionWeights {
+                        norm: &block.conv_norm,
+                        gated: &block.pw1,
+                        taps,
+                        before: block.depthwise.across() / 2,
+                        bias: Some(bias),
+                        normed: None,
+                        out: &block.pw2,
+                        after: None,
+                        limits: None,
+                    },
+                    last: Some(&block.out_norm),
+                }),
+            }
+        });
+        Described {
+            shape: BlocksShape {
+                width,
+                heads: self.heads,
+                kv_heads: self.heads,
+                head_dim,
+                layer_norm: true,
+                eps: self.eps,
+                value_norm: false,
+                score_scale: scale,
+                alibi: 0.0,
+                norms_stay: false,
+                activation: model::Activation::Silu,
+                sines: None,
+            },
+            turns: Turns::None,
+            blocks: blocks.collect(),
+            ends: Vec::new(),
+        }
     }
 
     /// Half a SiLU network, added to the rows.
@@ -562,4 +661,93 @@ impl GraniteSpeech {
 pub(crate) fn rows_for(samples: usize, window: usize, count: usize) -> usize {
     let rows = (samples / HOP).div_ceil(2);
     rows.div_ceil(window.max(1)) * count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::conformers::tests::{Writer, same_on_card};
+    use crate::tensor::TensorType;
+    use crate::testing::Rng;
+
+    /// A tiny encoder with random weights of three blocks, which attend to 50 rows at once.
+    /// `dims` has the width of its rows, its heads and the width of its networks.
+    fn tiny((width, heads, n_ff): (usize, usize, usize), ty: TensorType) -> Projector {
+        let (max_pos, taps, labels) = (64, 15, 40);
+        let mut file = Writer::new(
+            "granite_speech",
+            &[
+                ("embedding_length", width),
+                ("feed_forward_length", n_ff),
+                ("block_count", 3),
+                ("attention.head_count", heads),
+                ("projection_dim", 48),
+                ("chunk_size", 50),
+                ("conv_kernel_size", taps),
+                ("max_pos_emb", max_pos),
+                ("projector.window_size", 15),
+                ("projector.downsample_rate", 5),
+                ("projector.head_count", 4),
+            ],
+        );
+        file.map("a.input_projection", (2 * BANDS, width), TensorType::F32);
+        for block in 0..3 {
+            let name = |part: &str| format!("a.blk.{block}.{part}");
+            for suffix in ["", "_1"] {
+                file.norm(&name(&format!("ffn_norm{suffix}")), width);
+                file.map(&name(&format!("ffn_up{suffix}")), (width, n_ff), ty);
+                file.map(&name(&format!("ffn_down{suffix}")), (n_ff, width), ty);
+            }
+            for map in ["attn_q", "attn_k", "attn_v"] {
+                file.plain_map(&name(map), (width, width), ty);
+            }
+            file.map(&name("attn_out"), (width, width), ty);
+            let distances = [width / heads, 2 * max_pos + 1];
+            file.floats(&name("attn_rel_pos_emb"), &distances, (-0.5, 0.5));
+            file.map(&name("conv_pw1"), (width, 4 * width), ty);
+            file.map(&name("conv_pw2"), (2 * width, width), ty);
+            file.floats(&name("conv_dw.weight"), &[taps, 2 * width], (-0.5, 0.5));
+            file.norm(&name("conv_norm"), 2 * width);
+            for norm in ["ln1", "norm_conv", "ln2"] {
+                file.norm(&name(norm), width);
+            }
+        }
+        file.map("a.enc_ctc_out", (width, labels), ty);
+        file.map("a.enc_ctc_out_mid", (labels, width), TensorType::F32);
+        file.floats("a.proj_query", &[width, 3], (-1.0, 1.0));
+        file.norm("a.proj_norm", width);
+        for part in ["self_attn", "cross_attn"] {
+            for map in ["q", "k", "v", "out"] {
+                let name = format!("a.proj_blk.0.{part}_{map}");
+                file.map(&name, (width, width), TensorType::F32);
+            }
+            file.norm(&format!("a.proj_blk.0.{part}_norm"), width);
+        }
+        file.map("a.proj_blk.0.ffn_up", (width, 96), TensorType::F32);
+        file.map("a.proj_blk.0.ffn_down", (96, width), TensorType::F32);
+        file.norm("a.proj_blk.0.ffn_norm", width);
+        file.map("a.proj_linear", (width, 48), TensorType::F32);
+        file.projector()
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_card_computes_what_the_cpu_does() {
+        for (dims, ty) in [
+            ((64, 4, 300), TensorType::F16),
+            ((256, 8, 1024), TensorType::Q8_0),
+            ((256, 2, 512), TensorType::Q4K),
+        ] {
+            let encoder = GraniteSpeech::bind(&tiny(dims, ty)).unwrap();
+            same_on_card(
+                &format!("{dims:?} in {ty:?}"),
+                &|| tiny(dims, ty),
+                &encoder.card,
+                &|projector, count| {
+                    let x = Rng(count as u64).floats(count * 2 * BANDS, -2.0, 2.0);
+                    encoder.rows(projector, &x, count)
+                },
+            );
+        }
+    }
 }

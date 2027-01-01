@@ -194,12 +194,13 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   cores of an i7-14700K at 116. Twelve models were tried there with real images and
   sounds. CogVLM, DeepSeek V4 and models on Apple's GPUs keep to the CPU for that.
 - **Encoders of images and sounds run on Vulkan GPUs as well**, on graphics cards with
-  matrix units. Their blocks do, with the networks that follow them, and large
-  products of those that are no plain transformer. Every number is added up in whole
+  matrix units. Their blocks do, with the networks that follow them. That goes for
+  transformers and for Conformers, which most models hear with. Of encoders that are
+  built in other ways only the large products do. Every number is added up in whole
   floats, so the rows are as exact as the CPU's. They run where the model does if
-  there is room. `--mmproj-device` names
-  another card for them, and `--no-mmproj-offload` keeps them on the CPU. In the C API
-  that is `smallm_model_load_encoders_on`, and `device` in the Python binding.
+  there is room. `--mmproj-device` names another card for them, and
+  `--no-mmproj-offload` keeps them on the CPU. In the C API that is
+  `smallm_model_load_encoders_on`, and `device` in the Python binding.
 - **Prompts are read faster on NVIDIA's cards.** Attention over many rows takes half
   the time there, since the numbers that it reads at once come from different banks of
   the card's shared memory. Llama 3.2 1B gets 28,100 tokens/s on an RTX 4070 in place

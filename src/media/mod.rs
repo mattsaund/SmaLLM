@@ -58,6 +58,7 @@
 //! | `gemma4a.rs`   | Gemma 4's and Gemma 3n's encoders of sounds.         |
 //! | `granite.rs`   | Granite Speech's Conformer and Q-Former.             |
 //! | `conformer.rs` | NVIDIA's FastConformer: LFM2-Audio's and Parakeet.   |
+//! | `conformers.rs` | The blocks of Conformers on a graphics card.        |
 //! | `lfm3a.rs`     | LFM3's encoder of sounds, like LFM2's layers.        |
 //! | `cohereasr.rs` | Cohere Transcribe's encoder, and how it transcribes. |
 //! | `dots3a.rs`    | dots3-note's encoder of sounds, convolutions and a ViT. |
@@ -74,6 +75,7 @@ mod cogvlm;
 mod cohere;
 mod cohereasr;
 mod conformer;
+mod conformers;
 mod convolve;
 mod deepseekocr;
 mod deepseekv4;
