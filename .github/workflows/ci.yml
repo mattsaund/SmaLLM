@@ -535,11 +535,11 @@ jobs:
         with:
           api-level: 34
           arch: x86_64
-          # Without the one test that reads the shaders' sources, which stay
+          # Without the two tests that read the shaders' files, which stay
           # behind in the checkout.
           script: |
             adb push built /data/local/tmp/
-            adb shell "cd /data/local/tmp/built && chmod 755 tests smallm && ./tests --test-threads 4 --skip shaders_are_those_of_the_sources"
+            adb shell "cd /data/local/tmp/built && chmod 755 tests smallm && ./tests --test-threads 4 --skip shaders_are_those_of_the_sources --skip every_calculation_is_marked_once"
             adb shell "cd /data/local/tmp/built && ./smallm run stories260K.gguf 'Once upon a time' -n 24 --temp 0"
             adb shell "cd /data/local/tmp/built && ./smallm bench stories260K.gguf -p 64 -n 32 -r 1"
 

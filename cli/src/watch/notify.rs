@@ -104,7 +104,8 @@ mod sys {
             let len = watcher.recv(&mut message).unwrap();
             assert_eq!(&message[..len], b"WATCHDOG=1\nX_COUNT=2");
             // It has stopped to read, and the program goes on.
-            for _ in 0..10_000 {
+            let sent = 10_000;
+            for _ in 0..sent {
                 notifier.send("X_COUNT=3");
             }
             // It is started anew. After so many messages, Haiku brings the new one only
@@ -120,8 +121,8 @@ mod sys {
             watcher
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            // illumos may bring it messages that waited for the old one. The new ones
-            // follow.
+            // illumos may bring it messages that waited for the old one, up to as many as
+            // were sent. The new ones follow.
             let mut others = 0;
             loop {
                 notifier.send("X_COUNT=5");
@@ -131,7 +132,8 @@ mod sys {
                 }
                 others += 1;
                 let text = message[..len].escape_ascii();
-                assert!(others < 5 && cfg!(not(target_os = "linux")), "{text}");
+                let may_wait = cfg!(not(target_os = "linux"));
+                assert!(may_wait && others <= sent, "{others}: {text}");
             }
             let _ = std::fs::remove_file(&path);
         }
