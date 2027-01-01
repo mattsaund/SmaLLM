@@ -1028,6 +1028,21 @@ fn split_power(x: f32) -> (f32, f32) {
     (r, f32::from_bits(biased << 23))
 }
 
+/// Where the power that divides a number in [`Kernels::silu_mul`] and
+/// [`Kernels::gelu_mul`] is beyond that of this, the result is zero. It would be
+/// below 1e-28, and near 1e-37 from 88 on. That is not denormal yet, but its
+/// product with a weight is, and so is a sum that begins with such products. A
+/// slow core of an i7-14700K takes 80 to 500 times as long for those, and a fast
+/// one 25 to 50 times. The networks of SigLIP's encoders are full of them.
+pub(super) const GATE_END: f32 = 70.0;
+
+/// `x / (1 + exp(y))`, which both of them are.
+#[inline(always)]
+fn over_power(x: f32, y: f32) -> f32 {
+    let value = x / (1.0 + exp_approx(y));
+    if y > GATE_END { 0.0 } else { value }
+}
+
 /// See [`Kernels::silu_mul`]. `silu(x) = x / (1 + exp(-x))`.
 #[inline(always)]
 pub(super) unsafe fn silu_mul_impl(gate: *mut f32, up: *const f32, n: usize) {
@@ -1040,7 +1055,7 @@ pub(super) unsafe fn silu_mul_impl(gate: *mut f32, up: *const f32, n: usize) {
         )
     };
     for (g, u) in gate.iter_mut().zip(up) {
-        *g = *g / (1.0 + exp_approx(-*g)) * u;
+        *g = over_power(*g, -*g) * u;
     }
 }
 
@@ -1060,7 +1075,7 @@ pub(super) unsafe fn gelu_mul_impl(gate: *mut f32, up: *const f32, n: usize) {
     for (g, u) in gate.iter_mut().zip(up) {
         let x = *g;
         let z = SQRT_2_OVER_PI * x * (1.0 + CUBIC * x * x);
-        *g = x / (1.0 + exp_approx(-2.0 * z)) * u;
+        *g = over_power(x, -2.0 * z) * u;
     }
 }
 

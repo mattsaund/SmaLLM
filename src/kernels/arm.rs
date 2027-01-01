@@ -905,6 +905,7 @@ unsafe fn silu_mul(gate: *mut f32, up: *const f32, n: usize) {
         while i + 4 <= n {
             let x = vld1q_f32(gate.add(i));
             let silu = vdivq_f32(x, vaddq_f32(one, exp4(vnegq_f32(x))));
+            let silu = none_where(silu, vcltq_f32(x, vdupq_n_f32(-scalar::GATE_END)));
             vst1q_f32(gate.add(i), vmulq_f32(silu, vld1q_f32(up.add(i))));
             i += 4;
         }
@@ -926,6 +927,8 @@ unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
             let inner = vfmaq_f32(one, vmulq_n_f32(x, CUBIC), x);
             let minus_two_z = vmulq_f32(vmulq_n_f32(x, -2.0 * SQRT_2_OVER_PI), inner);
             let gelu = vdivq_f32(x, vaddq_f32(one, exp4(minus_two_z)));
+            let far = vcgtq_f32(minus_two_z, vdupq_n_f32(scalar::GATE_END));
+            let gelu = none_where(gelu, far);
             vst1q_f32(gate.add(i), vmulq_f32(gelu, vld1q_f32(up.add(i))));
             i += 4;
         }

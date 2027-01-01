@@ -1019,9 +1019,11 @@ unsafe fn silu_mul(gate: *mut f32, up: *const f32, n: usize) {
             "vsetvli {t}, {n}, e32, m4, ta, ma",
             "vle32.v v24, ({gate})",
             "vfneg.v v8, v24",
+            "vmfgt.vf v0, v8, {end}",
             exp!(),
             "vfadd.vf v8, v8, {one}",
             "vfdiv.vv v24, v24, v8",
+            "vfmerge.vfm v24, v24, {zero}, v0",
             "vle32.v v28, ({up})",
             "vfmul.vv v24, v24, v28",
             "vse32.v v24, ({gate})",
@@ -1032,6 +1034,7 @@ unsafe fn silu_mul(gate: *mut f32, up: *const f32, n: usize) {
             "bnez {n}, 2b",
         ],
             gate = inout(reg) gate => _, up = inout(reg) up => _, n = inout(reg) n => _,
+            end = in(freg) scalar::GATE_END, zero = in(freg) 0.0f32,
             t = out(reg) _, s = out(reg) _,
         );
     }
@@ -1053,9 +1056,11 @@ unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
             "vfadd.vf v8, v8, {one}",
             "vfmul.vv v8, v8, v24",
             "vfmul.vf v8, v8, {slope}",
+            "vmfgt.vf v0, v8, {end}",
             exp!(),
             "vfadd.vf v8, v8, {one}",
             "vfdiv.vv v24, v24, v8",
+            "vfmerge.vfm v24, v24, {zero}, v0",
             "vle32.v v28, ({up})",
             "vfmul.vv v24, v24, v28",
             "vse32.v v24, ({gate})",
@@ -1068,6 +1073,7 @@ unsafe fn gelu_mul(gate: *mut f32, up: *const f32, n: usize) {
             gate = inout(reg) gate => _, up = inout(reg) up => _, n = inout(reg) n => _,
             // -2 sqrt(2 / pi).
             cubic = in(freg) 0.044_715f32, slope = in(freg) -2.0f32 * 0.797_884_6,
+            end = in(freg) scalar::GATE_END, zero = in(freg) 0.0f32,
             t = out(reg) _, s = out(reg) _,
         );
     }

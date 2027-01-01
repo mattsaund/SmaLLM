@@ -514,6 +514,17 @@ fn gates_match_the_definition() {
                 assert_close(gelu[i], expected_gelu, 1.0, kernels.name);
             }
         }
+        // Far out a gate is open or shut. Nothing comes through that is so small
+        // that its product with a weight is denormal.
+        let far: Vec<f32> = (-4000..=4000).map(|i| i as f32 * 0.05).collect();
+        let ones = vec![1.0; far.len()];
+        for gate in [Kernels::silu_mul, Kernels::gelu_mul] {
+            let mut x = far.clone();
+            gate(kernels, &mut x, &ones);
+            let slow = x.iter().find(|x| **x != 0.0 && x.abs() < 1e-33);
+            assert_eq!(slow, None, "{}", kernels.name);
+            assert_eq!((x[0], x[8000]), (0.0, 200.0), "{}", kernels.name);
+        }
     }
 }
 

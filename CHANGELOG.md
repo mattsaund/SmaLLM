@@ -57,6 +57,10 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   a photo for LFM2-VL 450M in 1.9 in place of 2.8. The weights of a file in Q8_0 stay
   in bytes there, and what they are multiplied with gets 16 bits in place of floats.
   That loses far less than the 8 bits of the weights do.
+- **Encoders with GELU networks take less time on x86**, such as the many that have SigLIP's
+  blocks. LFM2-VL 450M, Janus Pro and PaddleOCR-VL need about a third less for a photo.
+  What such a network shuts out came to numbers near 1e-38, and those processors take up
+  to 500 times as long to multiply them. It comes to zero now.
 - **Several requests at once are answered faster**, most of all with small formats. A
   row of weights is unpacked once for four of them now in every format, on ARM and x86,
   where only the common ones had that. Four clients of Qwen3 0.6B on a Raspberry Pi 5
