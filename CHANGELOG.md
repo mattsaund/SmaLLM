@@ -336,6 +336,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   the 4-bit cache, that gave another answer to the same question now and then, in bad
   times to every second one. Calculations are marked now as having to be done as
   written, so both versions compute the same.
+- **Nor does what was left in a card's memory.** Products on graphics cards read whole
+  groups of 32 numbers. Where the width of a network or of a row ends within one, as the
+  4,304 of several encoders of images does, the rest was whatever had been there before,
+  which could be no number. So far this has only shown in tests with small random
+  models. The tests on a card now fill its memory with such values before every step.
 - **Guesses come back after a slow first token.** On a graphics card it waits for shaders,
   for seconds where the driver has not compiled them before. What a guess adds was taken to
   be a part of that time. So none seemed worth it for as long as the program ran.

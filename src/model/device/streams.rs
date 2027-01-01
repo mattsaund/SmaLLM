@@ -248,6 +248,7 @@ impl Recorder<'_> {
         let down = model.weights.matrix(w.laurel_down);
         let rank = padded(down.rows);
         let low = scratch.low.floats(0, count * rank);
+        self.clear_rest(low, down.rows);
         self.multiply(down, Input::Plain(h), Output::Write(low), count, rank);
         let up = model.weights.matrix(w.laurel_up);
         let laurel = scratch.laurel.floats(0, count * d);

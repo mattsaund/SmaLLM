@@ -961,12 +961,12 @@ impl Vulkan {
                     copied = true;
                     self.copy(commands, from, to);
                 }
-                Step::Clear(span) => {
+                Step::Fill(span, byte) => {
                     copied = true;
-                    let buffer = self.memory.buffer(span);
+                    let (buffer, word) = (self.memory.buffer(span), u32::from_ne_bytes([*byte; 4]));
                     // SAFETY: see above.
                     unsafe {
-                        (self.f.fill_buffer)(commands, buffer, span.offset, span.bytes, 0);
+                        (self.f.fill_buffer)(commands, buffer, span.offset, span.bytes, word);
                     }
                 }
                 Step::CopyOut { from, to } => {
@@ -1230,7 +1230,20 @@ impl Backend for Vulkan {
     }
 
     fn allocate(&mut self, bytes: u64, place: Place) -> Result<Span> {
-        self.memory.allocate(&self.f, bytes, place)
+        let span = self.memory.allocate(&self.f, bytes, place)?;
+        // New memory may hold anything, although many drivers clear it. In tests it has no
+        // numbers.
+        #[cfg(test)]
+        match self.memory.mapped(&span) {
+            // SAFETY: the memory is mapped, and nobody else knows it yet.
+            Some(at) => unsafe { ptr::write_bytes(at, 0xFF, bytes as usize) },
+            None => {
+                let mut program = Program::new();
+                program.spoil(span);
+                self.run(&program)?;
+            }
+        }
+        Ok(span)
     }
 
     fn free(&mut self, span: Span) {

@@ -188,8 +188,8 @@ pub enum Step {
         from: Span,
         to: Span,
     },
-    /// Fills memory with zeros.
-    Clear(Span),
+    /// Fills memory with a byte.
+    Fill(Span, u8),
     /// Copies what earlier dispatches wrote to memory that the CPU reads.
     /// Later ones do not wait for it.
     CopyOut {
@@ -228,7 +228,15 @@ impl Program {
     /// Fills memory with zeros.
     pub fn clear(&mut self, span: Span) {
         self.depend(&[], &[span]);
-        self.steps.push(Step::Clear(span));
+        self.steps.push(Step::Fill(span, 0));
+    }
+
+    /// Fills memory with what is no number, neither as floats nor as half floats. What
+    /// reads it before another step has written to it shows in the results then.
+    #[cfg(test)]
+    pub fn spoil(&mut self, span: Span) {
+        self.depend(&[], &[span]);
+        self.steps.push(Step::Fill(span, 0xFF));
     }
 
     /// Copies a result for the CPU. No later step may write `from`.

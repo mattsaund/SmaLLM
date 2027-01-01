@@ -1010,6 +1010,10 @@ What a board with vectors of version 1.0 has to answer first:
   `SMALLM_TEST_GPU=0 cargo test --release --lib model::device -- --ignored`.
   The test of a model split between two takes one twice, or the second of two
   numbers (`SMALLM_TEST_GPU=0,1`).
+- In tests, what a step works in and all new memory of a device is filled with what is no
+  number (`Program::spoil`). A shader that reads what nobody has written shows then, and
+  does not depend on what was there. Products read whole groups of 32 numbers, so whatever
+  writes their input fills its rows up (`clear_rest` in `src/model/device/record.rs`).
 - `scan_speed` and `matmul_speed` in `src/gpu/vulkan/tests.rs` time the scans
   of recurrent blocks and the products of tiles, in shapes that variables set
   (`KERNEL=delta`, `HEADS`, `CHUNK`, `FORMAT`, `TILE`, `ACROSS` and others).

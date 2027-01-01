@@ -180,6 +180,7 @@ pub fn model_lacks(config: &Config, weights: &Weights) -> Option<&'static str> {
         draft: _,
     } = extras;
     first(&[
+        (config.n_embd % 4 != 0, "rows of this width"),
         (draft.is_some(), "draft models"),
         (output.rows < *n_vocab, "scores of some tokens"),
         (inner_eps.is_some(), "its norms inside of attention"),

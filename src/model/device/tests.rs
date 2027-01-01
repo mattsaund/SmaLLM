@@ -624,6 +624,84 @@ fn a_few_rows_are_those_of_single_tokens() {
     }
 }
 
+/// Rows need not be whole groups of 32 wide. Products read whole groups all the same, and
+/// what nobody has written is no number in tests.
+#[test]
+#[ignore = "needs a GPU"]
+fn rows_may_end_within_a_group() {
+    let Some(info) = device() else { return };
+    let mut models = Vec::new();
+    for arch in [
+        "llama",
+        "gemma2",
+        "phi2",
+        "gptneox",
+        "gpt2",
+        "olmo2",
+        "qwen2moe",
+        "mamba",
+        "lfm2",
+        "falcon-h1",
+        "gpt-oss",
+    ] {
+        // The width of a row, of a head, and of the network.
+        for (n_embd, head, n_ff) in [
+            (64, 16, 304),
+            (64, 16, 310),
+            (64, 16, 144),
+            (64, 12, 64),
+            (80, 20, 64),
+            (72, 18, 300),
+            (300, 76, 1200),
+        ] {
+            let mut tiny = TinyModel::new(arch, TensorType::F16);
+            (tiny.n_embd, tiny.key_length, tiny.n_ff) = (n_embd, head, n_ff);
+            models.push((format!("{arch} {n_embd}, {head}, {n_ff}"), tiny));
+        }
+    }
+    // The queries of latent attention, compressed to such a width.
+    let mut tiny = latent(TensorType::F16);
+    tiny.q_rank = 48;
+    models.push(("deepseek2".to_string(), tiny));
+
+    let mut bad = Vec::new();
+    for (name, tiny) in models {
+        let Ok(model) = Model::from_bytes(tiny.build()) else {
+            println!("{name}: no such model");
+            continue;
+        };
+        let model = Arc::new(model);
+        let config = SessionConfig {
+            n_ctx: 2048,
+            batch: 64,
+            device: DeviceChoice::Devices(vec![info.clone()]),
+            ..Default::default()
+        };
+        if let Err(error) = Session::new(Arc::clone(&model), config) {
+            println!("{name}: {error}");
+            continue;
+        }
+        let tokens = random_tokens(&model, 110);
+        let mut cpu = session(&model, 64, None);
+        let mut card = session(&model, 64, Some(info.clone()));
+        // Many rows, a few, and one alone, each behind others.
+        let mut errors = Vec::new();
+        let mut rest = &tokens[..];
+        for count in [40, 1, 5, 1, 63] {
+            let (now, later) = rest.split_at(count);
+            rest = later;
+            cpu.eval(now).unwrap();
+            card.eval(now).unwrap();
+            errors.push(difference(cpu.logits(), card.logits()));
+        }
+        println!("{name}: {errors:.5?}");
+        if errors.iter().any(|error| *error > 0.05) {
+            bad.push(name);
+        }
+    }
+    assert!(bad.is_empty(), "differ: {bad:?}");
+}
+
 /// Says that `top`, logits of which only the most likely tokens' were
 /// wanted, has those of `all` for them, and negative infinity for the rest,
 /// none of which is more likely.

@@ -17,6 +17,10 @@
 // registers. The weights are made 16 times smaller on the way, so that the sums
 // do not overflow, and results are stored as they are.
 //
+// What reads the results takes whole groups of 32. Where the rows end within one, it is
+// filled up with what the last row has. The weights there are zeros, but zeros times what
+// was left in memory might be no numbers.
+//
 // Shared memory is what limits how many workgroups run at once, so results go
 // straight to where they belong. Each subgroup sums a part of them, with
 // matrices of 16 by 16.
@@ -255,7 +259,7 @@ void main() {
         [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
             uint row = row0 + part_row + 16 * i;
             uint vector = vector0 + part_vector + 16 * j;
-            if (row < rows && vector < vectors) {
+            if (row < (rows + 31) / 32 * 32 && vector < vectors) {
                 uint at = gl_WorkGroupID.z * region + vector / 16 * 4 * y_width + row / 16 * 64;
                 uint part = PART_VECTORS * i + j;
                 if (PRECISE) {

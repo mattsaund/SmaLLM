@@ -549,8 +549,12 @@ impl Units {
             ((down, across / subgroups / 16), subgroups)
         };
         let across = subgroups * 16 * part_vectors;
+        debug_assert!(
+            stride >= padded(matrix.rows),
+            "room for whole groups of rows"
+        );
         let groups = matrix.cols.div_ceil(32);
-        let down = matrix.rows.div_ceil(16 * part_rows);
+        let down = padded(matrix.rows).div_ceil(16 * part_rows);
         let over = count.div_ceil(across);
         let mut ranges = 1;
         while 2 * ranges <= most && down * over * ranges < self.at_once && groups >= 16 * ranges {
@@ -1540,6 +1544,7 @@ impl Recorder<'_> {
         let spec = &layer.spec;
         let w = layer.attention();
         let (q_dim, kv_dim) = (padded(spec.q_dim()), padded(spec.kv_dim()));
+        self.clear_rest(attended, model.weights.matrix(w.out).cols);
         let fused = matches!(route, Route::Fused { .. });
         let tiled = matches!(route, Route::Many { .. } | Route::Few { tiled: true });
         let many = matches!(route, Route::Many { .. });
@@ -1752,6 +1757,9 @@ impl Recorder<'_> {
             scratch.gate.floats(0, count * n_ff),
             scratch.up.floats(0, count * n_ff),
         );
+        for rows in [Some(gate), w.gate.map(|_| up)].into_iter().flatten() {
+            self.clear_rest(rows, model.weights.matrix(w.up).rows);
+        }
         self.hold();
         let up = match w.gate {
             Some(wg) => {
@@ -2005,6 +2013,7 @@ impl Recorder<'_> {
         let d = padded(config.n_embd);
         let x = self.scratch.x.floats(rows.start * d, rows.len() * d);
         let out = out.floats(0, rows.len() * stride);
+        self.clear_rest(out, config.n_embd);
         let weights = &model.weights;
         let (gain, bias) = (
             norm.gain.map(|gain| weights.span(gain)),
@@ -2751,6 +2760,16 @@ impl Recorder<'_> {
         self.combine(pending, norm, rows, Some(out));
     }
 
+    /// Clears rows before something else than a product with matrix units writes them, if
+    /// a product reads them then and `width` is not whole groups of 32. Products read whole
+    /// groups. The weights past the end are zeros, but zeros times what was left in memory
+    /// may be no numbers. Nearly all models have whole groups.
+    pub(super) fn clear_rest(&mut self, rows: Span, width: usize) {
+        if width % 32 != 0 {
+            self.program.clear(rows);
+        }
+    }
+
     /// Adds what is pending to the hidden state.
     pub(super) fn add_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
@@ -2774,6 +2793,9 @@ impl Recorder<'_> {
         let count = rows.len();
         let x = self.scratch.x.floats(rows.start * d, count * d);
         let span = |loaded: Option<Loaded>| loaded.map_or(x, |loaded| model.weights.span(loaded));
+        if let Some(out) = out {
+            self.clear_rest(out, config.n_embd);
+        }
         let mut parts = 0;
         let mut set = |on: bool, part: u32| parts |= if on { part } else { 0 };
         set(pending.is_some(), 1);
@@ -3092,6 +3114,9 @@ impl Recorder<'_> {
             scratch.gate.floats(0, pairs * n_ff),
             scratch.up.floats(0, pairs * n_ff),
         );
+        for rows in [Some(gate), w.gate.map(|_| up)].into_iter().flatten() {
+            self.clear_rest(rows, w.up.rows);
+        }
         // Llama 4's weights multiply what the experts read.
         let weigh = routing.weigh_inputs.then_some(weights);
         let bias = |which: usize| w.biases.map(|biases| biases[which]);

@@ -314,6 +314,15 @@ impl Buffers {
             }
         }
         (self.written, self.copied) = ([written, gained], copied && !embeds);
+        // Products read whole groups of 32. What fills the rows of the hidden state up is
+        // zero from here on, since nobody writes there.
+        if config.n_embd % 32 != 0 {
+            let mut program = Program::new();
+            for rows in [written, gained, scratch.x, scratch.gained] {
+                program.clear(rows);
+            }
+            device.run(&program)?;
+        }
 
         // What the CPU reads: what the output makes, or the hidden state itself
         // where other layers follow elsewhere.
@@ -1261,6 +1270,9 @@ impl Runner {
             single: false,
             whole: false,
         };
+        // In tests, a step that reads what no step before it has written gives no numbers.
+        #[cfg(test)]
+        recorder.program.spoil(self.buffers.blocks[0]);
         if (self.buffers.copied || shape.given) && shape.layers && !shape.goes_on {
             let [x, gained] = self.buffers.written;
             let floats = shape.rows * padded(self.model.config.n_embd);

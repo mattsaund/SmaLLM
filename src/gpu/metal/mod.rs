@@ -84,7 +84,7 @@ enum Encoded {
         from: Span,
         to: Span,
     },
-    Clear(Span),
+    Fill(Span, u8),
 }
 
 /// A program.
@@ -489,7 +489,7 @@ impl Metal {
                         encoder,
                         c"memoryBarrierWithScope:" (objc::SCOPE_BUFFERS => usize)
                     ),
-                    Encoded::Copy { .. } | Encoded::Clear(_) => {
+                    Encoded::Copy { .. } | Encoded::Fill(..) => {
                         if !encoder.is_null() {
                             msg!(runtime, encoder, c"endEncoding");
                             encoder = NIL;
@@ -505,7 +505,7 @@ impl Metal {
         })
     }
 
-    /// Encodes a copy, or a clearing of memory.
+    /// Encodes a copy, or a fill of memory.
     ///
     /// # Safety
     ///
@@ -524,7 +524,7 @@ impl Metal {
                          self.block(to).buffer => Id, to.offset as usize => usize,
                          from.bytes as usize => usize)
                 ),
-                Encoded::Clear(span) => {
+                Encoded::Fill(span, byte) => {
                     let range = objc::Range {
                         start: span.offset as usize,
                         len: span.bytes as usize,
@@ -533,7 +533,7 @@ impl Metal {
                         runtime,
                         encoder,
                         c"fillBuffer:range:value:"
-                            (self.block(span).buffer => Id, range => objc::Range, 0 => u8)
+                            (self.block(span).buffer => Id, range => objc::Range, *byte => u8)
                     );
                 }
                 _ => {}
@@ -751,7 +751,7 @@ impl Backend for Metal {
                     from: *from,
                     to: *to,
                 },
-                Step::Clear(span) => Encoded::Clear(*span),
+                Step::Fill(span, byte) => Encoded::Fill(*span, *byte),
             });
         }
         let commands = Commands { steps, took: 0.0 };

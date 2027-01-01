@@ -151,6 +151,7 @@ impl Recorder<'_> {
                 let compressed = self.projections(1, source, rows, width);
                 self.project(map, source, compressed, rows, width);
                 let normalized = self.projections(2, source, count, width);
+                self.clear_rest(normalized, rank);
                 let mut step = Step::new(mode::NORM, count, (compressed, normalized));
                 step.flags = tiles | if tiles != 0 { 2 } else { 0 };
                 step.x_first = skip;

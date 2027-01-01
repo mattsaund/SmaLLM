@@ -7,6 +7,10 @@
 // Inputs and results are tiles (`tiles.metal`), and what is computed is the
 // product of the transposed matrices, which is how they lie in memory.
 //
+// What reads the results takes whole groups of 32. Where the rows end within one, it is
+// filled up with what the last row has. The weights there are zeros, but zeros times what
+// was left in memory might be no numbers.
+//
 // For a mixture of experts, the matrix holds the same projection of every
 // expert, and the vectors are sorted by expert, each expert's padded to whole
 // tiles of `ACROSS`. A table says which expert each tile of vectors is for,
@@ -110,7 +114,7 @@ kernel void run(constant Push& p [[buffer(0)]],
     threadgroup float* out = (threadgroup float*)left + 64 * simd;
     for (uint i = 0; i < 4; i++) {
         uint row = row0 + (simd % 2) * 32 + 8 * i;
-        if (row >= p.rows) {
+        if (row >= (p.rows + 31) / 32 * 32) {
             break;
         }
         for (uint j = 0; j < 2; j++) {
