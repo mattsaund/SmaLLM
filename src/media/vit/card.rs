@@ -861,6 +861,27 @@ mod tests {
         }
     }
 
+    /// A device without matrix units, as many older ones are, leaves all blocks to the
+    /// CPU.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn encoders_want_matrix_units() {
+        let Some(info) = gpu::test_device(0) else {
+            return;
+        };
+        let units = gpu::open(&info).unwrap().multiplies_matrices();
+        let form = Form::siglip("SigLIP");
+        let (projector, vit) = form.build();
+        let projector = projector.run_on(DeviceChoice::Devices(vec![info]), 0);
+        let (start, rope) = image(&form, 70);
+        let mut x = start.clone();
+        let next = pass_over(&form, 70, &rope, |pass| {
+            vit.run_on_card(&projector, &mut x, pass, 0..BLOCKS, &mut |_, _| Ok(()))
+        });
+        assert_eq!(next.unwrap(), if units { BLOCKS } else { 0 });
+        assert_eq!((vit.is_on_card(), x != start), (units, units));
+    }
+
     /// Large products go to the card and back, by several maps at once, whatever
     /// their weights are stored as. Each map goes there once.
     #[test]

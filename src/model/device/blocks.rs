@@ -20,7 +20,7 @@
 use std::ops::Range;
 
 use super::bind::bind_norm;
-use super::cache::DeviceCache;
+use super::cache::{DeviceCache, lock};
 use super::ends::EndWeights;
 use super::fresh;
 use super::load::{Loaded, Loader};
@@ -177,8 +177,8 @@ fn row_bytes(rows: usize, width: usize, n_ff: usize, made: usize) -> u64 {
 
 impl DeviceBlocks {
     /// Loads the blocks and the ends after some of them onto a device of `choice`
-    /// that has room for them, for images of `rows` rows, and for `spare` bytes
-    /// more. `None` where there is none. All ends have to be ones that
+    /// that has matrix units and room for them, for images of `rows` rows, and for
+    /// `spare` bytes more. `None` where there is none. All ends have to be ones that
     /// [run](EndWeights::runs) there.
     pub fn open(
         file: &Gguf,
@@ -232,12 +232,21 @@ impl DeviceBlocks {
             let weights = loader.total(BLOCK, info.backend == "Metal");
             weights + row_bytes(rows, shape.width, n_ff, made) + spare <= budget(info)
         };
-        let Some(info) = devices.iter().find(|info| fits(info)) else {
+        // Whether a device has matrix units is known once it is open. An image is
+        // many rows, and the ends only have shaders for those units.
+        let mut found = None;
+        for info in devices.iter().filter(|info| fits(info)) {
+            let device = opened.device(info)?;
+            if lock(&device).multiplies_matrices() {
+                found = Some((device, info));
+                break;
+            }
+        }
+        let Some(device) = found else {
             return Ok(None);
         };
         let map = file.mapping();
         let turning = spec.rope_dims;
-        let device = (opened.device(info)?, info);
         let parts = (config, loader, layers, ends);
         let runner = Runner::of_blocks(device, map, parts, rows, turning)?;
         // What was read of the file to copy it is not needed here any more.
