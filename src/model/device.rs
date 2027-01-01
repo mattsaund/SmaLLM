@@ -1,26 +1,28 @@
 //! The layers of a model that run on GPUs.
 //!
-//! | File                | Role                                            |
-//! |---------------------|-------------------------------------------------|
-//! | `device/support.rs` | What of a model runs on a GPU at all.           |
-//! | `device/plan.rs`    | Which layers go to which GPU.                   |
-//! | `device/load.rs`    | Weights in device memory.                       |
-//! | `device/bind.rs`    | The weights of layers, by what they are for.    |
-//! | `device/cache.rs`   | The key/value cache there.                      |
-//! | `device/states.rs`  | The states of recurrent blocks there.           |
-//! | `device/record.rs`  | The layers as programs.                         |
-//! | `device/mixers.rs`  | Convolutions and recurrent blocks as programs.  |
-//! | `device/latent.rs`  | Latent attention as programs.                   |
-//! | `device/streams.rs` | Gemma 3n's residual streams as programs.        |
-//! | `device/runner.rs`  | Some layers on one GPU, and how they are run.   |
-//! | `device/blocks.rs`  | The blocks of an encoder of images or sounds.   |
-//! | `device/ends.rs`    | What follows some blocks of an encoder there.   |
-//! | `device/maps.rs`    | Single maps of an encoder, for large products.  |
+//! | File                 | Role                                           |
+//! |----------------------|------------------------------------------------|
+//! | `device/support.rs`  | What of a model runs on a GPU at all.          |
+//! | `device/plan.rs`     | Which layers go to which GPU.                  |
+//! | `device/load.rs`     | Weights in device memory.                      |
+//! | `device/bind.rs`     | The weights of layers, by what they are for.   |
+//! | `device/cache.rs`    | The key/value cache there.                     |
+//! | `device/states.rs`   | The states of recurrent blocks there.          |
+//! | `device/record.rs`   | The layers as programs.                        |
+//! | `device/adapters.rs` | What LoRA adapters add to products there.      |
+//! | `device/mixers.rs`   | Convolutions and recurrent blocks as programs. |
+//! | `device/latent.rs`   | Latent attention as programs.                  |
+//! | `device/streams.rs`  | Gemma 3n's residual streams as programs.       |
+//! | `device/runner.rs`   | Some layers on one GPU, and how they are run.  |
+//! | `device/blocks.rs`   | The blocks of an encoder of images or sounds.  |
+//! | `device/ends.rs`     | What follows some blocks of an encoder there.  |
+//! | `device/maps.rs`     | Single maps of an encoder, for large products. |
 //!
 //! The last layers of a model can run on one GPU or on several, one after
 //! another, and the CPU runs those before them. What a layer reads goes
 //! through the system's memory when it comes from elsewhere.
 
+mod adapters;
 mod bind;
 mod blocks;
 mod cache;
@@ -306,13 +308,16 @@ impl Devices {
         want: Want<'_>,
     ) -> Result<()> {
         let last = self.runners.len() - 1;
+        // All rows of a batch have adapters of the same scales.
+        let scales = Arc::clone(parts[0].context.applied.at(parts[0].first_position));
         for (at, runner) in self.runners[..last].iter_mut().enumerate() {
             let mut rows = rows_of(parts, at);
             let input = match runner.embeds() && !given {
                 true => Input::Tokens,
                 false => Input::Rows(x),
             };
-            runner.forward(&mut rows, (input, per_layer), rope, Goal::Through)?;
+            let given = (input, per_layer, &*scales);
+            runner.forward(&mut rows, given, rope, Goal::Through)?;
             runner.take_rows(x);
         }
         let runner = &mut self.runners[last];
@@ -334,7 +339,7 @@ impl Devices {
             Want::Logits(each) => Goal::Each(None, each),
             Want::Some(rows, each) => Goal::Each(Some(rows), each),
         };
-        runner.forward(&mut rows, (input, per_layer), rope, goal)?;
+        runner.forward(&mut rows, (input, per_layer, &*scales), rope, goal)?;
         self.make_ready();
         Ok(())
     }

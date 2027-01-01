@@ -222,7 +222,10 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
       LFM2.5 1.2B 11, Qwen3-VL 2B 13, Granite 3.1 1B with experts 19), and the buffers of a small model take about
       60 MB more. Other conversations would wait four times as long for their turn.
 - [x] Control vectors on Vulkan.
-- [ ] LoRA adapters on GPUs, and control vectors on Metal (`Feature::Steering`).
+- [x] LoRA adapters on graphics cards through Vulkan, in every kind of block that runs there.
+- [ ] The same on Metal (`Feature::Adapters`: a product that is added to another, kind 3 of `MatMul`), and control
+      vectors there (`Feature::Steering`).
+- [ ] Adapters of what is a matrix for each expert or head (`Loader::stack`), and of text encoders, on cards.
 - [ ] Draft models (EAGLE-3, DFlash, Gemma 4's assistant, prediction blocks), and the hidden states that they read of a
       model on a GPU.
 - [x] Embeddings and media as input on Vulkan, also the rows of an image that attend to each other both ways.

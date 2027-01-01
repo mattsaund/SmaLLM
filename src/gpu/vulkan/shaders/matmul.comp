@@ -37,6 +37,10 @@
 // into those of each part of a core of NVIDIA's, as one alone waits half the time.
 // That is 128 vectors with sums in half floats and 48 in whole ones.
 //
+// What a LoRA adapter adds to a product is a product itself, whose vectors are
+// results already. It is multiplied by a factor and added to what the other
+// product left, all in half floats.
+//
 // For a mixture of experts, the matrix holds the same projection of every
 // expert, and the vectors are sorted by expert, each expert's padded to whole
 // tiles. A table says which expert each tile of vectors is for, and a tile of
@@ -53,10 +57,12 @@ layout(constant_id = 1) const uint FORMAT = 0;
 // Rows, and vectors, of a tile.
 layout(constant_id = 2) const uint TILE_ROWS = 96;
 layout(constant_id = 3) const uint TILE_VECTORS = 128;
-// 1 where the matrix is every expert's, and 2 for sums in whole floats.
+// 1 where the matrix is every expert's, 2 for sums in whole floats, and 3 for a
+// product that is added to what is there.
 layout(constant_id = 4) const uint KIND = 0;
 const bool EXPERTS = KIND == 1;
 const bool PRECISE = KIND == 2;
+const bool ADDS = KIND == 3;
 // Matrices of 16 rows, and of 16 vectors, that a subgroup's part has.
 layout(constant_id = 5) const uint PART_ROWS = 2;
 layout(constant_id = 6) const uint PART_VECTORS = 4;
@@ -65,6 +71,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly b
     f16vec4 at[];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict writeonly buffer HalvesOut {
+    f16vec4 at[];
+};
+// The results of a product that another one is added to.
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer HalvesInOut {
     f16vec4 at[];
 };
 
@@ -85,7 +95,8 @@ layout(push_constant, scalar) uniform Push {
     uint region;
     // The expert of each tile of vectors, rows from one expert's projection
     // to the next, and where expert zero's start. For sums in whole floats, the
-    // bias, and 1 if there is one.
+    // bias, and 1 if there is one. For a product that is added, the last one has
+    // the bits of its factor.
     Words tile_expert;
     uint expert_stride;
     uint expert_offset;
@@ -250,6 +261,13 @@ void main() {
                 if (PRECISE) {
                     coopMatStore(MatrixC(whole[part]), y.at, at, 4,
                                  gl_CooperativeMatrixLayoutColumnMajor);
+                } else if (ADDS) {
+                    HalvesInOut sums = HalvesInOut(y);
+                    float16_t factor = float16_t(uintBitsToFloat(expert_offset));
+                    MatrixC sum;
+                    coopMatLoad(sum, sums.at, at, 4, gl_CooperativeMatrixLayoutColumnMajor);
+                    sum = sum + total[part] * factor;
+                    coopMatStore(sum, sums.at, at, 4, gl_CooperativeMatrixLayoutColumnMajor);
                 } else {
                     coopMatStore(total[part], y.at, at, 4, gl_CooperativeMatrixLayoutColumnMajor);
                 }

@@ -2,6 +2,7 @@
 //!
 //! They run on the device that `SMALLM_TEST_GPU` numbers.
 
+mod adapters;
 mod hybrids;
 
 use std::sync::Arc;

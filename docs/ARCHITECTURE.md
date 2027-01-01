@@ -102,6 +102,12 @@ one vector at a time (`model/adapter.rs`). Merging them into the weights
 would take a copy of the weights. A control vector is added to the outputs
 of the blocks.
 
+On a graphics card the narrow matrices lie beside the model's, and the shaders that
+multiply by those multiply by them as well (`model/device/adapters.rs`). The first of
+the two products runs at the same time as the one it belongs to, and the second is
+added to that afterwards. So an adapter makes each step of a block wait once more. The
+scales are part of what a program is recorded for.
+
 Every conversation has scales of its own for the adapters. What a context holds
 is good only for the scales it was read with, so the context knows the scales of
 each of its places (`Applied`). A new prompt goes on from the first place where

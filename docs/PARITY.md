@@ -323,7 +323,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Tool calls | Yes, syntax learned from the model's template, and held to the tools' schemas | Yes, held to the schemas in most syntaxes | Yes |
 | Reasoning kept separate | Yes, by marks learned from the model's template | Yes, the same | Yes |
 | Speculative decoding | Lookup and the multi-token prediction of Qwen3.5 and NemoChonk (on by default), grammar, draft model, EAGLE-3, DFlash and three kinds made from it, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction of 20 architectures, five kinds of lookup | Draft models |
-| LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA) | Yes, the same | No (0.40 refuses adapters) |
+| LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA). On graphics cards through Vulkan | Yes, the same | No (0.40 refuses adapters) |
 | Key/value cache | 32- or 16-bit floats, 8- or 4-bit integers, allocated on demand | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
@@ -393,8 +393,9 @@ embeddings and reranking, reasoning output, and full-context handling.
    on graphics cards through Vulkan, but not on Apple's.
 2. Models that run on the CPU, also where there is a GPU: RWKV, sparse
    attention and T5's encoder, and on Apple's GPUs Gemma 3n and 4, latent
-   attention, text encoders and media. Low-bit formats other than MXFP4 take
-   more of a GPU's memory than their files.
+   attention, text encoders, media, and models with LoRA adapters. Experts
+   with adapters stay on the CPU beside any GPU. Low-bit formats other than
+   MXFP4 take more of a GPU's memory than their files.
 3. No NPU backend, and GPUs other than NVIDIA's and Apple's were not tried,
    but for the Raspberry Pi 5's, which computes right but far slower than the
    board's CPU, as llama.cpp's Vulkan build does.

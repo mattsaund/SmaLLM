@@ -175,12 +175,7 @@ fn bind_latent(loader: &mut Loader, w: &MlaWeights, spec: &LayerSpec) -> DeviceL
         (loader.gathered(linear, rows), loader.floats(gains))
     });
     let heads = |loader: &mut Loader, matrices: &HeadMatrix| ExpertMap {
-        matrix: loader.matrix(&Linear {
-            matrix: matrices.matrix,
-            first_row: 0,
-            rows: matrices.matrix.rows,
-            bias: None,
-        }),
+        matrix: loader.stack(&matrices.matrix),
         rows: matrices.rows,
         stride: matrices.stride,
         offset: matrices.offset,
@@ -332,12 +327,7 @@ fn bind_dense(loader: &mut Loader, dense: &Dense) -> DeviceDense {
 /// one matrix, loaded once even where gates and up projections share it.
 fn bind_experts(loader: &mut Loader, w: &Experts, spec: &LayerSpec) -> DeviceExperts {
     let mut map = |experts: &ExpertMatrix| ExpertMap {
-        matrix: loader.matrix(&Linear {
-            matrix: experts.matrix,
-            first_row: 0,
-            rows: experts.matrix.rows,
-            bias: None,
-        }),
+        matrix: loader.stack(&experts.matrix),
         rows: experts.rows,
         stride: experts.stride,
         offset: experts.offset,

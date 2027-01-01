@@ -243,6 +243,7 @@ SmaLLM/
 │   │   ├── device/cache.rs  the key/value cache there
 │   │   ├── device/states.rs what convolutions and recurrent blocks keep there
 │   │   ├── device/record.rs the layers as programs
+│   │   ├── device/adapters.rs  what LoRA adapters add to products there
 │   │   ├── device/mixers.rs convolutions and recurrent blocks as programs
 │   │   ├── device/latent.rs latent attention as programs
 │   │   ├── device/streams.rs  Gemma 3n's residual streams as programs
@@ -251,6 +252,7 @@ SmaLLM/
 │   │   ├── device/maps.rs   single large products of an encoder there
 │   │   ├── device/runner.rs some layers on one GPU, and how they are run
 │   │   ├── device/tests.rs  models on a GPU against the CPU's exact math
+│   │   ├── device/tests/adapters.rs  LoRA adapters there against the CPU's
 │   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there
 │   │   ├── matmul.rs        the parallel matrix multiply
 │   │   ├── inputs.rs        what goes into each matrix, added up on demand

@@ -3,11 +3,13 @@
 use std::ops::Range;
 use std::thread;
 
+use super::adapters::Addition;
 use crate::error::Result;
 use crate::gguf::Mapping;
 use crate::gpu::Backend;
 use crate::gpu::pack::{Format, pack_row};
 use crate::gpu::program::{Place, Span};
+use crate::model::adapter::{Adapters, NarrowRows};
 use crate::model::weights::{Linear, Matrix};
 use crate::tensor::TensorType;
 use crate::tensor::f16::f32_to_f16;
@@ -40,6 +42,8 @@ pub struct DeviceMatrix {
     /// layout, or in quads, as Vulkan's do.
     in_bytes: bool,
     pub bias: Option<Span>,
+    /// What LoRA adapters add to its products.
+    pub additions: Vec<Addition>,
 }
 
 impl DeviceMatrix {
@@ -51,6 +55,11 @@ impl DeviceMatrix {
             span: self.span.slice(start, rows.len() as u64 * row_bytes),
             rows: rows.len(),
             bias: self.bias.map(|bias| bias.floats(rows.start, rows.len())),
+            additions: self
+                .additions
+                .iter()
+                .map(|added| added.part(&rows))
+                .collect(),
             ..self.clone()
         }
     }
@@ -66,8 +75,11 @@ impl DeviceMatrix {
     }
 }
 
+/// A row of zeros among those of an adapter's matrix.
+const NO_ROW: usize = usize::MAX;
+
 /// Something to load: its number is where it ends up in the list.
-enum Item {
+enum Item<'a> {
     /// A linear map, or the rows of it that are listed, in that order.
     Matrix(Linear, Option<Vec<usize>>),
     Floats(Vec<f32>),
@@ -80,6 +92,9 @@ enum Item {
     /// A linear map whose columns are for the numbers of so many rows in turn. They
     /// are loaded as half floats, those of one row after those of another.
     Apart(Linear, usize),
+    /// The rows that are listed of a matrix of a LoRA adapter, whose file is not the
+    /// model's. [`NO_ROW`] stands for a row of zeros.
+    Narrow(NarrowRows<'a>, Vec<usize>),
 }
 
 /// Matrices of `heads` heads that are loaded turned over: in the file, each
@@ -119,8 +134,25 @@ fn file_row(linear: &Linear, picked: &Option<Vec<usize>>, index: usize) -> usize
 
 /// What is to be loaded.
 #[derive(Default)]
-pub struct Loader {
-    items: Vec<Item>,
+pub struct Loader<'a> {
+    items: Vec<Item<'a>>,
+    /// The model's LoRA adapters, whose matrices are loaded beside those that they
+    /// change.
+    adapters: Option<&'a Adapters>,
+    changes: Vec<Change>,
+    /// Whether an adapter changes something that is loaded in a way which leaves
+    /// adapters out.
+    misses: bool,
+}
+
+/// What an adapter adds to a matrix: the number of that matrix and those of its own
+/// two, the number of the adapter, and its factor at scale 1.
+struct Change {
+    of: usize,
+    a: usize,
+    b: usize,
+    adapter: usize,
+    gain: f32,
 }
 
 /// A loaded vector or matrix, by its number.
@@ -156,11 +188,105 @@ fn row_bytes(linear: &Linear, native: bool) -> usize {
     }
 }
 
-impl Loader {
+impl<'a> Loader<'a> {
+    /// One that loads what `adapters` add to matrices as well.
+    pub fn with(adapters: &'a Adapters) -> Loader<'a> {
+        Loader {
+            adapters: Some(adapters).filter(|adapters| !adapters.is_empty()),
+            ..Loader::default()
+        }
+    }
+
+    /// Whether adapters change a matrix whose products on a device leave them out.
+    pub fn misses_adapters(&self) -> bool {
+        self.misses
+    }
+
+    /// Adds what adapters have for a linear map that is item `number`, or for the rows
+    /// of it that are listed.
+    fn changes_of(&mut self, number: usize, linear: &Linear, picked: Option<&[usize]>) {
+        let Some(adapters) = self.adapters else {
+            return;
+        };
+        for delta in adapters.of(&linear.matrix) {
+            let (a, b, stacked) = delta.matrices();
+            let of_stack = linear.first_row / stacked;
+            // A map that several experts or heads share would need a pair for each.
+            if linear.first_row + linear.rows > (of_stack + 1) * stacked {
+                self.misses = true;
+                continue;
+            }
+            // What `a` makes is read in whole groups of 32. Zeros times what an earlier
+            // product left in the rest of a group might be no number.
+            let (rank, first) = (delta.rank(), of_stack * delta.rank());
+            let mut inner: Vec<usize> = (first..first + rank).collect();
+            inner.resize(rank.next_multiple_of(32), NO_ROW);
+            let outer = match picked {
+                Some(picked) => picked.iter().map(|row| linear.first_row + row).collect(),
+                None => (linear.first_row..linear.first_row + linear.rows).collect(),
+            };
+            let (adapter, gain) = delta.strength();
+            let (a, b) = (self.narrow(a, inner), self.narrow(b, outer));
+            self.changes.push(Change {
+                of: number,
+                a,
+                b,
+                adapter,
+                gain,
+            });
+        }
+    }
+
+    /// Adds rows of a matrix of an adapter, which several maps may share.
+    fn narrow(&mut self, matrix: NarrowRows<'a>, rows: Vec<usize>) -> usize {
+        let same = |item: &Item| match item {
+            Item::Narrow(other, of_other) => {
+                std::ptr::eq(other.bytes, matrix.bytes) && *of_other == rows
+            }
+            _ => false,
+        };
+        self.items.iter().position(same).unwrap_or_else(|| {
+            self.items.push(Item::Narrow(matrix, rows));
+            self.items.len() - 1
+        })
+    }
+
+    /// Notes that a matrix is loaded in a way that leaves adapters out.
+    fn leaves_out(&mut self, matrix: &Matrix) {
+        let changed = self.adapters.is_some_and(|all| !all.of(matrix).is_empty());
+        self.misses |= changed;
+    }
+
+    /// Adds a matrix that holds a map of each expert or of each head, one after the
+    /// other. Its products are not made by [`multiply`] and leave adapters out.
+    ///
+    /// [`multiply`]: super::record::Recorder::multiply
+    pub fn stack(&mut self, matrix: &Matrix) -> Loaded {
+        self.leaves_out(matrix);
+        let linear = Linear {
+            matrix: *matrix,
+            first_row: 0,
+            rows: matrix.rows,
+            bias: None,
+        };
+        self.add(&linear)
+    }
+
     /// Adds a linear map: its matrix, and its bias when it has one. A map
     /// without a bias that is already there is not loaded twice, as when
     /// the gates and up projections of experts are one tensor.
     pub fn matrix(&mut self, linear: &Linear) -> Loaded {
+        let items = self.items.len();
+        let loaded = self.add(linear);
+        // One that is not new has what adapters add to it.
+        if self.items.len() > items {
+            self.changes_of(loaded.0, linear, None);
+        }
+        loaded
+    }
+
+    /// The same without what adapters add to it.
+    fn add(&mut self, linear: &Linear) -> Loaded {
         if linear.bias.is_none() {
             let same = |item: &Item| match item {
                 Item::Matrix(other, None) => {
@@ -191,11 +317,13 @@ impl Loader {
             let values = picked.iter().map(|&row| bias[row]);
             values.collect::<Vec<f32>>()
         });
-        self.items.push(Item::Matrix(linear.clone(), Some(picked)));
-        let number = self.items.len() - 1;
+        let number = self.items.len();
+        self.items
+            .push(Item::Matrix(linear.clone(), Some(picked.clone())));
         if let Some(bias) = bias {
             self.items.push(Item::Floats(bias));
         }
+        self.changes_of(number, linear, Some(&picked));
         Loaded(number)
     }
 
@@ -218,6 +346,7 @@ impl Loader {
         (rows, stride, offset): (usize, usize, usize),
     ) -> Loaded {
         debug_assert_eq!(rows % 32, 0, "rows that make whole groups of 32");
+        self.leaves_out(matrix);
         self.items.push(Item::Turned(Turned {
             matrix: *matrix,
             heads,
@@ -234,6 +363,7 @@ impl Loader {
     /// in any case. Its columns have to be whole groups of 32.
     pub fn apart(&mut self, linear: &Linear, joined: usize) -> Loaded {
         debug_assert_eq!(linear.matrix.cols % 32, 0, "rows that are whole groups");
+        self.leaves_out(&linear.matrix);
         self.items.push(Item::Apart(linear.clone(), joined));
         let number = self.items.len() - 1;
         if let Some(bias) = &linear.bias {
@@ -245,6 +375,7 @@ impl Loader {
     /// Adds every row of a matrix as floats, each padded to whole groups of
     /// 32: the biases of experts, one row for each.
     pub fn rows(&mut self, matrix: &Matrix) -> Loaded {
+        self.leaves_out(matrix);
         self.items.push(Item::Rows(*matrix));
         Loaded(self.items.len() - 1)
     }
@@ -268,6 +399,10 @@ impl Loader {
             Item::Apart(linear, _) => {
                 let row = 2 * linear.matrix.cols as u64;
                 (row * linear.rows as u64, row * PADDING_ROWS)
+            }
+            Item::Narrow(matrix, rows) => {
+                let row = narrow_bytes(matrix) as u64;
+                (row * rows.len() as u64, row * PADDING_ROWS)
             }
         }
     }
@@ -369,6 +504,22 @@ impl Loader {
                         row_bytes: row_bytes(linear, native),
                         in_bytes: native,
                         bias: None,
+                        additions: Vec::new(),
+                    })
+                }
+                Item::Narrow(matrix, rows) => {
+                    device.write(&span, &narrow_rows(matrix, rows))?;
+                    // Floats are the same in either layout, since the rows are padded
+                    // to whole groups of 32.
+                    Some(DeviceMatrix {
+                        span,
+                        format: Format::of(matrix.ty),
+                        rows: rows.len(),
+                        cols: matrix.cols,
+                        row_bytes: narrow_bytes(matrix),
+                        in_bytes: native,
+                        bias: None,
+                        additions: Vec::new(),
                     })
                 }
                 Item::Floats(values) => {
@@ -399,6 +550,7 @@ impl Loader {
                         row_bytes: turned.row_bytes(),
                         in_bytes: native,
                         bias: None,
+                        additions: Vec::new(),
                     })
                 }
                 Item::Apart(linear, joined) => {
@@ -418,6 +570,7 @@ impl Loader {
                         row_bytes: row,
                         in_bytes: native,
                         bias: None,
+                        additions: Vec::new(),
                     })
                 }
             });
@@ -436,6 +589,18 @@ impl Loader {
                 }
             }
         }
+        for change in &self.changes {
+            let [a, b] = [change.a, change.b].map(|number| weights.matrix(Loaded(number)).clone());
+            let added = Addition {
+                a,
+                b,
+                adapter: change.adapter,
+                gain: change.gain,
+            };
+            if let Some(matrix) = &mut weights.matrices[change.of] {
+                matrix.additions.push(added);
+            }
+        }
         Ok(weights)
     }
 }
@@ -447,6 +612,17 @@ impl Weights {
 
     pub fn matrix(&self, loaded: Loaded) -> &DeviceMatrix {
         self.matrices[loaded.0].as_ref().expect("a matrix")
+    }
+
+    /// The most floats that adapters have for a row between their two products with what
+    /// one matrix reads, those of all adapters together.
+    pub fn between(&self) -> usize {
+        let matrices = self.matrices.iter().flatten();
+        let of_one = |matrix: &DeviceMatrix| {
+            let widths = matrix.additions.iter().map(Addition::width);
+            widths.sum::<usize>()
+        };
+        matrices.map(of_one).max().unwrap_or(0)
     }
 
     /// Bytes of device memory.
@@ -514,6 +690,38 @@ fn upload(
         first = rows.end;
     }
     Ok(())
+}
+
+/// Bytes of a row of an adapter's matrix in device memory.
+fn narrow_bytes(matrix: &NarrowRows) -> usize {
+    16 * Format::of(matrix.ty).row_quads(matrix.cols)
+}
+
+/// The bytes of the rows that are listed of an adapter's matrix, in the format that
+/// shaders read.
+fn narrow_rows(matrix: &NarrowRows, rows: &[usize]) -> Vec<u8> {
+    let words = narrow_bytes(matrix) / 4;
+    let mut decoded = DecodedRow::default();
+    let mut packed = vec![0u32; words];
+    let mut bytes = Vec::with_capacity(4 * words * rows.len());
+    for &row in rows {
+        if row == NO_ROW {
+            bytes.resize(bytes.len() + 4 * words, 0);
+            continue;
+        }
+        let row = &matrix.bytes[row * matrix.row_bytes..][..matrix.row_bytes];
+        let format = Format::of(matrix.ty);
+        pack_row(
+            format,
+            matrix.ty,
+            matrix.cols,
+            (row, 1.0),
+            &mut decoded,
+            &mut packed,
+        );
+        bytes.extend(packed.iter().flat_map(|word| word.to_le_bytes()));
+    }
+    bytes
 }
 
 /// The bytes of the matrices of [`Turned`] heads, each turned over: row `j`

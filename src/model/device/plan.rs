@@ -2,7 +2,8 @@
 
 use std::ops::Range;
 
-use super::bind::{bind_inputs, bind_layer, bind_norm};
+use super::adapters::room_between;
+use super::bind::{bind_altup_layer, bind_inputs, bind_layer, bind_norm};
 use super::cache::LayerShape;
 use super::load::Loader;
 use super::mixers::mixer_width;
@@ -75,9 +76,6 @@ pub fn plan(
         Some(_) => &devices[..devices.len().min(1)],
         None => devices,
     };
-    if !model.adapters().is_empty() {
-        return Err(unsupported("adapters"));
-    }
     let mut tensors = model.gguf().tensors().iter();
     if tensors.any(|tensor| tensor.fold.is_some()) {
         return Err(unsupported("weights that are stored folded"));
@@ -87,12 +85,29 @@ pub fn plan(
     // A control vector adds to the output of blocks.
     let adapters = model.adapters();
     let steered = |index| adapters.direction(index).is_some() && !has(Feature::Steering);
+    // So does what LoRA adapters add to the products of any layer.
+    if !adapters.is_empty() {
+        if !has(Feature::Adapters) {
+            return Err(unsupported("adapters, with Metal"));
+        }
+        if c.logit_softcap != 0.0 && !adapters.of(&weights.output.matrix).is_empty() {
+            return Err(unsupported("adapters of an output with a cap"));
+        }
+    }
     let mut first = c.n_layer;
     let mut lacks = None;
     for (index, layer) in weights.layers.iter().enumerate().rev() {
         lacks = layer_lacks(c, layer, &c.layers[index], &has);
         if steered(index) {
             lacks = lacks.or(Some("control vectors, with Metal"));
+        }
+        if lacks.is_none() && !adapters.is_empty() {
+            let mut loader = Loader::with(adapters);
+            bind_layer(&mut loader, index, layer, &c.layers[index], rope);
+            bind_altup_layer(&mut loader, weights, index);
+            if loader.misses_adapters() {
+                lacks = Some("adapters of the matrices of experts or of single heads");
+            }
         }
         if lacks.is_some() {
             break;
@@ -260,7 +275,7 @@ fn needs(
             let floats = slots * (config.n_embd + 3 * w.up.rows / 2) + pairs * 8;
             experts = experts.max(floats);
         }
-        let mut loader = Loader::default();
+        let mut loader = Loader::with(model.adapters());
         bind_layer(&mut loader, index, layer, spec, rope);
         let shape = LayerShape {
             layer: index,
@@ -277,11 +292,11 @@ fn needs(
         loader.total(BLOCK, native) + cache + states.layer_bytes(index)
     });
     let layers = layers.collect();
-    let mut loader = Loader::default();
+    let mut loader = Loader::with(model.adapters());
     bind_norm(&mut loader, &weights.output_norm);
     loader.matrix(&weights.output);
     // The projection that the inputs of layers are made of, and those inputs.
-    let mut inputs = Loader::default();
+    let mut inputs = Loader::with(model.adapters());
     bind_inputs(&mut inputs, config, weights, 0);
     let per_layer = config.per_layer_embd * config.n_layer;
     // The buffers of a batch, reckoned from the widest rows.
@@ -296,7 +311,11 @@ fn needs(
         .max()
         .unwrap_or(0)
         .max(per_layer);
-    let floats = rows * (10 * width + 3 * wide / 2 + 2 * per_layer) + 16 * config.n_vocab + experts;
+    let between = room_between(model.adapters().width(32), rows, rows);
+    let floats = rows * (10 * width + 3 * wide / 2 + 2 * per_layer)
+        + 16 * config.n_vocab
+        + experts
+        + between;
     Needs {
         layers,
         output: loader.total(BLOCK, native),

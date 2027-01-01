@@ -186,7 +186,7 @@ struct Bound {
     config: Config,
     /// How many numbers of a head turn.
     turning: usize,
-    loader: Loader,
+    loader: Loader<'static>,
     layers: Vec<DeviceLayer>,
     ends: Vec<DeviceEnd>,
     /// The width of the rows, and that of the widest network of a block.

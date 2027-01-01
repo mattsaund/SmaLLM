@@ -24,6 +24,7 @@
 
 use std::ops::Range;
 
+use super::adapters::Adding;
 use super::ends::DeviceEnd;
 pub use super::latent::DeviceLatent;
 use super::load::{DeviceMatrix, Loaded, Weights};
@@ -358,6 +359,8 @@ pub struct Scratch {
     pub update: Span,
     /// The input of a network beside attention that has a norm of its own.
     pub beside: Span,
+    /// What adapters have between their two products.
+    pub between: Span,
     /// What norms scale rows by: before attention, before the feed-forward
     /// network, and of queries and keys.
     pub scales: [Span; 4],
@@ -491,9 +494,40 @@ impl Units {
         &self,
         program: &mut Program,
         matrix: &DeviceMatrix,
+        spans: (Span, Span),
+        sizes: (usize, usize),
+        how: (usize, usize),
+    ) -> Parts {
+        self.product(program, matrix, spans, sizes, how, None)
+    }
+
+    /// Adds the product with `count` vectors, times `factor`, to the results of another
+    /// product in `y`. The vectors are results themselves, so 16 times smaller. This is
+    /// for products whose sums are half floats.
+    pub(super) fn add(
+        &self,
+        program: &mut Program,
+        matrix: &DeviceMatrix,
+        spans: (Span, Span),
+        sizes: (usize, usize),
+        factor: f32,
+    ) {
+        debug_assert!(!self.precise && matrix.bias.is_none());
+        // The shader makes results 16 times smaller once more.
+        let factor = Some(16.0 * factor);
+        self.product(program, matrix, spans, sizes, (1, 1), factor);
+    }
+
+    /// Either of them: `adds` is what the product is multiplied by before it is added to
+    /// what is in `y`.
+    fn product(
+        &self,
+        program: &mut Program,
+        matrix: &DeviceMatrix,
         (x, y): (Span, Span),
         (count, stride): (usize, usize),
         (most, beside): (usize, usize),
+        adds: Option<f32>,
     ) -> Parts {
         let (width, precise) = (padded(matrix.cols), self.precise);
         let most = if precise { 1 } else { most };
@@ -521,7 +555,11 @@ impl Units {
             matrix.format as u32,
             16 * part_rows as u32,
             across as u32,
-            if precise { 2 } else { 0 },
+            match adds {
+                Some(_) => 3,
+                None if precise => 2,
+                None => 0,
+            },
             part_rows as u32,
             part_vectors as u32,
         ];
@@ -545,7 +583,7 @@ impl Units {
                 .u32(region)
                 .span(&bias.unwrap_or(x))
                 .u32(usize::from(bias.is_some()))
-                .u32(0),
+                .f32(adds.unwrap_or(0.0)),
             groups: Groups([down as u32, over as u32, ranges as u32]),
             reads: vec![x],
             writes: vec![y],
@@ -657,6 +695,8 @@ pub struct Shape {
     pub deepstack: bool,
     /// The first rows that the ends of an encoder read. None have run with zero.
     pub joined: usize,
+    /// The bits of the scales that the model's adapters have.
+    pub scales: Vec<u32>,
     pub wanted: Wanted,
 }
 
@@ -707,6 +747,8 @@ pub struct Recorder<'a> {
     pub program: Program,
     /// What the hidden state still has to be added.
     pub pending: Option<Pending>,
+    /// What adapters add to products.
+    pub adding: Adding<'a>,
     /// Whether no two rows of the batch are of one conversation, and
     /// whether all are, as the shape of the program says.
     pub single: bool,
@@ -1292,6 +1334,7 @@ impl Recorder<'_> {
         let q = scratch.q.floats(0, active.len() * q_dim);
         let (k, v) = self.keys_and_values(inputs.len(), kv_dim, tiled);
         let mut values = v;
+        self.hold();
         if let Some((wk, wv)) = &w.kv {
             let count = inputs.len();
             let project = |recorder: &mut Self, map: Loaded, out: Span| {
@@ -1360,6 +1403,7 @@ impl Recorder<'_> {
         };
         let Some(mamba) = &layer.beside else {
             queries(self);
+            self.release();
             if let Some(limits) = limits {
                 self.limit(limits.q, q, (count, q_dim, Stored::Floats));
                 self.limit(limits.k, k, (inputs.len(), kv_dim, Stored::Floats));
@@ -1386,6 +1430,7 @@ impl Recorder<'_> {
             next,
         };
         if !self.fuses_recurrent {
+            self.release();
             out.next = None;
             self.mamba(layer, mamba, source, inputs, out, None);
             queries(self);
@@ -1393,6 +1438,7 @@ impl Recorder<'_> {
             return rows;
         }
         queries(self);
+        self.release();
         let mut between = |recorder: &mut Self| attention(recorder, None);
         self.mamba(layer, mamba, source, inputs, out, Some(&mut between));
         rows
@@ -1604,6 +1650,7 @@ impl Recorder<'_> {
             scratch.gate.floats(0, count * n_ff),
             scratch.up.floats(0, count * n_ff),
         );
+        self.hold();
         let up = match w.gate {
             Some(wg) => {
                 let matrix = model.weights.matrix(wg);
@@ -1618,6 +1665,7 @@ impl Recorder<'_> {
                 None
             }
         };
+        self.release();
         let limits = layer.limits.as_deref();
         if let Some(limits) = limits {
             self.limit_network(limits, (gate, up), (count, n_ff, Stored::Floats));
@@ -2079,9 +2127,9 @@ impl Recorder<'_> {
         self.gate_shared(x, None, None, out, code, (count, width, true, 1), None);
     }
 
-    /// Multiplies a matrix by the rows of `input`. Rows of the result are
-    /// `stride` floats apart.
-    pub(super) fn multiply(
+    /// Multiplies a matrix by the rows of `input`, without what adapters add to it.
+    /// Rows of the result are `stride` floats apart.
+    pub(super) fn product(
         &mut self,
         matrix: &DeviceMatrix,
         input: Input,
@@ -2134,24 +2182,15 @@ impl Recorder<'_> {
         self.many_beside(1, matrix, (x, y), (count, stride), most)
     }
 
-    /// The same for one of `beside` products of about this size that do not wait
-    /// for each other.
-    fn many_beside(
-        &mut self,
-        beside: usize,
-        matrix: &DeviceMatrix,
-        spans: (Span, Span),
-        sizes: (usize, usize),
-        most: usize,
-    ) -> Parts {
-        let units = Units {
+    /// What products with matrix units ask of this device.
+    pub(super) fn units(&self) -> Units {
+        Units {
             subgroup: self.subgroup,
             at_once: self.at_once,
             most_across: self.most_across,
             cores: self.cores,
             precise: self.model.precise,
-        };
-        units.multiply(&mut self.program, matrix, spans, sizes, (most, beside))
+        }
     }
 
     /// A layer for a batch of many rows, with matrix units.
@@ -2183,6 +2222,7 @@ impl Recorder<'_> {
         let q = scratch.q.floats(0, tiles(count, q_dim));
         let (k, v) = self.keys_and_values(kept, kv_dim, true);
         let mut values = v;
+        self.hold();
         if let Some((wk, wv)) = &w.kv {
             let sizes = (kept, kv_dim);
             self.many_beside(3, model.weights.matrix(*wk), (h, k), sizes, 1);
@@ -2203,6 +2243,7 @@ impl Recorder<'_> {
                 self.many(matrix, h, out, count, width);
             }
         }
+        self.release();
         if let Some(limits) = limits {
             self.limit(limits.q, q, (count, q_dim, Stored::Products));
             self.limit(limits.k, k, (kept, kv_dim, Stored::Products));
@@ -2535,6 +2576,7 @@ impl Recorder<'_> {
         let n_ff = padded(model.weights.matrix(w.up).rows);
         let gate = scratch.gate.floats(0, tiles(count, n_ff));
         let up = scratch.up.floats(0, tiles(count, n_ff));
+        self.hold();
         let up = match w.gate {
             Some(wg) => {
                 let (wg, wu) = (model.weights.matrix(wg), model.weights.matrix(w.up));
@@ -2547,6 +2589,7 @@ impl Recorder<'_> {
                 None
             }
         };
+        self.release();
         if let Some(limits) = limits {
             self.limit_network(limits, (gate, up), (count, n_ff, Stored::Products));
         }

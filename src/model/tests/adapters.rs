@@ -339,6 +339,27 @@ fn adapters_that_do_not_fit_are_refused() {
     assert!(model.adapt_from(whole, 1.0).is_err());
 }
 
+/// Kernels of convolutions and lists of factors multiply no rows. An adapter of them would
+/// change nothing, so it is refused.
+#[test]
+fn adapters_of_what_is_no_map_are_refused() {
+    for (arch, name) in [
+        ("lfm2", "shortconv.conv."),
+        ("mamba", "ssm_conv1d."),
+        ("phi3", "rope_factors_long."),
+        ("gpt-oss", "attn_sinks."),
+        ("gemma4", "layer_output_scale."),
+        ("gemma3n", "altup_correct_scale."),
+        ("qwen35", "ssm_a"),
+    ] {
+        let bytes = TinyModel::new(arch, TensorType::F32).build();
+        let (adapter, _) = adapter_and_merged(&bytes, 1.0, 1, |one| one.contains(name));
+        let mut model = Model::from_bytes(bytes).unwrap();
+        let error = model.adapt_from(gguf(adapter), 1.0).unwrap_err();
+        assert!(error.to_string().contains(name), "{arch}: {error}");
+    }
+}
+
 /// One comes from anywhere, as a model does. It is refused, or adds what it says it adds.
 #[test]
 fn damaged_adapters_do_no_harm() {
@@ -580,6 +601,23 @@ fn places_keep_their_scales() {
     }
 }
 
+/// An adapter that changes the embeddings of a Llama model of this width and
+/// vocabulary, with its two matrices: a row for each token, and one for each channel.
+pub fn of_embeddings(d: usize, vocab: usize) -> (Builder, Vec<f32>, Vec<f32>) {
+    let mut rng = Rng(9);
+    let a = rng.floats(vocab * RANK, -0.4, 0.4);
+    let b = rng.floats(d * RANK, -0.4, 0.4);
+    let mut builder = Builder::new();
+    builder
+        .string("general.type", "adapter")
+        .string("general.architecture", "llama")
+        .string("adapter.type", "lora")
+        .f32("adapter.lora.alpha", ALPHA);
+    builder.tensor_f32("token_embd.weight.lora_a", &[RANK as u64, vocab as u64], &a);
+    builder.tensor_f32("token_embd.weight.lora_b", &[RANK as u64, d as u64], &b);
+    (builder, a, b)
+}
+
 #[test]
 fn an_adapter_of_the_embeddings_leaves_the_scores_alone() {
     // A model with an output matrix of its own, and one that scores with the
@@ -589,19 +627,8 @@ fn an_adapter_of_the_embeddings_leaves_the_scores_alone() {
         spec.tied = tied;
         let bytes = spec.build();
         let model = Model::from_bytes(bytes.clone()).unwrap();
-        let (d, vocab) = (model.config().n_embd, model.config().n_vocab);
-        let mut rng = Rng(9);
-        // A row for each token, and one for each channel.
-        let a = rng.floats(vocab * RANK, -0.4, 0.4);
-        let b = rng.floats(d * RANK, -0.4, 0.4);
-        let mut builder = Builder::new();
-        builder
-            .string("general.type", "adapter")
-            .string("general.architecture", "llama")
-            .string("adapter.type", "lora")
-            .f32("adapter.lora.alpha", ALPHA);
-        builder.tensor_f32("token_embd.weight.lora_a", &[RANK as u64, vocab as u64], &a);
-        builder.tensor_f32("token_embd.weight.lora_b", &[RANK as u64, d as u64], &b);
+        let d = model.config().n_embd;
+        let (builder, a, b) = of_embeddings(d, model.config().n_vocab);
         let mut adapted = Model::from_bytes(bytes).unwrap();
         adapted.adapt_from(gguf(builder), 0.5).unwrap();
         // The rows it is to read, made here.

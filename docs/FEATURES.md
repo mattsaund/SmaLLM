@@ -177,7 +177,8 @@ Those that it does not name are left out. `GET /lora-adapters` lists them, and
 `POST /lora-adapters` takes such a list for all requests that have none. One
 loaded with `:0` waits for a request that names it. An adapter that a sequence
 of tokens turns on (aLoRA) starts where the prompt has them last, and what the
-model read before that is used again.
+model read before that is used again. Adapters run on the CPU and on graphics cards
+through Vulkan. One that changes the matrices of experts keeps those layers on the CPU.
 
 **Speech.** `smallm speak OuteTTS-0.2-500M "Hello there."` writes
 `speech.wav`. The model writes codes of sound, and a vocoder makes the wave:

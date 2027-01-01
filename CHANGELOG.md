@@ -143,6 +143,14 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   Qwen3-Reranker all begin with the same instruction and question. Twenty short documents
   take 1.8 seconds on eight cores of a desktop, where they took 4.7, and the scores are
   the same. Texts for embeddings that begin with one instruction gain as well.
+- **Models with LoRA adapters run on graphics cards**, through Vulkan. Until now a model
+  with an adapter ran on the CPU. Llama 3.2 1B with an adapter of rank 16 reads 21,000
+  tokens/s on an RTX 4070 and writes 327, where eight cores of the computer beside it
+  get 520 and 43. Conversations have scales of their own there as well, and an adapter
+  that tokens turn on works. One that changes the matrices of experts keeps those layers
+  on the CPU.
+- **An adapter of something that it cannot change is refused.** The kernel of a
+  convolution or a list of factors was left as it is without a word.
 - **Gemma Embedding 2 runs on graphics cards.** The program for a card asked for room that
   this model does not need, and stopped.
 - **The embedders of the C API and of Python** run on graphics cards too

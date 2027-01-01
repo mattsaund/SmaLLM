@@ -122,6 +122,8 @@ pub(crate) enum Feature {
     /// they see, updates with gains but without a norm (1024 of `Norm`), and
     /// GELU's quick form.
     Encoders,
+    /// LoRA adapters: kind 3 of `MatMul`, a product that is added to what is there.
+    Adapters,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before

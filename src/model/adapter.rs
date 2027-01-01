@@ -45,10 +45,15 @@ const MAX_RANK: usize = 512;
 /// The matrices of an adapter that tell it from others.
 const MARKS: usize = 16;
 
-/// Matrices that do more than multiply their input: embeddings, which are
-/// looked up, and what expands latent keys and values in older files, whose
-/// rows for the keys meet queries instead.
-const ELSEWHERE: [&str; 2] = ["_embd.", "attn_kv_b."];
+/// What does more than multiply its input, or something else, so that what an
+/// adapter adds would be left out: embeddings, which are looked up, what
+/// expands latent keys and values in older files, whose rows for the keys meet
+/// queries instead, and kernels of convolutions.
+const ELSEWHERE: [&str; 4] = ["_embd.", "attn_kv_b.", "_conv1d.", "shortconv.conv."];
+
+/// Maps to a single number. A file has them as lists, and its other lists are
+/// factors of some kind that multiply no rows.
+const ONE_ROW: [&str; 3] = ["ffn_gate_inp_shexp.", "cls.", "cont_output."];
 
 /// The embeddings of the tokens, the only ones that an adapter may change.
 const TOKENS: &str = "token_embd.weight";
@@ -270,6 +275,16 @@ impl Narrow {
     }
 }
 
+/// The rows of one of the two matrices of an adapter, for a device to load.
+#[derive(Clone, Copy)]
+pub(super) struct NarrowRows<'a> {
+    pub ty: TensorType,
+    pub cols: usize,
+    pub row_bytes: usize,
+    /// All of them, one after another.
+    pub bytes: &'a [u8],
+}
+
 /// The bytes of `values`, as a row of floats is stored.
 fn floats_as_bytes(values: &[f32]) -> &[u8] {
     // SAFETY: every byte of a float is a byte, and the length is theirs.
@@ -277,6 +292,20 @@ fn floats_as_bytes(values: &[f32]) -> &[u8] {
 }
 
 impl Narrow {
+    /// All of its rows.
+    fn all<'a>(&'a self, file: &'a Gguf) -> NarrowRows<'a> {
+        let bytes = match self.floats.is_empty() {
+            true => &file.mapping().as_slice()[self.offset..][..self.rows * self.row_bytes],
+            false => floats_as_bytes(&self.floats),
+        };
+        NarrowRows {
+            ty: self.ty,
+            cols: self.cols,
+            row_bytes: self.row_bytes,
+            bytes,
+        }
+    }
+
     /// Row `row` of the matrix.
     fn row(&self, file: &Gguf, row: usize, out: &mut [f32]) {
         if !self.floats.is_empty() {
@@ -306,6 +335,18 @@ impl Delta {
     /// adapters. Zero for an adapter that is left out.
     pub fn gain(&self, scales: &[f32]) -> f32 {
         self.gain * scales[self.adapter]
+    }
+
+    /// The number of the adapter among those of the model, and what the product is
+    /// multiplied by at scale 1.
+    pub fn strength(&self) -> (usize, f32) {
+        (self.adapter, self.gain)
+    }
+
+    /// The matrix from the input to the rank, the one from there to the output, and
+    /// how many rows of the output belong to one expert or head.
+    pub fn matrices(&self) -> (NarrowRows<'_>, NarrowRows<'_>, usize) {
+        (self.a.all(&self.file), self.b.all(&self.file), self.rows)
     }
 
     /// Adds `gain` times what the adapter makes of `x` to `out`, the outputs
@@ -388,6 +429,21 @@ impl Adapters {
             applied.change(end - len, wanted.into());
         }
         applied
+    }
+
+    /// Whether an adapter changes the embeddings of tokens.
+    pub(super) fn change_tokens(&self) -> bool {
+        !self.tokens.is_empty()
+    }
+
+    /// The ranks of all adapters that change one matrix together at most, each rounded
+    /// up to a multiple of `step`.
+    pub(super) fn width(&self, step: usize) -> usize {
+        let of_one = |deltas: &Vec<Delta>| -> usize {
+            let ranks = deltas.iter().map(|delta| delta.rank.next_multiple_of(step));
+            ranks.sum()
+        };
+        self.deltas.values().map(of_one).max().unwrap_or(0)
     }
 
     /// What to add to `matrix`.
@@ -541,8 +597,10 @@ impl Adapters {
                 .tensor(&format!("{name}.lora_b"))
                 .ok_or_else(|| missing("the adapter has only half of it"))?;
             let looked_up = name == TOKENS;
-            let elsewhere = ELSEWHERE.iter().any(|part| name.contains(part));
-            let stacked = matrix.dims.len() == 3 && STACKED.iter().any(|part| name.contains(part));
+            let among = |names: &[&str]| names.iter().any(|part| name.contains(part));
+            let is_list = matrix.dims.len() == 1 && !among(&ONE_ROW);
+            let elsewhere = among(&ELSEWHERE) || is_list || !name.ends_with(".weight");
+            let stacked = matrix.dims.len() == 3 && among(&STACKED);
             if matrix.dims.len() > 2 && !stacked || elsewhere && !looked_up {
                 return Err(Error::unsupported(format!("an adapter of {name}")));
             }

@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::adapters::{Adding, room_between};
 use super::bind::{bind_altup, bind_altup_layer, bind_inputs, bind_layer, bind_norm};
 use super::cache::{DeviceCache, LayerShape, SharedDevice, lock};
 use super::ends::{self, DeviceEnd, Made};
@@ -34,7 +35,6 @@ use crate::model::config::Config;
 use crate::model::forward::Each;
 use crate::model::media::is_media;
 use crate::model::rope::RopeTables;
-use crate::model::weights::Weights;
 use crate::threads::ThreadPool;
 
 /// Programs that are kept for the next time.
@@ -377,8 +377,9 @@ pub struct Runner {
     layout: Arc<StateLayout>,
     programs: HashMap<Shape, Recorded>,
     clock: u64,
-    /// Rows of the last batch.
+    /// Rows of the last batch, and the scales that adapters had in it.
     rows: usize,
+    scales: Vec<f32>,
     /// The timing of steps of one row in each shape, until it ends.
     tuning: Option<Tuning>,
 }
@@ -396,7 +397,7 @@ impl Runner {
     ) -> Result<Runner> {
         let (config, weights) = (model.config(), model.weights());
         let mut device = gpu::open(info)?;
-        let mut loader = Loader::default();
+        let mut loader = Loader::with(model.adapters());
         let model_layers = |index: usize| (&*weights.layers[index], &config.layers[index]);
         let layout = StateLayout::new(config, layers.clone());
         let bound: Vec<DeviceLayer> = layers
@@ -423,12 +424,10 @@ impl Runner {
         });
         // A model whose output is also its embeddings can make them there.
         let embedding = match &output {
-            Some(output) if layers.start == 0 && embeds_tokens(config, weights) => {
-                Some(DeviceEmbedding {
-                    matrix: output.matrix,
-                    scale: config.embedding_scale,
-                })
-            }
+            Some(output) if layers.start == 0 && embeds_tokens(model) => Some(DeviceEmbedding {
+                matrix: output.matrix,
+                scale: config.embedding_scale,
+            }),
             _ => None,
         };
         // The first norm is that of the network in a block without a mixer.
@@ -601,6 +600,7 @@ impl Runner {
             given: false,
             deepstack: false,
             joined,
+            scales: Vec::new(),
             wanted: match ends.1 && joined == 0 {
                 true => Wanted::Through,
                 false => Wanted::State,
@@ -666,6 +666,7 @@ impl Runner {
             programs: HashMap::new(),
             clock: 0,
             rows: 0,
+            scales: Vec::new(),
             tuning,
         };
         Ok(runner)
@@ -763,11 +764,12 @@ impl Runner {
 
     /// Runs the layers on a batch of rows. `per_layer` has what the CPU gives
     /// for the inputs that layers have of their own, row after row, in a
-    /// model that has them (`given_inputs`).
+    /// model that has them (`given_inputs`). The model's adapters have these
+    /// `scales`.
     pub fn forward(
         &mut self,
         parts: &mut [Rows<'_>],
-        (input, per_layer): (Input<'_>, &[f32]),
+        (input, per_layer, scales): (Input<'_>, &[f32], &[f32]),
         rope: &RopeTables,
         goal: Goal<'_>,
     ) -> Result<()> {
@@ -788,6 +790,7 @@ impl Runner {
             deepstack: deepstack_layers(&self.model).next().is_some()
                 && parts.iter().any(|part| self.deepens(part)),
             joined: 0,
+            scales: bits_of(scales),
             wanted: match &goal {
                 Goal::State => Wanted::State,
                 Goal::Logits(rows, _) => Wanted::Logits(count - rows..count),
@@ -815,6 +818,8 @@ impl Runner {
             self.tune(&shape, took);
         }
         self.rows = count;
+        self.scales.clear();
+        self.scales.extend_from_slice(scales);
         let n_vocab = self.model.config.n_vocab;
         match goal {
             Goal::State | Goal::Through => {}
@@ -880,6 +885,7 @@ impl Runner {
                 given: false,
                 deepstack: false,
                 joined: 0,
+                scales: bits_of(&self.scales),
                 wanted: Wanted::Logits(first..first + count),
             };
             let compiled = self.program(&shape)?;
@@ -1106,6 +1112,7 @@ impl Runner {
             given: false,
             deepstack: false,
             joined: 0,
+            scales: bits_of(&self.scales),
             wanted: match all {
                 true => Wanted::Logits(0..rows),
                 false => Wanted::Through,
@@ -1169,6 +1176,11 @@ impl Runner {
     /// Records the program for batches of `shape`, and what belongs in its
     /// `arguments`.
     fn record(&self, shape: &Shape, arguments: Span) -> (Program, Vec<u8>) {
+        let scales: Vec<f32> = shape
+            .scales
+            .iter()
+            .map(|bits| f32::from_bits(*bits))
+            .collect();
         let mut recorder = Recorder {
             model: &self.model,
             scratch: &self.buffers.scratch,
@@ -1194,6 +1206,7 @@ impl Runner {
             argument_bytes: Vec::new(),
             program: Program::new(),
             pending: None,
+            adding: Adding::new(&scales),
             single: false,
             whole: false,
         };
@@ -1244,9 +1257,15 @@ fn deepstack_layers(model: &DeviceModel) -> impl Iterator<Item = usize> + '_ {
     layers.filter(|&layer| model.config.deepstack_at(layer) > 0)
 }
 
+/// The scales of adapters as they tell one program from another.
+fn bits_of(scales: &[f32]) -> Vec<u32> {
+    scales.iter().map(|scale| scale.to_bits()).collect()
+}
+
 /// Whether the embeddings of a model are rows of its output matrix, times a
 /// factor at most.
-fn embeds_tokens(config: &Config, weights: &Weights) -> bool {
+fn embeds_tokens(model: &Model) -> bool {
+    let (config, weights) = (model.config(), model.weights());
     let (output, embd) = (&weights.output.matrix, &weights.token_embd);
     output.offset == embd.offset
         && output.cols == embd.cols
@@ -1255,12 +1274,13 @@ fn embeds_tokens(config: &Config, weights: &Weights) -> bool {
         && weights.positions.is_none()
         && weights.extras.embd_scale.is_none()
         && !config.unit_embeddings
+        && !model.adapters().change_tokens()
 }
 
 /// The sizes of the buffers that layers work in, in floats.
 pub struct Sizes {
     /// Those that hold something all along.
-    common: [usize; 14],
+    common: [usize; 15],
     /// Those of attention, and those of the network after it, with those of
     /// experts. They are in the same place.
     attention: [usize; 6],
@@ -1417,6 +1437,7 @@ impl Sizes {
                 laurel,
                 low,
                 made,
+                room_between(model.weights.between(), batch, rows),
             ],
             attention: [
                 floats(q_dim),
@@ -1470,6 +1491,7 @@ impl Sizes {
             laurel: a[11],
             low: a[12],
             ends: a[13],
+            between: a[14],
             q: b[0],
             k: b[1],
             v: b[2],
