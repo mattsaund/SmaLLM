@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use crate::gguf::Mapping;
 
+use super::vocab::{HASH_SEED, hash_more};
 use super::{Tokenizer, attr};
 
 /// The SentencePiece space mark.
@@ -21,6 +22,9 @@ const SPACE_MARK: &[u8] = "\u{2581}".as_bytes();
 
 /// How far below the worst token score the unknown token scores.
 const UNKNOWN_PENALTY: f64 = 10.0;
+
+/// The kinds of tokens that the search may choose.
+const USABLE: u8 = attr::NORMAL | attr::USER_DEFINED | attr::UNUSED;
 
 /// The model's normalization map, left in the model file.
 ///
@@ -106,9 +110,69 @@ impl Charsmap {
     }
 }
 
+/// What is known of a text from its hash alone: whether tokens begin with it,
+/// and whether it is one.
+///
+/// From each character on, the search for tokens tries longer and longer
+/// texts. Most of them are no token, and soon none begins with them. The index
+/// of the vocabulary would take a walk through several megabytes to say so.
+/// This takes two bits. Two texts may have the same place, so a yes has to be
+/// checked, but a no is certain.
+struct Beginnings {
+    /// Entries of two bits, 32 in each word.
+    entries: Vec<u64>,
+    /// The number of entries less one.
+    mask: u64,
+}
+
+impl Beginnings {
+    /// The bit of a text that tokens begin with.
+    const BEGINS: u64 = 1;
+    /// The bit of a text that is a token.
+    const IS_TOKEN: u64 = 2;
+
+    /// With room for `tokens` tokens. They have about three beginnings each
+    /// that are their own. With 8 entries for each token the search goes 4.5
+    /// steps from a character on, where 4.1 would do (XLM-RoBERTa's 250,000
+    /// tokens, which take 512 KB here). Twice the room saves 0.2 of them.
+    fn new(tokens: usize) -> Beginnings {
+        let entries = (tokens * 8).next_power_of_two().max(32);
+        Beginnings {
+            entries: vec![0; entries / 32],
+            mask: entries as u64 - 1,
+        }
+    }
+
+    /// The word of the text with this hash, and the place in it. Every byte
+    /// of the text moves the upper bits of the hash, also the last one.
+    fn place(&self, hash: u64) -> (usize, u64) {
+        let entry = hash >> 40 & self.mask;
+        ((entry / 32) as usize, entry % 32 * 2)
+    }
+
+    fn add(&mut self, text: &[u8]) {
+        let mut hash = HASH_SEED;
+        for (index, byte) in text.iter().enumerate() {
+            hash = hash_more(hash, std::slice::from_ref(byte));
+            let is_whole = index + 1 == text.len();
+            let bits = Self::BEGINS | if is_whole { Self::IS_TOKEN } else { 0 };
+            let (word, shift) = self.place(hash);
+            self.entries[word] |= bits << shift;
+        }
+    }
+
+    /// The bits of the text with this hash.
+    fn get(&self, hash: u64) -> u64 {
+        let (word, shift) = self.place(hash);
+        self.entries[word] >> shift & 3
+    }
+}
+
 /// What a Unigram tokenizer needs besides the vocabulary.
 pub(super) struct Unigram {
     pub charsmap: Option<Charsmap>,
+    /// What the tokens begin with.
+    beginnings: Beginnings,
     /// Every prefix of every user-defined token. llama.cpp keeps such a
     /// prefix of the input as it is, even when it is not a whole token.
     pub user_prefixes: HashSet<Vec<u8>>,
@@ -122,18 +186,22 @@ pub(super) struct Unigram {
 
 impl Unigram {
     /// Gathers what the tokenizer needs from the vocabulary.
-    pub fn new(
-        texts: impl Iterator<Item = Vec<u8>>,
+    pub fn new<'a>(
+        texts: impl ExactSizeIterator<Item = &'a [u8]>,
         attrs: &[u8],
         scores: &[f32],
         charsmap: Option<Charsmap>,
     ) -> Unigram {
         let mut user_prefixes = HashSet::new();
+        let mut beginnings = Beginnings::new(texts.len());
         let mut worst = f32::MAX;
         for (id, text) in texts.enumerate() {
             let flags = attrs.get(id).copied().unwrap_or(0);
             if flags & attr::NORMAL != 0 {
                 worst = worst.min(scores.get(id).copied().unwrap_or(0.0));
+            }
+            if flags & USABLE != 0 {
+                beginnings.add(text);
             }
             if flags & attr::USER_DEFINED != 0 {
                 for end in 1..=text.len() {
@@ -143,6 +211,7 @@ impl Unigram {
         }
         Unigram {
             charsmap,
+            beginnings,
             user_prefixes,
             unknown_score: worst as f64 - UNKNOWN_PENALTY,
             escape_whitespaces: true,
@@ -253,7 +322,6 @@ impl Tokenizer {
             len + 1
         ];
         best[0].score = 0.0;
-        let usable = attr::NORMAL | attr::USER_DEFINED | attr::UNUSED;
 
         let mut offset = 0;
         while offset < len {
@@ -261,12 +329,26 @@ impl Tokenizer {
             let here = best[offset];
             let mut covers_char = false;
             let longest = (len - offset).min(self.max_token_len);
+            // The hash of a text goes on from that of the text without its last byte.
+            let mut hash = HASH_SEED;
             for end in offset + 1..=offset + longest {
-                let Some(id) = self.find(&normalized[offset..end]) else {
+                hash = hash_more(hash, &normalized[end - 1..end]);
+                let known = unigram.beginnings.get(hash);
+                if known == 0 {
+                    break;
+                }
+                if known & Beginnings::IS_TOKEN == 0 {
+                    continue;
+                }
+                let text = &normalized[offset..end];
+                let found = self
+                    .token_index
+                    .find(&self.tokens, hash, |token| token == text);
+                let Some(id) = found else {
                     continue;
                 };
                 let flags = self.attrs[id as usize];
-                if flags & usable == 0 {
+                if flags & USABLE == 0 {
                     continue;
                 }
                 if end - offset == char_len {
@@ -329,6 +411,25 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A yes for every beginning of every text, and a no for most other texts.
+    #[test]
+    fn beginnings_are_known_by_their_hash() {
+        let texts: Vec<String> = (0..1000u32).map(|n| format!("token {n}")).collect();
+        let mut beginnings = Beginnings::new(texts.len());
+        texts
+            .iter()
+            .for_each(|text| beginnings.add(text.as_bytes()));
+        let bits = |text: &str| beginnings.get(hash_more(HASH_SEED, text.as_bytes()));
+        for text in &texts {
+            assert_eq!(bits(text), Beginnings::BEGINS | Beginnings::IS_TOKEN);
+            for end in 1..text.len() {
+                assert_ne!(bits(&text[..end]) & Beginnings::BEGINS, 0, "{text} {end}");
+            }
+        }
+        let others = (0..1000).filter(|n| bits(&format!("other {n}")) != 0);
+        assert!(others.count() < 250);
+    }
 
     #[test]
     fn utf8_lengths_follow_the_first_byte() {

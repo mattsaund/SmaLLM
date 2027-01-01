@@ -128,6 +128,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   read code with the spaces they know, and GigaChat, Laguna, Youtu and Cohere's Tiny Aya
   and North split words as their own tokenizers do. Phi-4's marks take the white space
   around them away, and `</s>` is text for Qwen, as in HTML.
+- **Texts become tokens 45 times as fast for bge-m3, Jina v3** and others with the tokens
+  of XLM-RoBERTa or T5. The search stops where no token goes on. A desktop finds 3.3
+  million tokens a second in place of 73,000, and they are the same ones.
 - **Threads follow the cores.** When a program gets fewer cores while it runs, by
   `taskset`, a container or a core that is switched off, fewer threads take part.
   Those that shared a core waited for each other in every loop. In the library

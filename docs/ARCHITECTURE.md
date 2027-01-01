@@ -159,7 +159,10 @@ lowercasing it and stripping accents with tables taken from llama.cpp, cuts
 it into words, and covers each word from the left with the longest tokens
 that fit. Unigram (T5, XLM-RoBERTa) first rewrites the text with the map of
 replacements the model carries, then picks, of all the ways to cover the
-text with tokens, the one whose token scores add up highest.
+text with tokens, the one whose token scores add up highest. From each
+character on it tries longer and longer texts, and stops where no token goes
+on. Two bits for each beginning of a token say so, at a place that its hash
+gives, without a look at the vocabulary.
 
 Control tokens such as `<|im_end|>` are only recognized in text the engine
 trusts. A chat is rendered as a list of parts, markup and message text

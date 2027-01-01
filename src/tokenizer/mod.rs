@@ -486,7 +486,7 @@ impl Tokenizer {
                 .map(|array| {
                     unigram::Charsmap::new(file.mapping(), array.file_offset(), array.raw().len())
                 });
-            let texts = (0..n_tokens).map(|id| tokenizer.tokens.get(id).to_vec());
+            let texts = (0..n_tokens).map(|id| tokenizer.tokens.get(id));
             let mut settings =
                 unigram::Unigram::new(texts, &tokenizer.attrs, &tokenizer.scores, charsmap);
             let flag = |key: &str, default: bool| file.get_bool(key).unwrap_or(default);

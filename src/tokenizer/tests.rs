@@ -783,6 +783,71 @@ fn text_is_composed_where_the_model_does() {
     assert_eq!(unigram(false), [4, 2]);
 }
 
+/// The search stops early where no token goes on. It still has to find the tokens whose scores
+/// add up highest, which a plain search over all tokens at all places finds here as well.
+#[test]
+fn unigrams_are_the_best_of_all_covers() {
+    let mut state = 7u64;
+    let mut next = |below: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % below
+    };
+    // Every letter is a token, and so are some of the longer texts. One in ten of those may not
+    // be chosen.
+    let mut tokens: Vec<Vec<u8>> = ["a", "b", "\u{E9}", "c"]
+        .map(|t| t.as_bytes().to_vec())
+        .into();
+    let mut kinds = vec![1; tokens.len()];
+    while tokens.len() < 120 {
+        let count = 2 + next(7);
+        let text: Vec<u8> = (0..count).flat_map(|_| tokens[next(4)].clone()).collect();
+        if !tokens.contains(&text) {
+            tokens.push(text);
+            kinds.push([1, 1, 1, 1, 1, 1, 1, 1, 5, 3][next(10)]);
+        }
+    }
+    let scores: Vec<f32> = tokens
+        .iter()
+        .map(|_| -1.0 - next(10_000) as f32 * 1e-3)
+        .collect();
+    let mut builder = Builder::new();
+    let texts: Vec<&[u8]> = tokens.iter().map(|text| &text[..]).collect();
+    builder
+        .string("tokenizer.ggml.model", "t5")
+        .strings("tokenizer.ggml.tokens", &texts)
+        .f32s("tokenizer.ggml.scores", &scores)
+        .i32s("tokenizer.ggml.token_type", &kinds)
+        .bool("tokenizer.ggml.add_space_prefix", false);
+    let tokenizer = Tokenizer::from_gguf(&Gguf::from_bytes(builder.build()).unwrap()).unwrap();
+    let score = |id: usize| f64::from(scores[id]);
+    for _ in 0..300 {
+        let text: Vec<u8> = (0..1 + next(40))
+            .flat_map(|_| tokens[next(4)].clone())
+            .collect();
+        let mut best = vec![f64::MIN; text.len() + 1];
+        best[0] = 0.0;
+        for start in 0..text.len() {
+            for id in (0..tokens.len()).filter(|&id| kinds[id] != 3) {
+                if text[start..].starts_with(&tokens[id]) {
+                    let end = start + tokens[id].len();
+                    best[end] = best[end].max(best[start] + score(id));
+                }
+            }
+        }
+        let text = String::from_utf8(text).unwrap();
+        let ids = tokenizer.encode(&text, false, false);
+        let total = ids.iter().fold(0.0, |sum, &id| sum + score(id as usize));
+        assert_eq!(total, best[text.len()], "{text}");
+        let spelled: Vec<u8> = ids
+            .iter()
+            .flat_map(|&id| tokens[id as usize].clone())
+            .collect();
+        assert_eq!(spelled, text.as_bytes());
+    }
+}
+
 #[test]
 fn unigrams_spell_what_they_lack_in_bytes() {
     // The unknown token, the end, a letter, and the bytes up to `last`.
