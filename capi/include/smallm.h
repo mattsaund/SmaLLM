@@ -383,6 +383,14 @@ int32_t smallm_request(smallm_session *session, const char *request, smallm_piec
  */
 int32_t smallm_model_load_encoders(const smallm_model *model, const char *path, uint32_t n_threads);
 
+/*
+ * The same, with most of the work on a device, which is numbered as in
+ * smallm_session_params. What the GPU cannot do, or has no room for, runs on the
+ * threads.
+ */
+int32_t smallm_model_load_encoders_on(const smallm_model *model, const char *path, uint32_t n_threads,
+                                      uint32_t device);
+
 /* Whether the model sees images, or hears sounds, once its encoders are open. */
 bool smallm_model_sees(const smallm_model *model);
 bool smallm_model_hears(const smallm_model *model);

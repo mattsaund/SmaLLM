@@ -19,10 +19,11 @@ use super::mixers::DeviceMamba;
 use super::record::{
     DeviceEmbedding, DeviceFfn, DeviceLayer, DeviceMixer, DeviceModel, DeviceOutput, FEW,
     MOST_EXPERT_TILE, RANGES, Recorder, Scratch, Shape, TOP, Wanted, argument_bytes, expert_slots,
-    expert_tile, padded, top_pairs,
+    expert_tile, padded, tiled_heads, top_pairs,
 };
 use super::states::StateLayout;
 use crate::error::Result;
+use crate::gguf::Mapping;
 use crate::gpu::program::{Compiled, Place, Program, Span};
 use crate::gpu::{self, Backend, DeviceInfo, DeviceKind, Feature};
 use crate::model::Model;
@@ -117,6 +118,9 @@ struct Row {
     /// end of its part where rows attend both ways.
     end: u32,
     temperature: f32,
+    /// The first position that it sees, in a block of an encoder that sees a
+    /// part of the image. Zero elsewhere.
+    first: u32,
 }
 
 /// Where a row of a batch stands in its conversation, as the shaders of the
@@ -179,15 +183,169 @@ struct Recorded {
     used: u64,
 }
 
+/// The memory that batches of up to so many rows work in.
+#[derive(Default)]
+struct Buffers {
+    /// The most rows of a batch.
+    batch: usize,
+    scratch: Scratch,
+    /// Memory that the scratch buffers are in.
+    blocks: Vec<Span>,
+    rope_starts: Vec<usize>,
+    /// Where the CPU writes what the first layer reads: the hidden state
+    /// itself, or memory that is copied there when the CPU cannot write to
+    /// that. Then the same times the first gains, for a few rows.
+    written: [Span; 2],
+    copied: bool,
+    /// Whether the logits cross a slow bus, and whether the most likely tokens
+    /// are found on the device where sampling needs no more of them.
+    slow: bool,
+    picks_top: bool,
+}
+
+impl Buffers {
+    /// The memory for batches of up to `batch` rows. `turning` are the elements
+    /// that rotate under each set of rotary settings.
+    fn new(
+        device: &mut dyn Backend,
+        model: &DeviceModel,
+        batch: usize,
+        turning: &[usize],
+        place: (&DeviceInfo, bool, &StateLayout),
+    ) -> Result<Buffers> {
+        let mut buffers = Buffers {
+            batch,
+            ..Buffers::default()
+        };
+        match buffers.allocate(device, model, turning, place) {
+            Ok(()) => Ok(buffers),
+            // What was found goes again where there is no room for the rest.
+            Err(error) => {
+                buffers.free(device);
+                Err(error)
+            }
+        }
+    }
+
+    fn free(&mut self, device: &mut dyn Backend) {
+        for block in self.blocks.drain(..) {
+            device.free(block);
+        }
+    }
+
+    fn allocate(
+        &mut self,
+        device: &mut dyn Backend,
+        model: &DeviceModel,
+        turning: &[usize],
+        (info, matrices, layout): (&DeviceInfo, bool, &StateLayout),
+    ) -> Result<()> {
+        let batch = self.batch;
+        let config = &model.config;
+        let d = padded(config.n_embd);
+        let few = batch.min(FEW);
+        let when = |wanted: bool, floats: usize| if wanted { floats } else { 0 };
+        let sizes = Sizes::new(model, batch, matrices);
+        let block = device.allocate(sizes.bytes(), Place::Device)?;
+        self.blocks.push(block);
+        let mut scratch = sizes.place(&block);
+
+        // What the CPU writes.
+        let mut rope_floats = 0;
+        for dims in turning {
+            self.rope_starts.push(rope_floats);
+            rope_floats += batch * dims;
+        }
+        let embeds = model.embedding.is_some();
+        let row_floats = batch * size_of::<Row>() / 4;
+        let part_floats = batch * size_of::<Part>() / 4;
+        // Where the device makes the embeddings, rows of floats may still take
+        // the place of some, which the CPU writes.
+        let upload_sizes = [
+            row_floats,
+            when(model.layers.iter().any(|layer| layer.windowed), row_floats),
+            batch,
+            rope_floats,
+            batch * d,
+            few * d,
+            when(!layout.is_empty(), part_floats),
+            batch * given_inputs(model),
+            batch * d * deepstack_layers(model).count(),
+        ];
+        let upload = device.allocate(total_bytes(&upload_sizes), Place::Upload)?;
+        self.blocks.push(upload);
+        let [
+            rows,
+            windows,
+            tokens,
+            tables,
+            written,
+            gained,
+            parts,
+            embedded,
+            deepstack,
+        ] = cut(&upload, upload_sizes);
+        (scratch.rows, scratch.windows) = (rows, windows);
+        (scratch.tokens, scratch.rope) = (tokens, tables);
+        (scratch.parts, scratch.embedded) = (parts, embedded);
+        scratch.deepstack = deepstack;
+        scratch.layer_rows = batch;
+        let copied = embeds || !device.upload_is_local();
+        match copied {
+            false => (scratch.x, scratch.gained) = (written, gained),
+            true => {
+                let x_sizes = [batch * d, few * d];
+                let x = device.allocate(total_bytes(&x_sizes), Place::Device)?;
+                self.blocks.push(x);
+                [scratch.x, scratch.gained] = cut(&x, x_sizes);
+            }
+        }
+        (self.written, self.copied) = ([written, gained], copied && !embeds);
+
+        // What the CPU reads: what the output makes, or the hidden state itself
+        // where other layers follow elsewhere.
+        let last = model.output.is_some();
+        let output = when(last, few * config.n_vocab).max(batch * d);
+        if last {
+            scratch.output = device.allocate(float_bytes(output), Place::Device)?;
+            self.blocks.push(scratch.output);
+        }
+        scratch.seen = scratch.output;
+        if !device.unified() {
+            scratch.seen = device.allocate(float_bytes(output), Place::Readback)?;
+            self.blocks.push(scratch.seen);
+        }
+        if last && !device.unified() {
+            let logits = scratch.output.floats(0, config.n_vocab.min(output));
+            self.slow = copy_time(device, logits, scratch.seen)? > SLOW_COPY;
+        }
+        // The lists of the most likely tokens, where the logits are slow to
+        // read, and in tests on any device that has the kernel. Logits that
+        // the CPU turns into others keep their order only through the plain
+        // ones.
+        self.picks_top = (self.slow || cfg!(test))
+            && last
+            && config.logit_sigmoid.is_none()
+            && gpu::has(info, Feature::Top);
+        if self.picks_top {
+            let (first, second) = top_pairs(config.n_vocab);
+            let sizes = [2 * FEW * first, 2 * FEW * second];
+            let block = device.allocate(total_bytes(&sizes), Place::Device)?;
+            self.blocks.push(block);
+            let [a, b] = cut(&block, sizes);
+            scratch.top = [a, b];
+        }
+        self.scratch = scratch;
+        Ok(())
+    }
+}
+
 /// Runs some layers of a model on a device.
 pub struct Runner {
     device: SharedDevice,
     info: DeviceInfo,
     model: DeviceModel,
-    scratch: Scratch,
-    /// Memory that the scratch buffers are in.
-    blocks: Vec<Span>,
-    batch: usize,
+    buffers: Buffers,
     subgroup: u32,
     matrices: bool,
     at_once: usize,
@@ -203,17 +361,7 @@ pub struct Runner {
     shared_memory: usize,
     cores: usize,
     fused_activation: usize,
-    pieces: usize,
-    /// Whether the logits cross a slow bus, so that the most likely tokens
-    /// are found on the device where sampling needs no more of them.
-    picks_top: bool,
     unified: bool,
-    rope_starts: Vec<usize>,
-    /// Where the CPU writes what the first layer reads: the hidden state
-    /// itself, or memory that is copied there when the CPU cannot write to
-    /// that. Then the same times the first gains, for a few rows.
-    written: [Span; 2],
-    copied: bool,
     /// The gains of the first norm, when it is taken apart.
     first_gain: Vec<f32>,
     /// Where each conversation's states of these layers are.
@@ -296,6 +444,7 @@ impl Runner {
             state_end,
             inputs,
             altup,
+            precise: false,
         };
         model.take_norms_apart(device.fuses_recurrent());
         let first_gain = match model.first_gain() {
@@ -304,112 +453,163 @@ impl Runner {
         };
         let layout = Arc::new(layout);
         Runner::with(
-            device,
+            Arc::new(Mutex::new(device)),
             info.clone(),
             model,
             batch,
-            rope,
+            &rope.dims().collect::<Vec<usize>>(),
             (first_gain, layout),
         )
     }
 
-    /// Makes the buffers.
+    /// Loads the blocks of an encoder onto a device, with the settings and the
+    /// weights that `blocks.rs` makes of them. `turning` numbers of each head
+    /// rotate.
+    pub fn of_blocks(
+        (device, info): (SharedDevice, &DeviceInfo),
+        map: &Mapping,
+        (config, loader, layers): (Config, Loader, Vec<DeviceLayer>),
+        batch: usize,
+        turning: usize,
+    ) -> Result<Runner> {
+        let weights = loader.load(&mut **lock(&device), map)?;
+        let layout = Arc::new(StateLayout::new(&config, 0..0));
+        let model = DeviceModel {
+            config,
+            layers,
+            embedding: None,
+            output: None,
+            weights,
+            // Every block computes all rows to its end.
+            state_end: usize::MAX,
+            inputs: None,
+            altup: None,
+            precise: true,
+        };
+        let nothing = (Vec::new(), layout);
+        Runner::with(device, info.clone(), model, batch, &[turning], nothing)
+    }
+
+    /// The most rows of a batch.
+    pub fn batch(&self) -> usize {
+        self.buffers.batch
+    }
+
+    /// Makes room for batches of `rows` rows of an encoder. After an error there
+    /// is room for none.
+    pub fn reserve(&mut self, rows: usize, turning: usize) -> Result<()> {
+        let mut device = lock(&self.device);
+        device.wait()?;
+        // The programs have the places of the old buffers.
+        for (_, recorded) in self.programs.drain() {
+            device.discard(recorded.compiled);
+            device.free(recorded.arguments);
+        }
+        // Those go first, since there may not be room for both.
+        self.buffers.free(&mut **device);
+        self.buffers = Buffers::default();
+        let place = (&self.info, self.matrices, &*self.layout);
+        self.buffers = Buffers::new(&mut **device, &self.model, rows, &[turning], place)?;
+        Ok(())
+    }
+
+    /// Writes the rows of an image, `x`, for the blocks of an encoder. `angles`
+    /// are those of each row, and `sees` says which rows a row sees in the
+    /// blocks that do not see all of them.
+    pub fn write_rows(
+        &self,
+        cache: &DeviceCache,
+        x: &[f32],
+        angles: &[f32],
+        sees: &dyn Fn(usize) -> Range<usize>,
+    ) -> Result<()> {
+        let (d, buffers) = (self.model.config.n_embd, &self.buffers);
+        let count = x.len() / d;
+        assert!(count <= buffers.batch, "rows that fit");
+        let mut device = lock(&self.device);
+        device.wait()?;
+        let (table, pages) = cache.table();
+        let windowed = buffers.scratch.windows.bytes > 0;
+        let rows: *mut Row = device.mapped(&buffers.scratch.rows).cast();
+        for position in 0..count {
+            let row = |sees: Range<usize>| Row {
+                table,
+                stride: pages as u32,
+                position: position as u32,
+                end: sees.end as u32,
+                temperature: 1.0,
+                first: sees.start as u32,
+            };
+            // SAFETY: there is room for every row of a batch in either list, and
+            // the device is idle. So it is below.
+            unsafe {
+                rows.add(position).write_volatile(row(0..count));
+                if windowed {
+                    let windows: *mut Row = device.mapped(&buffers.scratch.windows).cast();
+                    windows.add(position).write_volatile(row(sees(position)));
+                }
+            }
+        }
+        let room = buffers.scratch.rope.bytes as usize / 4;
+        assert!(angles.len() <= room, "the angles of so many rows");
+        let rope: *mut f32 = device.mapped(&buffers.scratch.rope).cast();
+        let written: *mut f32 = device.mapped(&buffers.written[0]).cast();
+        // SAFETY: the buffers have room for the angles, and for padded rows.
+        unsafe {
+            std::ptr::copy_nonoverlapping(angles.as_ptr(), rope, angles.len());
+            for (index, row) in x.chunks_exact(d).enumerate() {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), written.add(index * padded(d)), d);
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs blocks `part` of an encoder on the `rows` rows that were written, or
+    /// that the blocks before them left. `ends` says whether they are the first
+    /// ones and the last ones, whose rows [`take_rows`](Self::take_rows) gives.
+    pub fn run_part(&mut self, rows: usize, part: Range<usize>, ends: (bool, bool)) -> Result<()> {
+        let shape = Shape {
+            rows,
+            single: rows == 1,
+            whole: true,
+            layers: true,
+            part,
+            goes_on: !ends.0,
+            given: false,
+            deepstack: false,
+            wanted: match ends.1 {
+                true => Wanted::Through,
+                false => Wanted::State,
+            },
+        };
+        let compiled = self.program(&shape)?;
+        let mut device = lock(&self.device);
+        device.submit(compiled)?;
+        device.wait()?;
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// The settings of the model, or those that an encoder's blocks have.
+    pub fn config(&self) -> &Config {
+        &self.model.config
+    }
+
+    /// Makes the buffers. `turning` are the elements that rotate under each set
+    /// of rotary settings.
     fn with(
-        mut device: Box<dyn Backend>,
+        shared: SharedDevice,
         info: DeviceInfo,
         model: DeviceModel,
         batch: usize,
-        rope: &RopeTables,
+        turning: &[usize],
         (first_gain, layout): (Vec<f32>, Arc<StateLayout>),
     ) -> Result<Runner> {
-        let config = &model.config;
-        let d = padded(config.n_embd);
-        let few = batch.min(FEW);
+        let mut device = lock(&shared);
         let matrices = device.multiplies_matrices() && batch > FEW;
-        let sizes = Sizes::new(&model, batch, matrices);
-        let block = device.allocate(sizes.bytes(), Place::Device)?;
-        let mut scratch = sizes.place(&block);
-        let mut blocks = vec![block];
-
-        // What the CPU writes.
-        let mut rope_starts = Vec::new();
-        let mut rope_floats = 0;
-        for dims in rope.dims() {
-            rope_starts.push(rope_floats);
-            rope_floats += batch * dims;
-        }
-        let embeds = model.embedding.is_some();
-        let when = |wanted: bool, floats: usize| if wanted { floats } else { 0 };
-        let row_floats = batch * size_of::<Row>() / 4;
-        let part_floats = batch * size_of::<Part>() / 4;
-        // Where the device makes the embeddings, rows of floats may still take
-        // the place of some, which the CPU writes.
-        let upload_sizes = [
-            row_floats,
-            batch,
-            rope_floats,
-            batch * d,
-            few * d,
-            when(!layout.is_empty(), part_floats),
-            batch * given_inputs(&model),
-            batch * d * deepstack_layers(&model).count(),
-        ];
-        let upload = device.allocate(total_bytes(&upload_sizes), Place::Upload)?;
-        blocks.push(upload);
-        let [
-            rows,
-            tokens,
-            tables,
-            written,
-            gained,
-            parts,
-            embedded,
-            deepstack,
-        ] = cut(&upload, upload_sizes);
-        (scratch.rows, scratch.tokens, scratch.rope) = (rows, tokens, tables);
-        (scratch.parts, scratch.embedded) = (parts, embedded);
-        scratch.deepstack = deepstack;
-        scratch.layer_rows = batch;
-        let copied = embeds || !device.upload_is_local();
-        match copied {
-            false => (scratch.x, scratch.gained) = (written, gained),
-            true => {
-                let x_sizes = [batch * d, few * d];
-                let x = device.allocate(total_bytes(&x_sizes), Place::Device)?;
-                blocks.push(x);
-                [scratch.x, scratch.gained] = cut(&x, x_sizes);
-            }
-        }
-        // What the CPU reads.
-        let last = model.output.is_some();
-        let output = when(last, few * config.n_vocab).max(batch * d);
-        scratch.output = device.allocate(float_bytes(output), Place::Device)?;
-        blocks.push(scratch.output);
-        let mut slow = false;
-        scratch.seen = scratch.output;
+        let place = (&info, matrices, &*layout);
+        let buffers = Buffers::new(&mut **device, &model, batch, turning, place)?;
         let unified = device.unified();
-        if !unified {
-            scratch.seen = device.allocate(float_bytes(output), Place::Readback)?;
-            blocks.push(scratch.seen);
-            let logits = scratch.output.floats(0, config.n_vocab.min(output));
-            slow = copy_time(&mut *device, logits, scratch.seen)? > SLOW_COPY;
-        }
-        // The lists of the most likely tokens, where the logits are slow to
-        // read, and in tests on any device that has the kernel. Logits that
-        // the CPU turns into others keep their order only through the plain
-        // ones.
-        let picks_top = (slow || cfg!(test))
-            && last
-            && config.logit_sigmoid.is_none()
-            && gpu::has(&info, Feature::Top);
-        if picks_top {
-            let (first, second) = top_pairs(config.n_vocab);
-            let sizes = [2 * FEW * first, 2 * FEW * second];
-            let block = device.allocate(total_bytes(&sizes), Place::Device)?;
-            blocks.push(block);
-            let [a, b] = cut(&block, sizes);
-            scratch.top = [a, b];
-        }
         // A driver that runs on the CPU gains nothing from the timing, and
         // compiles each shape's shaders slowly.
         let tuning = match info.kind {
@@ -431,19 +631,12 @@ impl Runner {
             shared_memory: device.shared_memory(),
             cores: device.cores(),
             fused_activation: device.fused_activation(),
-            pieces: if slow { PIECES } else { 1 },
-            picks_top,
             unified,
             matrices,
-            device: Arc::new(Mutex::new(device)),
+            device: Arc::clone(&shared),
             info,
             model,
-            scratch,
-            blocks,
-            batch,
-            rope_starts,
-            written: [written, gained],
-            copied: copied && !embeds,
+            buffers,
             first_gain,
             layout,
             programs: HashMap::new(),
@@ -493,6 +686,11 @@ impl Runner {
         &self.info
     }
 
+    /// All of the layers here, by their place among them.
+    fn all(&self) -> Range<usize> {
+        0..self.model.layers.len()
+    }
+
     /// The layers that it runs.
     pub fn layers(&self) -> Range<usize> {
         let layers = &self.model.layers;
@@ -504,7 +702,7 @@ impl Runner {
     /// Whether this finds the most likely tokens of logits on the device,
     /// for [`Goal::Top`]: where the logits cross a slow bus.
     pub fn picks_top(&self) -> bool {
-        self.picks_top
+        self.buffers.picks_top
     }
 
     pub fn embeds(&self) -> bool {
@@ -513,16 +711,20 @@ impl Runner {
 
     /// Bytes of device memory that the weights and buffers take.
     pub fn bytes(&self) -> u64 {
-        let blocks: u64 = self.blocks.iter().map(|block| block.bytes).sum();
+        let blocks: u64 = self.buffers.blocks.iter().map(|block| block.bytes).sum();
         self.model.weights.bytes() + blocks
     }
 
     /// An empty cache for a conversation.
     pub fn new_cache(&self) -> DeviceCache {
         let layers = &self.model.layers;
+        // The blocks of an encoder all have the same number.
+        let is_first = |at: usize| at == 0 || layers[at - 1].index != layers[at].index;
         let shapes: Vec<LayerShape> = layers
             .iter()
-            .filter(|layer| layer.spec.owns_kv())
+            .enumerate()
+            .filter(|(at, layer)| layer.spec.owns_kv() && is_first(*at))
+            .map(|(_, layer)| layer)
             .map(|layer| LayerShape {
                 layer: layer.index,
                 heads: layer.spec.n_head_kv,
@@ -546,7 +748,7 @@ impl Runner {
         goal: Goal<'_>,
     ) -> Result<()> {
         let count: usize = parts.iter().map(|part| part.tokens.len()).sum();
-        assert!(count <= self.batch, "a batch that fits");
+        assert!(count <= self.buffers.batch, "a batch that fits");
         for part in parts.iter_mut() {
             let end = part.first_position + part.tokens.len();
             part.cache.reserve(part.first_position, end)?;
@@ -556,6 +758,8 @@ impl Runner {
             single: parts.iter().all(|part| part.tokens.len() == 1),
             whole: parts.len() == 1,
             layers: true,
+            part: self.all(),
+            goes_on: false,
             given: self.embeds() && matches!(input, Input::Rows(_)),
             deepstack: deepstack_layers(&self.model).next().is_some()
                 && parts.iter().any(|part| self.deepens(part)),
@@ -639,13 +843,15 @@ impl Runner {
             let next = rows[at..].iter().zip(first..);
             let together = next
                 .take_while(|(row, want)| **row == *want)
-                .take(FEW.min(self.batch));
+                .take(FEW.min(self.buffers.batch));
             let count = together.count();
             let shape = Shape {
                 rows: self.rows,
                 single: false,
                 whole: false,
                 layers: false,
+                part: 0..0,
+                goes_on: false,
                 given: false,
                 deepstack: false,
                 wanted: Wanted::Logits(first..first + count),
@@ -669,7 +875,7 @@ impl Runner {
 
     /// Reads what the last program gave, from float `from` on.
     fn read(&self, from: usize, out: &mut [f32]) {
-        self.read_from(&self.scratch.seen, from, out);
+        self.read_from(&self.buffers.scratch.seen, from, out);
     }
 
     fn read_from(&self, seen: &Span, from: usize, out: &mut [f32]) {
@@ -688,8 +894,8 @@ impl Runner {
     pub fn take_rows(&self, x: &mut [f32]) {
         let d = self.model.config.n_embd;
         let from = match self.unified {
-            true => self.scratch.x,
-            false => self.scratch.seen,
+            true => self.buffers.scratch.x,
+            false => self.buffers.scratch.seen,
         };
         for (index, row) in x.chunks_exact_mut(d).take(self.rows).enumerate() {
             self.read_from(&from, index * padded(d), row);
@@ -706,11 +912,11 @@ impl Runner {
     ) {
         let config = &self.model.config;
         let (d, stride) = (config.n_embd, padded(config.n_embd));
-        let rows: *mut Row = device.mapped(&self.scratch.rows).cast();
-        let tokens: *mut u32 = device.mapped(&self.scratch.tokens).cast();
+        let rows: *mut Row = device.mapped(&self.buffers.scratch.rows).cast();
+        let tokens: *mut u32 = device.mapped(&self.buffers.scratch.tokens).cast();
         let states = !self.layout.is_empty();
         let places: *mut Part = match states {
-            true => device.mapped(&self.scratch.parts).cast(),
+            true => device.mapped(&self.buffers.scratch.parts).cast(),
             false => std::ptr::null_mut(),
         };
         let mut row = 0;
@@ -727,6 +933,7 @@ impl Runner {
                     position: position as u32,
                     end: if both_ways { end } else { position + 1 } as u32,
                     temperature,
+                    first: 0,
                 };
                 let place = Part {
                     states: part.cache.states(),
@@ -747,8 +954,8 @@ impl Runner {
                 row += 1;
             }
         }
-        let angles: *mut f32 = device.mapped(&self.scratch.rope).cast();
-        for (kind, start) in self.rope_starts.iter().enumerate() {
+        let angles: *mut f32 = device.mapped(&self.buffers.scratch.rope).cast();
+        for (kind, start) in self.buffers.rope_starts.iter().enumerate() {
             let table = rope.table(kind);
             // SAFETY: the buffer has room for a batch of every kind.
             unsafe {
@@ -756,8 +963,8 @@ impl Runner {
             }
         }
         let Input::Rows(x) = input else { return };
-        let out: *mut f32 = device.mapped(&self.written[0]).cast();
-        let gained: *mut f32 = device.mapped(&self.written[1]).cast();
+        let out: *mut f32 = device.mapped(&self.buffers.written[0]).cast();
+        let gained: *mut f32 = device.mapped(&self.buffers.written[1]).cast();
         for (index, hidden) in x.chunks_exact(d).take(row).enumerate() {
             // SAFETY: the buffer has room for a batch of padded rows, and the
             // other for a few.
@@ -781,7 +988,7 @@ impl Runner {
         };
         let width = self.model.config.n_layer * inputs.width;
         assert!(per_layer.len() >= count * width, "inputs of every row");
-        let out: *mut f32 = device.mapped(&self.scratch.embedded).cast();
+        let out: *mut f32 = device.mapped(&self.buffers.scratch.embedded).cast();
         for (row, given) in per_layer.chunks_exact(width).take(count).enumerate() {
             // SAFETY: the buffer has room for a batch of padded rows, and the
             // device is idle.
@@ -804,10 +1011,10 @@ impl Runner {
     fn write_deepstack(&self, device: &dyn Backend, parts: &[Rows<'_>]) {
         let config = &self.model.config;
         let (d, width, stride) = (config.n_embd, config.media_width(), padded(config.n_embd));
-        let out: *mut f32 = device.mapped(&self.scratch.deepstack).cast();
+        let out: *mut f32 = device.mapped(&self.buffers.scratch.deepstack).cast();
         for (number, layer) in deepstack_layers(&self.model).enumerate() {
             let at = config.deepstack_at(layer) * d;
-            let mut row = number * self.batch;
+            let mut row = number * self.buffers.batch;
             for part in parts {
                 let mut wide = part.embeddings.chunks_exact(width);
                 let deepens = self.deepens(part);
@@ -840,6 +1047,8 @@ impl Runner {
             single: rows == 1,
             whole: true,
             layers: true,
+            part: self.all(),
+            goes_on: false,
             given: false,
             deepstack: false,
             wanted: match all {
@@ -907,7 +1116,7 @@ impl Runner {
     fn record(&self, shape: &Shape, arguments: Span) -> (Program, Vec<u8>) {
         let mut recorder = Recorder {
             model: &self.model,
-            scratch: &self.scratch,
+            scratch: &self.buffers.scratch,
             subgroup: self.subgroup,
             matrices: self.matrices,
             at_once: self.at_once,
@@ -923,9 +1132,9 @@ impl Runner {
             shared_memory: self.shared_memory,
             cores: self.cores,
             fused_activation: self.fused_activation,
-            pieces: self.pieces,
+            pieces: if self.buffers.slow { PIECES } else { 1 },
             unified: self.unified,
-            rope_starts: &self.rope_starts,
+            rope_starts: &self.buffers.rope_starts,
             arguments,
             argument_bytes: Vec::new(),
             program: Program::new(),
@@ -933,13 +1142,15 @@ impl Runner {
             single: false,
             whole: false,
         };
-        if (self.copied || shape.given) && shape.layers {
-            let [x, gained] = self.written;
+        if (self.buffers.copied || shape.given) && shape.layers && !shape.goes_on {
+            let [x, gained] = self.buffers.written;
             let floats = shape.rows * padded(self.model.config.n_embd);
-            recorder.program.copy(x.floats(0, floats), self.scratch.x);
+            recorder
+                .program
+                .copy(x.floats(0, floats), self.buffers.scratch.x);
             if shape.rows <= FEW {
                 let gained = gained.floats(0, floats);
-                recorder.program.copy(gained, self.scratch.gained);
+                recorder.program.copy(gained, self.buffers.scratch.gained);
             }
         }
         recorder.pass(shape);
@@ -954,9 +1165,7 @@ impl Drop for Runner {
             device.discard(recorded.compiled);
             device.free(recorded.arguments);
         }
-        for block in self.blocks.drain(..) {
-            device.free(block);
-        }
+        self.buffers.free(&mut **device);
         self.model.weights.free(&mut **device);
     }
 }
@@ -1012,7 +1221,8 @@ impl Sizes {
     pub fn new(model: &DeviceModel, batch: usize, matrices: bool) -> Sizes {
         let config = &model.config;
         let (mut q_dim, mut kv_dim, mut n_ff, mut n_gates) = (0, 0, 0, 0);
-        let mut post_norms = false;
+        let mut query = 0;
+        let mut after = false;
         let mut latent = false;
         // The widest rows of each buffer of the other mixers.
         let mut mixed = [0; 7];
@@ -1039,6 +1249,7 @@ impl Sizes {
         for layer in &model.layers {
             q_dim = q_dim.max(padded(layer.spec.q_dim()));
             kv_dim = kv_dim.max(padded(layer.spec.kv_dim()));
+            query = query.max(tiled_heads(&layer.spec));
             if let Some(ffn) = &layer.ffn {
                 n_ff = n_ff.max(ffn.width(&model.weights));
             }
@@ -1083,7 +1294,7 @@ impl Sizes {
             if let Some(w) = &layer.beside {
                 widen(mamba(w));
             }
-            post_norms |= layer.attn_post_norm.is_some() || layer.ffn_post_norm.is_some();
+            after |= layer.attn_after.is_some() || layer.ffn_after.is_some();
         }
         // The inputs that layers have of their own: their gates go where
         // those of networks do, and the projection they are made of where
@@ -1115,7 +1326,7 @@ impl Sizes {
         };
         let mut update = match matrices {
             true => RANGES * each(d),
-            false => when(post_norms, rows * d),
+            false => when(after, rows * d),
         };
         // Gemma 3n's streams, their predictions, and LAuReL. The predictions'
         // place has the products that the streams are made of first, as
@@ -1154,7 +1365,7 @@ impl Sizes {
                 floats(kv_dim),
                 floats(kv_dim),
                 each(n_gates),
-                when(matrices, each(q_dim)),
+                when(matrices, each(query)),
                 floats(q_dim),
             ],
             network: experts_sizes(model, batch, matrices, each(n_ff)),

@@ -41,6 +41,13 @@ def check(model_path):
     session.clear()
     assert session.n_tokens == 0
 
+    try:
+        model.session(device=4096)
+    except smallm.SmallmError as error:
+        assert "GPU" in str(error)
+    else:
+        raise AssertionError("a session runs on a GPU that is not there")
+
     # High level: the same seedless greedy run gives the same text twice,
     # and the pieces handed to the callback add up to the result.
     pieces = []
@@ -171,7 +178,14 @@ def check_images(model_path, encoders_path):
         assert "encoders" in str(error)
     else:
         raise AssertionError("a model saw without its encoders")
-    model.load_encoders(encoders_path)
+    try:
+        model.load_encoders(encoders_path, device=4096)
+    except smallm.SmallmError as error:
+        assert "GPU" in str(error)
+    else:
+        raise AssertionError("encoders run on a GPU that is not there")
+    # On a GPU where there is one, and on the CPU otherwise.
+    model.load_encoders(encoders_path, device=smallm.DEVICE_AUTO)
     assert model.sees
     # Red above, blue below.
     red, blue = bytes([220, 20, 20]) * 64 * 32, bytes([20, 20, 220]) * 64 * 32

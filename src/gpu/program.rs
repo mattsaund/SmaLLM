@@ -65,7 +65,7 @@ pub enum Kernel {
     Norm,
     /// The activation of a feed-forward network.
     Gate,
-    /// Adds a bias to rows.
+    /// Adds a bias to rows, or keeps them between two limits.
     Bias,
     /// The embeddings of tokens, which are rows of a matrix.
     Embed,

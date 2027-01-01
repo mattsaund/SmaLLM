@@ -555,7 +555,8 @@ impl Backend for Metal {
         // `choose.metal` knows no groups and chooses by the weights, and
         // `heads.metal` has no slopes of ALiBi. Control vectors would take
         // the norm's kernel as it is, but were not tried here. Apple's GPUs
-        // read the logits where they are, so they need no `Top`.
+        // read the logits where they are, so they need no `Top`. The shaders
+        // have what encoders need, which was not tried here either.
         match feature {
             Feature::Gemma
             | Feature::Embeddings
@@ -563,7 +564,8 @@ impl Backend for Metal {
             | Feature::Latent
             | Feature::Steering
             | Feature::Alibi
-            | Feature::Top => false,
+            | Feature::Top
+            | Feature::Encoders => false,
         }
     }
 

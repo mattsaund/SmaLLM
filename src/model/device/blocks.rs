@@ -1,0 +1,428 @@
+//! The blocks of an encoder of images or sounds on a GPU.
+//!
+//! They are the blocks of a language model that reads both ways, so the
+//! programs of `record.rs` run them. A few things differ:
+//!
+//! - Nothing is kept from one block to the next. Every block writes its keys and
+//!   values to the cache of the same layer, which holds one image.
+//! - The angles of the rope are given for each row, since the rows of an image
+//!   turn by their line and by their column.
+//! - In some blocks a row sees only a window of the image.
+//! - The rows of an image come and go in one batch, as many as it has patches.
+//!   The buffers grow with the images. The blocks run a few at a time, so that
+//!   no program keeps a slow device for long.
+//!
+//! The CPU does what comes before the first block and after the last one
+//! (`media/vit.rs`), but for large products (`maps.rs`).
+
+use std::ops::Range;
+
+use super::bind::bind_norm;
+use super::cache::DeviceCache;
+use super::fresh;
+use super::load::{Loaded, Loader};
+use super::maps::{Opened, able};
+use super::plan::{BLOCK, budget};
+use super::record::{
+    After, DeviceAttention, DeviceDense, DeviceFfn, DeviceLayer, DeviceMixer, Limits, NormKind,
+};
+use super::runner::Runner;
+use crate::error::{Error, Result};
+use crate::gguf::Gguf;
+use crate::gpu::{DeviceChoice, DeviceInfo};
+use crate::model::config::{Activation, Config, LayerSpec, Rope};
+use crate::model::weights::{Linear, Norm};
+
+/// Products of two numbers that one program does at most, unless a single
+/// block has more. An RTX 4070 does so many in 40 milliseconds, and a card that is
+/// 50 times slower in the two seconds that Windows gives a program.
+const PRODUCTS: u64 = if cfg!(test) { 1 << 24 } else { 1 << 39 };
+
+/// The buffers have room for a multiple of so many rows.
+const ROWS: usize = 256;
+
+/// What all blocks of an encoder have in common.
+#[derive(Clone, Debug)]
+pub(crate) struct BlocksShape {
+    pub width: usize,
+    pub heads: usize,
+    /// Heads of keys and values, of which each may serve several of queries.
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    /// Whether the norms are LayerNorm rather than RMS norms.
+    pub layer_norm: bool,
+    pub eps: f32,
+    /// Whether each head's values are normalized, without gains.
+    pub value_norm: bool,
+    /// What the scores of attention are multiplied by.
+    pub score_scale: f32,
+    pub activation: Activation,
+}
+
+/// What the output of a half of a block goes through before it joins the rows.
+#[derive(Clone, Copy)]
+pub(crate) enum Scaled<'a> {
+    /// An RMS norm with these gains.
+    Norm(&'a [f32]),
+    /// These gains alone.
+    Gains(&'a [f32]),
+}
+
+/// The weights of a block.
+pub(crate) struct BlockWeights<'a> {
+    /// The norms before attention and before the network.
+    pub norms: [&'a Norm; 2],
+    pub q: &'a Linear,
+    pub k: &'a Linear,
+    pub v: &'a Linear,
+    pub out: &'a Linear,
+    /// The gains of RMS norms of the queries and of the keys, as many as a head
+    /// is wide or as all of them are.
+    pub qk_gains: [Option<&'a [f32]>; 2],
+    pub up: &'a Linear,
+    pub gate: Option<&'a Linear>,
+    pub down: &'a Linear,
+    /// What the output of attention and of the network goes through.
+    pub after: [Option<Scaled<'a>>; 2],
+    /// What the rows that the maps read and make are kept between.
+    pub limits: Option<Limits>,
+}
+
+/// How the numbers of a head turn by the angles of their row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Turns {
+    /// Not at all.
+    None,
+    /// All of them, each with its neighbor.
+    Neighbors,
+    /// Those in `span`, which has so many parts. The first half of each part
+    /// turns with its second.
+    Halves { span: Range<usize>, parts: usize },
+}
+
+impl Turns {
+    /// How many numbers of a head turn.
+    pub fn count(&self, head_dim: usize) -> usize {
+        match self {
+            Turns::None => 0,
+            Turns::Neighbors => head_dim,
+            Turns::Halves { span, .. } => span.len(),
+        }
+    }
+
+    /// The numbers of a head as the shaders take them: first those that turn,
+    /// where the first half turns with the second, and then the others. `None`
+    /// where they are in that order already.
+    ///
+    /// Queries and keys may both be put in another order, as that changes no
+    /// score. So one shader does for every kind of rope.
+    fn order(&self, head_dim: usize) -> Option<Vec<usize>> {
+        let Turns::Halves { span, parts } = self else {
+            return None;
+        };
+        let part = span.len() / parts;
+        let half = part / 2;
+        let starts = (0..*parts).map(|number| span.start + number * part);
+        let firsts: Vec<usize> = starts.flat_map(|start| start..start + half).collect();
+        let seconds = firsts.iter().map(|first| first + half);
+        let still = (0..head_dim).filter(|number| !span.contains(number));
+        let order: Vec<usize> = firsts.iter().copied().chain(seconds).chain(still).collect();
+        let sorted = order.iter().enumerate().all(|(at, number)| at == *number);
+        (!sorted).then_some(order)
+    }
+}
+
+/// What a pass over some of the blocks is given besides the rows.
+pub(crate) struct BlocksPass<'a> {
+    pub blocks: Range<usize>,
+    /// The cosine and the sine of each pair of numbers of a head that turn, for
+    /// each row.
+    pub angles: &'a [f32],
+    /// The rows that a row sees in the blocks that do not see all of them. It
+    /// sees itself at least.
+    pub sees: &'a dyn Fn(usize) -> Range<usize>,
+    /// The blocks whose rows are wanted.
+    pub taps: &'a [usize],
+}
+
+/// The blocks of an encoder on a device.
+pub(crate) struct DeviceBlocks {
+    runner: Runner,
+    /// The keys and values of the block that runs.
+    cache: DeviceCache,
+    turns: Turns,
+    /// Which blocks see only a part of the rows.
+    windowed: Vec<bool>,
+    /// The widest network of a block.
+    n_ff: usize,
+    /// Bytes that have to stay free on the device.
+    spare: u64,
+    /// Whether the device failed in the middle of a run.
+    failed: bool,
+}
+
+/// Bytes that the buffers for `rows` rows take, reckoned from the widest of
+/// them.
+fn row_bytes(rows: usize, width: usize, n_ff: usize) -> u64 {
+    (4 * rows * (10 * width + 3 * n_ff)) as u64
+}
+
+impl DeviceBlocks {
+    /// Loads the blocks onto a device of `choice` that has room for them, for
+    /// images of `rows` rows, and for `spare` bytes more. `None` where there is
+    /// none.
+    pub fn open(
+        file: &Gguf,
+        opened: &mut Opened,
+        (choice, spare): &(DeviceChoice, u64),
+        shape: &BlocksShape,
+        blocks: &[BlockWeights<'_>],
+        (turns, windowed): (Turns, Vec<bool>),
+        rows: usize,
+    ) -> Result<Option<DeviceBlocks>> {
+        let devices = able(choice);
+        if devices.is_empty() {
+            return Ok(None);
+        }
+        let mut spec = LayerSpec::plain(shape.heads, shape.kv_heads, shape.head_dim);
+        spec.rope_dims = turns.count(shape.head_dim);
+        spec.attention_scale = shape.score_scale;
+        let mut config = Config::plain(
+            file,
+            "clip",
+            0,
+            0,
+            shape.width,
+            vec![spec.clone(); blocks.len()],
+        );
+        config.causal = false;
+        config.layer_norm = shape.layer_norm;
+        config.norm_eps = shape.eps;
+        config.value_norm = shape.value_norm;
+        config.activation = shape.activation;
+        if turns == Turns::Neighbors {
+            config.rope = Rope::Pairs;
+        }
+        let mut loader = Loader::default();
+        let order = turns.order(shape.head_dim);
+        let layers = blocks.iter().zip(&windowed).map(|(weights, windowed)| {
+            let layer = bind_block(&mut loader, &spec, weights, order.as_deref());
+            DeviceLayer {
+                windowed: *windowed,
+                ..layer
+            }
+        });
+        let layers: Vec<DeviceLayer> = layers.collect();
+        let n_ff = blocks.iter().map(|w| w.up.rows).max().unwrap_or(0);
+
+        let rows = rows.next_multiple_of(ROWS);
+        let fits = |info: &DeviceInfo| {
+            let weights = loader.total(BLOCK, info.backend == "Metal");
+            weights + row_bytes(rows, shape.width, n_ff) + spare <= budget(info)
+        };
+        let Some(info) = devices.iter().find(|info| fits(info)) else {
+            return Ok(None);
+        };
+        let map = file.mapping();
+        let turning = spec.rope_dims;
+        let device = (opened.device(info)?, info);
+        let runner = Runner::of_blocks(device, map, (config, loader, layers), rows, turning)?;
+        // What was read of the file to copy it is not needed here any more.
+        map.forget();
+        Ok(Some(DeviceBlocks {
+            cache: runner.new_cache(),
+            runner,
+            turns,
+            windowed,
+            n_ff,
+            spare: *spare,
+            failed: false,
+        }))
+    }
+
+    /// Whether these blocks can run with such a rope, and with so many that see
+    /// only a part of the rows.
+    pub fn takes(&self, turns: &Turns, windowed: &[bool]) -> bool {
+        self.turns == *turns && self.windowed == windowed
+    }
+
+    /// The device that they run on.
+    pub fn info(&self) -> &DeviceInfo {
+        self.runner.info()
+    }
+
+    /// Whether it has failed, so that it is not to be asked again.
+    pub fn has_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Runs blocks over `x`, the rows of an image, in place. Returns the block
+    /// that comes next. That is one before their end where the device failed or
+    /// has no room for so many rows, and `x` has what that block reads. `tap` is
+    /// called with the rows after each of the blocks `pass.taps`.
+    pub fn run(
+        &mut self,
+        x: &mut [f32],
+        pass: &BlocksPass<'_>,
+        tap: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<usize> {
+        let blocks = pass.blocks.clone();
+        let Ok(at_once) = self.start(x, pass) else {
+            return Ok(blocks.start);
+        };
+        let count = x.len() / self.runner.config().n_embd;
+        // The block that runs next, and the one that `x` is for.
+        let (mut first, mut taken) = (blocks.start, blocks.start);
+        while first < blocks.end {
+            let tapped = (first..blocks.end).find(|block| pass.taps.contains(block));
+            let stop = tapped.map_or(blocks.end, |block| block + 1);
+            let part = first..(first + at_once).min(stop);
+            let ends = (first == blocks.start, part.end == stop);
+            first = part.end;
+            if self.runner.run_part(count, part, ends).is_err() {
+                self.failed = true;
+                return Ok(taken);
+            }
+            if ends.1 {
+                self.runner.take_rows(x);
+                taken = stop;
+                if let Some(block) = tapped {
+                    tap(block, x)?;
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Makes room for the rows `x` and writes them to the device. Returns how
+    /// many blocks a program is to run.
+    fn start(&mut self, x: &[f32], pass: &BlocksPass<'_>) -> Result<usize> {
+        let config = self.runner.config();
+        let spec = &config.layers[0];
+        let (width, turning) = (config.n_embd, spec.rope_dims);
+        let count = x.len() / width;
+        // What a block takes: its maps for every row, and a score and a sum for
+        // every two rows and every number of the queries and values.
+        let maps = width * (2 * spec.q_dim() + 2 * spec.kv_dim() + 3 * self.n_ff);
+        let products = count as u64 * (maps + 2 * count * spec.q_dim()) as u64;
+        let at_once = (PRODUCTS / products.max(1)).clamp(1, 1 << 16) as usize;
+
+        let room = self.runner.batch();
+        if count > room {
+            let more = count.next_multiple_of(ROWS);
+            let bytes = |rows: usize| row_bytes(rows, width, self.n_ff);
+            let taken = bytes(more) - bytes(room) + self.spare;
+            let now = fresh(std::slice::from_ref(self.runner.info()));
+            if now.first().is_none_or(|info| taken > budget(info)) {
+                return Err(Error::unsupported("an image of so many rows, on a GPU"));
+            }
+            self.runner.reserve(more, turning)?;
+        }
+        self.cache.reserve(0, count)?;
+        self.runner
+            .write_rows(&self.cache, x, pass.angles, pass.sees)?;
+        Ok(at_once)
+    }
+}
+
+/// Adds the weights of a block to what is to be loaded. `order` is the order of
+/// the numbers of a head that the rope asks for, if it is not that of the file.
+fn bind_block(
+    loader: &mut Loader,
+    spec: &LayerSpec,
+    w: &BlockWeights<'_>,
+    order: Option<&[usize]>,
+) -> DeviceLayer {
+    let width = spec.head_dim;
+    // The numbers of all heads of `rows` in that order.
+    let ordered = |order: &[usize], rows: usize| -> Vec<usize> {
+        let heads = (0..rows).step_by(width);
+        heads
+            .flat_map(|head| order.iter().map(move |number| head + number))
+            .collect()
+    };
+    let turned = |loader: &mut Loader, map: &Linear| match order {
+        Some(order) => loader.gathered(map, ordered(order, map.rows)),
+        None => loader.matrix(map),
+    };
+    let (q, k) = (turned(loader, w.q), turned(loader, w.k));
+    let norm = |loader: &mut Loader, gains: Option<&[f32]>| {
+        let gains = gains?;
+        let kind = match gains.len() == width {
+            true => NormKind::Head,
+            false => NormKind::Row,
+        };
+        let loaded = match order {
+            Some(order) => {
+                let ordered = ordered(order, gains.len());
+                let values = ordered.iter().map(|&number| gains[number]);
+                loader.floats(&values.collect::<Vec<f32>>())
+            }
+            None => loader.floats(gains),
+        };
+        Some((loaded, kind))
+    };
+    let [q_gains, k_gains] = w.qk_gains;
+    let (q_norm, k_norm) = (norm(loader, q_gains), norm(loader, k_gains));
+    let after = |loader: &mut Loader, scaled: Option<Scaled<'_>>| match scaled? {
+        Scaled::Norm(gains) => Some(After::Norm(loader.floats(gains))),
+        Scaled::Gains(gains) => Some(After::Gains(loader.floats(gains))),
+    };
+    let v: Loaded = loader.matrix(w.v);
+    DeviceLayer {
+        // All blocks have the cache of layer 0, and none has another one after
+        // it that takes its norm apart.
+        index: 0,
+        spec: spec.clone(),
+        rope_kind: 0,
+        attn_norm: Some(bind_norm(loader, w.norms[0])),
+        mixer: DeviceMixer::Attention(DeviceAttention {
+            q,
+            kv: Some((k, Some(v))),
+            q_norm,
+            k_norm,
+            gate: None,
+            sinks: None,
+            out: loader.matrix(w.out),
+        }),
+        beside: None,
+        attn_after: after(loader, w.after[0]),
+        ffn_norm: Some(bind_norm(loader, w.norms[1])),
+        ffn: Some(DeviceFfn::Dense(DeviceDense {
+            gate: w.gate.map(|gate| loader.matrix(gate)),
+            up: loader.matrix(w.up),
+            down: loader.matrix(w.down),
+        })),
+        ffn_after: after(loader, w.after[1]),
+        attn_apart: None,
+        ffn_apart: None,
+        state: 0,
+        per_layer: None,
+        output_scale: None,
+        altup: None,
+        direction: None,
+        windowed: false,
+        limits: w.limits.map(Box::new),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rope_of_any_kind_becomes_halves() {
+        assert_eq!(Turns::None.order(8), None);
+        assert_eq!(Turns::Neighbors.order(8), None);
+        let halves = |span: Range<usize>, parts| Turns::Halves { span, parts };
+        assert_eq!(halves(0..8, 1).order(8), None);
+        // Two parts, each with halves of its own.
+        let order = halves(0..8, 2).order(8).unwrap();
+        assert_eq!(order, [0, 1, 4, 5, 2, 3, 6, 7]);
+        // Numbers that do not turn come last.
+        let order = halves(2..6, 1).order(8).unwrap();
+        assert_eq!(order, [2, 3, 4, 5, 0, 1, 6, 7]);
+        assert_eq!(halves(0..4, 1).order(8), None);
+        assert_eq!(halves(2..6, 1).count(8), 4);
+    }
+}

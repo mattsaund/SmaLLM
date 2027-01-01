@@ -50,6 +50,8 @@ pub enum Activation {
     /// GELU with the error function, which [`Gelu`](Activation::Gelu)
     /// approximates (ModernBERT).
     GeluExact,
+    /// GELU's quick form, `x * sigmoid(1.702 * x)`, of CLIP's encoders of images.
+    GeluQuick,
     /// OpenAI's SwiGLU (gpt-oss): the gate is capped at 7 and goes through
     /// `x * sigmoid(1.702 * x)`, and the up projection is clamped to
     /// `[-7, 7]` and has one added.

@@ -172,6 +172,80 @@ pub enum DeviceMixer {
     None,
 }
 
+/// What a half of a block puts out goes through before it joins the hidden
+/// state.
+#[derive(Clone, Copy)]
+pub enum After {
+    /// An RMS norm with these gains.
+    Norm(Loaded),
+    /// These gains alone, which some encoders of images have (LayerScale).
+    Gains(Loaded),
+}
+
+impl After {
+    fn gains(self) -> Loaded {
+        match self {
+            After::Norm(gains) | After::Gains(gains) => gains,
+        }
+    }
+
+    /// The part of the norm's shader that does it.
+    fn part(self) -> u32 {
+        match self {
+            After::Norm(_) => 2,
+            After::Gains(_) => 1024,
+        }
+    }
+}
+
+/// The least and the most that the numbers of a row may be.
+pub type Limit = (f32, f32);
+
+/// What the rows that a block's maps read and make are kept between, where it
+/// has such limits (Gemma 4's encoder of images). Maps that read the same rows
+/// have the same limits for them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// What the query, key and value maps read, and what each of them makes.
+    pub heads: Limit,
+    pub q: Limit,
+    pub k: Limit,
+    pub v: Limit,
+    /// What the output map of attention reads and makes.
+    pub attended: Limit,
+    pub out: Limit,
+    /// What the up and gate maps read, and what each of them makes.
+    pub network: Limit,
+    pub up: Limit,
+    pub gate: Limit,
+    /// What the down map reads and makes.
+    pub act: Limit,
+    pub down: Limit,
+}
+
+/// How rows are stored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    Floats,
+    /// Tiles of half floats, which a product with many rows reads.
+    Tiles,
+    /// The tiles that it makes, whose numbers are 16 times smaller than they
+    /// should be.
+    Products,
+}
+
+/// What the output of a half of a block goes through on its way to the hidden
+/// state.
+#[derive(Clone, Copy, Default)]
+pub(super) struct End {
+    /// It is kept between these first.
+    pub limit: Option<Limit>,
+    pub after: Option<After>,
+    /// What the hidden state is multiplied by once the output has joined it,
+    /// at the end of a block of Gemma 4.
+    pub scale: Option<f32>,
+}
+
 /// A block.
 pub struct DeviceLayer {
     /// Its number in the model.
@@ -183,11 +257,11 @@ pub struct DeviceLayer {
     pub mixer: DeviceMixer,
     /// A Mamba block beside attention, which reads the same (Falcon-H1).
     pub beside: Option<DeviceMamba>,
-    pub attn_post_norm: Option<Loaded>,
+    pub attn_after: Option<After>,
     pub ffn_norm: Option<DeviceNorm>,
     /// `None` for blocks that are their mixer alone (Mamba).
     pub ffn: Option<DeviceFfn>,
-    pub ffn_post_norm: Option<Loaded>,
+    pub ffn_after: Option<After>,
     /// The gains of the two norms, where a few rows take them apart.
     pub attn_apart: Option<Loaded>,
     pub ffn_apart: Option<Loaded>,
@@ -201,6 +275,11 @@ pub struct DeviceLayer {
     pub altup: Option<DeviceAltupLayer>,
     /// What a control vector adds to its output.
     pub direction: Option<Loaded>,
+    /// Whether each row sees only the part of the others that the CPU says
+    /// for it, as in the windows of an encoder of images.
+    pub windowed: bool,
+    /// What its rows are kept between.
+    pub limits: Option<Box<Limits>>,
 }
 
 impl DeviceLayer {
@@ -259,6 +338,9 @@ pub struct DeviceModel {
     pub inputs: Option<DeviceInputs>,
     /// The residual streams of Gemma 3n, whose layers all run on one device.
     pub altup: Option<DeviceAltup>,
+    /// Whether products with many rows are added up in whole floats rather than
+    /// in halves. That is slower, and what an encoder of images needs.
+    pub precise: bool,
 }
 
 /// Buffers for a batch, in device memory. Rows are padded to whole groups.
@@ -297,6 +379,8 @@ pub struct Scratch {
     /// the rotary tables, one after another. Then where each row's
     /// conversation keeps its states.
     pub rows: Span,
+    /// The rows again for the blocks that are `windowed`.
+    pub windows: Span,
     pub tokens: Span,
     pub rope: Span,
     pub parts: Span,
@@ -347,6 +431,138 @@ pub struct Scratch {
 /// Width of a row of `width` floats with its padding.
 pub fn padded(width: usize) -> usize {
     width.next_multiple_of(32)
+}
+
+/// Width of the queries of a layer whose heads are padded to whole tiles, as
+/// the matrix units take them.
+pub fn tiled_heads(spec: &LayerSpec) -> usize {
+    spec.n_head * spec.head_dim.next_multiple_of(16)
+}
+
+/// What a subgroup of matrix units may add up in whole floats at once: matrices
+/// of 16 rows, and of 16 vectors. With each comes the time of a round, in which
+/// every core of an RTX 4070 runs four workgroups of two subgroups: microseconds
+/// for 2,048 columns in Q8_0. Larger parts have more sums than the registers
+/// hold, and smaller ones read the weights and the vectors more often.
+const PARTS: [(usize, usize, usize); 4] = [(4, 3, 90), (3, 5, 103), (4, 4, 113), (3, 4, 93)];
+
+/// The same in half floats, which need half of the registers.
+const HALVES: (usize, usize) = (4, 8);
+
+/// What a product with matrix units asks of a device.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Units {
+    /// Invocations of a subgroup, workgroups that run at once, and vectors that
+    /// one of them takes at most.
+    pub subgroup: u32,
+    pub at_once: usize,
+    pub most_across: usize,
+    pub cores: usize,
+    /// Whether products are added up in whole floats, for encoders.
+    pub precise: bool,
+}
+
+impl Units {
+    /// The part of a product with `count` vectors that takes the least time in
+    /// whole floats. Nothing starts before a round is over, so one that is nearly
+    /// empty takes as long as a full one. `beside` products of this size run at the
+    /// same time.
+    fn part(&self, rows: usize, count: usize, beside: usize) -> (usize, usize) {
+        let at_once = (4 * self.cores).max(1);
+        let time = |(down, across, round): &(usize, usize, usize)| {
+            let groups = rows.div_ceil(16 * down) * count.div_ceil(2 * 16 * across);
+            (beside * groups).div_ceil(at_once) * round
+        };
+        let best = PARTS.into_iter().min_by_key(time);
+        best.map_or(HALVES, |(down, across, _)| (down, across))
+    }
+
+    /// Multiplies `count` vectors, which are tiles, by a matrix. The results in
+    /// `y` are tiles too, whose rows are `stride` wide, and 16 times smaller. The
+    /// columns are split into up to `most` ranges where that keeps the device
+    /// busier. What reads the results adds those up. `beside` such products run at
+    /// the same time.
+    pub(super) fn multiply(
+        &self,
+        program: &mut Program,
+        matrix: &DeviceMatrix,
+        (x, y): (Span, Span),
+        (count, stride): (usize, usize),
+        (most, beside): (usize, usize),
+    ) -> Parts {
+        let (width, precise) = (padded(matrix.cols), self.precise);
+        let most = if precise { 1 } else { most };
+        // Two subgroups share the rows that they unpack, where there are vectors
+        // for both.
+        let ((part_rows, part_vectors), subgroups) = if precise {
+            (self.part(matrix.rows, count, beside), 2)
+        } else {
+            let across = across(count).min(self.most_across);
+            let (down, most) = HALVES;
+            let subgroups = across.div_ceil(16 * most);
+            ((down, across / subgroups / 16), subgroups)
+        };
+        let across = subgroups * 16 * part_vectors;
+        let groups = matrix.cols.div_ceil(32);
+        let down = matrix.rows.div_ceil(16 * part_rows);
+        let over = count.div_ceil(across);
+        let mut ranges = 1;
+        while 2 * ranges <= most && down * over * ranges < self.at_once && groups >= 16 * ranges {
+            ranges *= 2;
+        }
+        let region = tiles(count, stride) / 2;
+        let constants = [
+            self.subgroup * subgroups as u32,
+            matrix.format as u32,
+            16 * part_rows as u32,
+            across as u32,
+            if precise { 2 } else { 0 },
+            part_rows as u32,
+            part_vectors as u32,
+        ];
+        let bias = matrix.bias.filter(|_| precise);
+        let x = x.floats(0, tiles(count, width));
+        let y = y.floats(0, 2 * region * ranges);
+        program.dispatch(Dispatch {
+            kernel: Kernel::MatMul,
+            constants,
+            push: Push::new()
+                .span(&matrix.span)
+                .span(&x)
+                .span(&y)
+                .u32(matrix.rows)
+                .u32(groups)
+                .u32(matrix.stride())
+                .u32(count)
+                .u32(width)
+                .u32(stride)
+                .u32(groups.div_ceil(ranges))
+                .u32(region)
+                .span(&bias.unwrap_or(x))
+                .u32(usize::from(bias.is_some()))
+                .u32(0),
+            groups: Groups([down as u32, over as u32, ranges as u32]),
+            reads: vec![x],
+            writes: vec![y],
+        });
+        if let Some(bias) = matrix.bias.filter(|_| !precise) {
+            program.dispatch(Dispatch {
+                kernel: Kernel::Bias,
+                constants: [0; CONSTANTS],
+                push: Push::new()
+                    .span(&y)
+                    .span(&bias)
+                    .u32(matrix.rows.div_ceil(4))
+                    .u32(stride / 4)
+                    .span(&y)
+                    .u32(1),
+                groups: Groups([(matrix.rows as u32).div_ceil(4 * 128), count as u32, 1]),
+                reads: vec![],
+                writes: vec![y.floats(0, 2 * region)],
+            });
+        }
+        Parts { ranges, region }
+    }
 }
 
 /// How many vectors a workgroup with matrix units takes, of `count` ones.
@@ -424,6 +640,11 @@ pub struct Shape {
     /// Whether the layers run. Otherwise what an earlier program left goes
     /// through the output.
     pub layers: bool,
+    /// Which of the layers here run, by their place among them: all in a
+    /// language model, and some of the blocks at a time in an encoder.
+    pub part: Range<usize>,
+    /// Whether their rows are those that an earlier program left.
+    pub goes_on: bool,
     /// Whether the CPU gives the first layer's input where the device makes
     /// embeddings otherwise: rows of floats take the place of some.
     pub given: bool,
@@ -489,7 +710,7 @@ pub struct Recorder<'a> {
 /// it on the way.
 pub struct Pending {
     pub(super) rows: Range<usize>,
-    pub(super) post_norm: Option<Loaded>,
+    pub(super) after: Option<After>,
     pub(super) parts: Parts,
     /// What the hidden state is multiplied by once the output joins it, at
     /// the end of a block of Gemma 4.
@@ -583,6 +804,7 @@ fn activation_code(activation: Activation) -> (u32, [f32; 4]) {
         Activation::ReluSquared | Activation::ReluSquaredCapped(_) => (5, [0.0; 4]),
         Activation::SiluClamped { gate, up } => (7, [gate, up, 0.0, 0.0]),
         Activation::Relu => (8, [0.0; 4]),
+        Activation::GeluQuick => (9, [0.0; 4]),
         Activation::Xielu {
             alpha_n,
             alpha_p,
@@ -692,7 +914,7 @@ impl Recorder<'_> {
         let config = &self.model.config;
         // Deepstack blocks so far.
         let mut deepstack = 0;
-        for layer in &self.model.layers {
+        for layer in &self.model.layers[shape.part.clone()] {
             let (inputs, active) = self.rows_of(layer, shape);
             let steered = active.clone();
             if !matches!(layer.mixer, DeviceMixer::Attention(_)) {
@@ -971,7 +1193,11 @@ impl Recorder<'_> {
             (_, Some(beside)) => (beside, None),
             (Some(norm), None) => {
                 let apart = few && layer.ffn_apart.is_some();
-                self.normalized(norm, active.clone(), apart, 1)
+                let (input, scales) = self.normalized(norm, active.clone(), apart, 1);
+                if let (Input::Plain(h), Some(limits)) = (input, &layer.limits) {
+                    self.limit(limits.network, h, (count, d, Stored::Floats));
+                }
+                (input, scales)
             }
             // It reads what attention read, or the hidden state as it is.
             (None, None) if config.parallel => (read, None),
@@ -1037,8 +1263,15 @@ impl Recorder<'_> {
             false => inputs,
         };
         let apart = few && layer.attn_apart.is_some();
+        let limits = layer.limits.as_deref();
         let (input, scales) = match &layer.attn_norm {
-            Some(norm) => self.normalized(norm, own.clone(), apart, 0),
+            Some(norm) => {
+                let (input, scales) = self.normalized(norm, own.clone(), apart, 0);
+                if let (Input::Plain(h), Some(limits)) = (input, limits) {
+                    self.limit(limits.heads, h, (own.len(), d, Stored::Floats));
+                }
+                (input, scales)
+            }
             None => {
                 let x = scratch.x.floats(own.start * d, own.len() * d);
                 (Input::Plain(x), None)
@@ -1100,15 +1333,27 @@ impl Recorder<'_> {
                 route,
             );
             if count > 0 {
+                if let Some(limits) = limits {
+                    recorder.limit(limits.attended, attended, (count, q_dim, Stored::Floats));
+                }
                 let x = scratch.x.floats(active.start * d, count * d);
                 let matrix = model.weights.matrix(w.out);
                 let output = Input::Plain(attended);
-                let post = layer.attn_post_norm;
-                recorder.add_block(matrix, output, post, next, x, active.clone());
+                let end = End {
+                    limit: limits.map(|limits| limits.out),
+                    after: layer.attn_after,
+                    scale: None,
+                };
+                recorder.add_block(matrix, output, end, next, x, active.clone());
             }
         };
         let Some(mamba) = &layer.beside else {
             queries(self);
+            if let Some(limits) = limits {
+                self.limit(limits.q, q, (count, q_dim, Stored::Floats));
+                self.limit(limits.k, k, (inputs.len(), kv_dim, Stored::Floats));
+                self.limit(limits.v, values, (inputs.len(), kv_dim, Stored::Floats));
+            }
             attention(self, next);
             return rows;
         };
@@ -1250,9 +1495,9 @@ impl Recorder<'_> {
         }
         let flags = flags | norm_flag(&w.q_norm);
         reads.push(cache(source));
-        // Heads that the matrix units take whole.
+        // The matrix units take heads as whole tiles, and give pairs of numbers.
         if matches!(route, Route::Many { whole: true })
-            && spec.head_dim % 16 == 0
+            && spec.head_dim % 2 == 0
             && matches!(self.subgroup, 32 | 64)
         {
             return self.attend_many(layer, constants(flags), (q, k, v), attended, active, reads);
@@ -1293,7 +1538,7 @@ impl Recorder<'_> {
         mut reads: Vec<Span>,
     ) {
         let spec = &layer.spec;
-        let queries = active.len().next_multiple_of(64) * spec.q_dim() / 2;
+        let queries = active.len().next_multiple_of(64) * tiled_heads(spec) / 2;
         let query = self.scratch.query.floats(0, queries);
         let push = self.attention_push(layer, &None, (q, k, v), query, active);
         self.program.dispatch(Dispatch {
@@ -1362,6 +1607,10 @@ impl Recorder<'_> {
                 None
             }
         };
+        let limits = layer.limits.as_deref();
+        if let Some(limits) = limits {
+            self.limit_network(limits, (gate, up), (count, n_ff, Stored::Floats));
+        }
         if layer.spec.sparsity != 0.0 {
             let width = model.weights.matrix(w.up).rows;
             self.sparsify(gate, (count, width, n_ff), layer.spec.sparsity, false);
@@ -1369,7 +1618,8 @@ impl Recorder<'_> {
         let down = model.weights.matrix(w.down);
         // Applied on the way, the activation is computed for every few rows
         // of the matrix. That is cheaper than a step of its own up to a size.
-        let input = match count <= FEW && down.rows * down.cols <= self.fused_activation {
+        let small = count <= FEW && down.rows * down.cols <= self.fused_activation;
+        let input = match small && limits.is_none() {
             true => Input::Gated {
                 gate,
                 up,
@@ -1379,6 +1629,9 @@ impl Recorder<'_> {
             false => {
                 let act = scratch.act.floats(0, count * n_ff);
                 self.gate(gate, up, scales, act, activation, (count, n_ff, false));
+                if let Some(limits) = limits {
+                    self.limit(limits.act, act, (count, n_ff, Stored::Floats));
+                }
                 Input::Plain(act)
             }
         };
@@ -1386,8 +1639,12 @@ impl Recorder<'_> {
             return self.multiply(down, input, Output::Write(to), count, d);
         }
         let (next, scale) = self.network_end(layer, few);
-        let post = (layer.ffn_post_norm, scale);
-        self.add_scaled(down, input, post, next, x, rows);
+        let end = End {
+            limit: limits.map(|limits| limits.down),
+            after: layer.ffn_after,
+            scale,
+        };
+        self.add_block(down, input, end, next, x, rows);
     }
 
     /// What the add of a block's network leads to: the gains of the next
@@ -1442,29 +1699,15 @@ impl Recorder<'_> {
         following.and_then(DeviceLayer::first_apart)
     }
 
-    /// Multiplies the last matrix of a block by its input, and adds the
-    /// result to the rows of the hidden state at `x`, behind a norm if the
-    /// model has one there.
+    /// Multiplies the last matrix of a half of a block by its input, and adds
+    /// the result to the rows of the hidden state at `x`, by way of what the
+    /// model has at its `end`. That takes a step of the norm's kernel, even
+    /// without a norm.
     pub(super) fn add_block(
         &mut self,
         matrix: &DeviceMatrix,
         input: Input,
-        post_norm: Option<Loaded>,
-        next: Option<Loaded>,
-        x: Span,
-        rows: Range<usize>,
-    ) {
-        self.add_scaled(matrix, input, (post_norm, None), next, x, rows);
-    }
-
-    /// The same, where the hidden state may be multiplied by `scale` once
-    /// the result joins it, at the end of a block of Gemma 4. That takes a
-    /// step of the norm's kernel, even without a norm.
-    pub(super) fn add_scaled(
-        &mut self,
-        matrix: &DeviceMatrix,
-        input: Input,
-        (post_norm, scale): (Option<Loaded>, Option<f32>),
+        end: End,
         next: Option<Loaded>,
         x: Span,
         rows: Range<usize>,
@@ -1473,13 +1716,73 @@ impl Recorder<'_> {
         let d = padded(config.n_embd);
         let count = rows.len();
         let factor = config.residual_scale;
-        if post_norm.is_none() && scale.is_none() {
+        let End {
+            limit,
+            after,
+            scale,
+        } = end;
+        if after.is_none() && scale.is_none() && limit.is_none() {
             let next = next.map(|gain| model.weights.span(gain));
             return self.multiply(matrix, input, Output::Add(x, factor, next), count, d);
         }
         let update = self.scratch.update.floats(0, count * d);
         self.multiply(matrix, input, Output::Write(update), count, d);
-        self.add_update(update, factor, (post_norm, scale), next, x, rows);
+        if let Some(limit) = limit {
+            self.limit(limit, update, (count, d, Stored::Floats));
+        }
+        self.add_update(update, factor, (after, scale), next, x, rows);
+    }
+
+    /// Keeps the numbers of `count` rows of `width` between two limits.
+    fn limit(
+        &mut self,
+        (low, high): Limit,
+        rows: Span,
+        (count, width, stored): (usize, usize, Stored),
+    ) {
+        if (low, high) == (f32::MIN, f32::MAX) {
+            return;
+        }
+        let mut constants = [0; CONSTANTS];
+        constants[2] = if stored == Stored::Floats { 2 } else { 1 };
+        let scale = if stored == Stored::Products {
+            16.0
+        } else {
+            1.0
+        };
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Bias,
+            constants,
+            push: Push::new()
+                .span(&rows)
+                .span(&rows)
+                .u32(width / 4)
+                .u32(width / 4)
+                .span(&rows)
+                .u32(1)
+                .f32(low / scale)
+                .f32(high / scale),
+            groups: Groups([(width as u32).div_ceil(4 * 128), count as u32, 1]),
+            reads: vec![],
+            writes: vec![rows],
+        });
+    }
+
+    /// The same for what the first maps of a network make. Without a gate, the
+    /// up map's rows are where those of the gate would be.
+    fn limit_network(
+        &mut self,
+        limits: &Limits,
+        (gate, up): (Span, Option<Span>),
+        shape: (usize, usize, Stored),
+    ) {
+        match up {
+            Some(up) => {
+                self.limit(limits.gate, gate, shape);
+                self.limit(limits.up, up, shape);
+            }
+            None => self.limit(limits.up, gate, shape),
+        }
     }
 
     /// Adds `update` times `factor` to `x`, which `rows` of the hidden state are
@@ -1490,7 +1793,7 @@ impl Recorder<'_> {
         &mut self,
         update: Span,
         factor: f32,
-        (post_norm, scale): (Option<Loaded>, Option<f32>),
+        (after, scale): (Option<After>, Option<f32>),
         next: Option<Loaded>,
         x: Span,
         rows: Range<usize>,
@@ -1499,10 +1802,10 @@ impl Recorder<'_> {
         let d = padded(config.n_embd);
         let count = rows.len();
         let next = next.map(|gain| model.weights.span(gain));
-        let gain = post_norm.map(|gain| model.weights.span(gain));
+        let gain = after.map(|after| model.weights.span(after.gains()));
         let mut constants = [0; CONSTANTS];
         constants[1] = 1
-            | if gain.is_some() { 2 } else { 0 }
+            | after.map_or(0, After::part)
             | if next.is_some() { 4 | 32 | 64 } else { 0 }
             | if scale.is_some() { 512 } else { 0 };
         let gained = match next {
@@ -1789,7 +2092,7 @@ impl Recorder<'_> {
         count: usize,
         stride: usize,
     ) {
-        self.many_parts(matrix, x, y, count, stride, 1);
+        self.many_beside(1, matrix, (x, y), (count, stride), 1);
     }
 
     /// The same, where the columns may be split into ranges if that keeps the
@@ -1803,69 +2106,27 @@ impl Recorder<'_> {
         stride: usize,
         most: usize,
     ) -> Parts {
-        let width = padded(matrix.cols);
-        // A subgroup sums 64 rows for up to 128 vectors, and two of them share
-        // the rows that they unpack.
-        let across = across(count).min(self.most_across);
-        let subgroups = across.div_ceil(128);
-        let part_vectors = across / subgroups / 16;
-        let groups = matrix.cols.div_ceil(32);
-        let (down, over) = (matrix.rows.div_ceil(64), count.div_ceil(across));
-        let mut ranges = 1;
-        while 2 * ranges <= most && down * over * ranges < self.at_once && groups >= 16 * ranges {
-            ranges *= 2;
-        }
-        let region = tiles(count, stride) / 2;
-        let constants = [
-            self.subgroup * subgroups as u32,
-            matrix.format as u32,
-            64,
-            across as u32,
-            0,
-            4,
-            part_vectors as u32,
-        ];
-        let x = x.floats(0, tiles(count, width));
-        let y = y.floats(0, 2 * region * ranges);
-        self.program.dispatch(Dispatch {
-            kernel: Kernel::MatMul,
-            constants,
-            push: Push::new()
-                .span(&matrix.span)
-                .span(&x)
-                .span(&y)
-                .u32(matrix.rows)
-                .u32(groups)
-                .u32(matrix.stride())
-                .u32(count)
-                .u32(width)
-                .u32(stride)
-                .u32(groups.div_ceil(ranges))
-                .u32(region)
-                .span(&x)
-                .u32(0)
-                .u32(0),
-            groups: Groups([down as u32, over as u32, ranges as u32]),
-            reads: vec![x],
-            writes: vec![y],
-        });
-        if let Some(bias) = matrix.bias {
-            self.program.dispatch(Dispatch {
-                kernel: Kernel::Bias,
-                constants: [0; CONSTANTS],
-                push: Push::new()
-                    .span(&y)
-                    .span(&bias)
-                    .u32(matrix.rows.div_ceil(4))
-                    .u32(stride / 4)
-                    .span(&y)
-                    .u32(1),
-                groups: Groups([(matrix.rows as u32).div_ceil(4 * 128), count as u32, 1]),
-                reads: vec![],
-                writes: vec![y.floats(0, 2 * region)],
-            });
-        }
-        Parts { ranges, region }
+        self.many_beside(1, matrix, (x, y), (count, stride), most)
+    }
+
+    /// The same for one of `beside` products of about this size that do not wait
+    /// for each other.
+    fn many_beside(
+        &mut self,
+        beside: usize,
+        matrix: &DeviceMatrix,
+        spans: (Span, Span),
+        sizes: (usize, usize),
+        most: usize,
+    ) -> Parts {
+        let units = Units {
+            subgroup: self.subgroup,
+            at_once: self.at_once,
+            most_across: self.most_across,
+            cores: self.cores,
+            precise: self.model.precise,
+        };
+        units.multiply(&mut self.program, matrix, spans, sizes, (most, beside))
     }
 
     /// A layer for a batch of many rows, with matrix units.
@@ -1888,26 +2149,39 @@ impl Recorder<'_> {
             self.predict(w, inputs.clone());
         }
         // The projections.
+        let limits = layer.limits.as_deref();
         let h = scratch.h.floats(0, tiles(kept, d));
         self.normalize_many(layer.attn_norm.as_ref(), inputs.clone(), h);
+        if let Some(limits) = limits {
+            self.limit(limits.heads, h, (kept, d, Stored::Tiles));
+        }
         let q = scratch.q.floats(0, tiles(count, q_dim));
         let (k, v) = self.keys_and_values(kept, kv_dim, true);
         let mut values = v;
         if let Some((wk, wv)) = &w.kv {
-            self.many(model.weights.matrix(*wk), h, k, kept, kv_dim);
+            let sizes = (kept, kv_dim);
+            self.many_beside(3, model.weights.matrix(*wk), (h, k), sizes, 1);
             match wv {
-                Some(wv) => self.many(model.weights.matrix(*wv), h, v, kept, kv_dim),
+                Some(wv) => {
+                    self.many_beside(3, model.weights.matrix(*wv), (h, v), sizes, 1);
+                }
                 None => values = k,
             }
         }
         if count > 0 {
-            self.many(model.weights.matrix(w.q), h, q, count, q_dim);
+            let sizes = (count, q_dim);
+            self.many_beside(3, model.weights.matrix(w.q), (h, q), sizes, 1);
             if let Some(gate) = w.gate {
                 let matrix = model.weights.matrix(gate);
                 let width = padded(matrix.rows);
                 let out = scratch.gates.floats(0, tiles(count, width));
                 self.many(matrix, h, out, count, width);
             }
+        }
+        if let Some(limits) = limits {
+            self.limit(limits.q, q, (count, q_dim, Stored::Products));
+            self.limit(limits.k, k, (kept, kv_dim, Stored::Products));
+            self.limit(limits.v, values, (kept, kv_dim, Stored::Products));
         }
         // LAuReL reads what attention does.
         let laurel = match &layer.altup {
@@ -1951,10 +2225,11 @@ impl Recorder<'_> {
             return;
         }
         let matrix = model.weights.matrix(w.out);
-        let parts = self.many_parts(matrix, attended, scratch.update, count, d, RANGES);
+        let ends = limits.map(|limits| (limits.attended, limits.out));
+        let parts = self.last_of_many(matrix, attended, count, ends);
         self.pending = Some(Pending {
             rows: active.clone(),
-            post_norm: layer.attn_post_norm,
+            after: layer.attn_after,
             parts,
             scale: None,
         });
@@ -1977,6 +2252,9 @@ impl Recorder<'_> {
             }
         };
         self.add_pending();
+        if let Some(limits) = limits {
+            self.limit(limits.network, input, (count, d, Stored::Tiles));
+        }
         self.network_of_many(layer, ffn, input, active.clone());
         match (&layer.altup, &layer.per_layer) {
             (Some(w), Some(per_layer)) => self.correct_many(layer, w, per_layer, active),
@@ -1999,12 +2277,12 @@ impl Recorder<'_> {
         match ffn {
             DeviceFfn::Dense(w) => {
                 self.keep_normalized(layer.ffn_norm.as_ref(), rows.clone());
-                let sparse = (activation, layer.spec.sparsity);
-                let parts = self.dense_many(w, sparse, input, rows.len(), None);
+                let how = (activation, layer.spec.sparsity, layer.limits.as_deref());
+                let parts = self.dense_many(w, how, input, rows.len(), None);
                 let (_, scale) = self.network_end(layer, false);
                 self.pending = Some(Pending {
                     rows,
-                    post_norm: layer.ffn_post_norm,
+                    after: layer.ffn_after,
                     parts,
                     scale,
                 });
@@ -2049,8 +2327,12 @@ impl Recorder<'_> {
             }
         };
         let next = self.next_gains(layer, few);
-        let post = (Some(w.post_norm), layer.output_scale);
-        self.add_scaled(proj, input, post, next, x, rows);
+        let end = End {
+            limit: None,
+            after: Some(After::Norm(w.post_norm)),
+            scale: layer.output_scale,
+        };
+        self.add_block(proj, input, end, next, x, rows);
     }
 
     /// The same on many rows of tiles. The network's output joins the hidden
@@ -2072,7 +2354,7 @@ impl Recorder<'_> {
         let parts = self.many_parts(proj, act, scratch.update, count, d, RANGES);
         self.pending = Some(Pending {
             rows,
-            post_norm: Some(w.post_norm),
+            after: Some(After::Norm(w.post_norm)),
             parts,
             scale: layer.output_scale,
         });
@@ -2214,7 +2496,7 @@ impl Recorder<'_> {
     fn dense_many(
         &mut self,
         w: &DeviceDense,
-        (activation, sparsity): (Activation, f32),
+        (activation, sparsity, limits): (Activation, f32, Option<&Limits>),
         input: Span,
         count: usize,
         to: Option<Span>,
@@ -2226,8 +2508,9 @@ impl Recorder<'_> {
         let up = scratch.up.floats(0, tiles(count, n_ff));
         let up = match w.gate {
             Some(wg) => {
-                self.many(model.weights.matrix(wg), input, gate, count, n_ff);
-                self.many(model.weights.matrix(w.up), input, up, count, n_ff);
+                let (wg, wu) = (model.weights.matrix(wg), model.weights.matrix(w.up));
+                self.many_beside(2, wg, (input, gate), (count, n_ff), 1);
+                self.many_beside(2, wu, (input, up), (count, n_ff), 1);
                 Some(up)
             }
             None => {
@@ -2235,6 +2518,9 @@ impl Recorder<'_> {
                 None
             }
         };
+        if let Some(limits) = limits {
+            self.limit_network(limits, (gate, up), (count, n_ff, Stored::Products));
+        }
         if sparsity != 0.0 {
             let width = model.weights.matrix(w.up).rows;
             self.sparsify(gate, (count, width, n_ff), sparsity, true);
@@ -2242,10 +2528,33 @@ impl Recorder<'_> {
         let act = scratch.act.floats(0, tiles(count, n_ff));
         self.gate(gate, up, None, act, activation, (count, n_ff, true));
         let matrix = model.weights.matrix(w.down);
+        let ends = limits.map(|limits| (limits.act, limits.down));
         match to {
             Some(to) => self.many_parts(matrix, act, to, count, d, 1),
-            None => self.many_parts(matrix, act, scratch.update, count, d, RANGES),
+            None => self.last_of_many(matrix, act, count, ends),
         }
+    }
+
+    /// The product of the last matrix of a half of a block with many rows, into
+    /// the hidden state's update. `limits` are for what it reads and for what
+    /// it makes. That is not split into parts then, whose sum they are for.
+    fn last_of_many(
+        &mut self,
+        matrix: &DeviceMatrix,
+        x: Span,
+        count: usize,
+        limits: Option<(Limit, Limit)>,
+    ) -> Parts {
+        let d = padded(self.model.config.n_embd);
+        let update = self.scratch.update;
+        let Some((read, made)) = limits else {
+            return self.many_parts(matrix, x, update, count, d, RANGES);
+        };
+        self.limit(read, x, (count, padded(matrix.cols), Stored::Tiles));
+        let parts = self.many_parts(matrix, x, update, count, d, 1);
+        let update = update.floats(0, tiles(count, d));
+        self.limit(made, update, (count, d, Stored::Products));
+        parts
     }
 
     /// Normalizes rows of the hidden state into tiles. What the hidden state
@@ -2294,7 +2603,6 @@ impl Recorder<'_> {
         let mut parts = 0;
         let mut set = |on: bool, part: u32| parts |= if on { part } else { 0 };
         set(pending.is_some(), 1);
-        set(pending.as_ref().is_some_and(|p| p.post_norm.is_some()), 2);
         set(out.is_some(), 4 | 128);
         set(out.is_some() && norm && config.layer_norm, 8);
         set(bias.is_some(), 16);
@@ -2302,8 +2610,9 @@ impl Recorder<'_> {
         set(!norm, 64);
         let scale = pending.as_ref().and_then(|pending| pending.scale);
         set(scale.is_some(), 512);
+        let after = pending.as_ref().and_then(|pending| pending.after);
         let mut constants = [0; CONSTANTS];
-        constants[1] = parts;
+        constants[1] = parts | after.map_or(0, After::part);
         let mut reads = vec![x];
         let mut writes = Vec::new();
         let mut region = 0;
@@ -2318,7 +2627,7 @@ impl Recorder<'_> {
             writes.push(x);
         }
         writes.extend(out);
-        let post = pending.as_ref().and_then(|pending| pending.post_norm);
+        let post = after.map(After::gains);
         self.program.dispatch(Dispatch {
             kernel: Kernel::Norm,
             constants,
@@ -2634,7 +2943,7 @@ impl Recorder<'_> {
         // The down projection adds what each row's experts put out to the
         // hidden state where nothing else joins it, so that Mix is no step of
         // its own.
-        let alone = shared.is_none() && layer.ffn_post_norm.is_none() && !routing.weigh_inputs;
+        let alone = shared.is_none() && layer.ffn_after.is_none() && !routing.weigh_inputs;
         if alone && self.mixes_experts {
             let x = scratch.x.floats(rows.start * d, count * d);
             let next = self.next_gains(layer, few);
@@ -2887,7 +3196,7 @@ impl Recorder<'_> {
         if let Some((dense, gate)) = &w.shared {
             let out = scratch.shared_out.floats(0, tiles(count, d));
             let activation = layer.spec.activation.unwrap_or(config.activation);
-            self.dense_many(dense, (activation, 0.0), input, count, Some(out));
+            self.dense_many(dense, (activation, 0.0, None), input, count, Some(out));
             let gates = gate.map(|gate| {
                 let gates = scratch.shared_gates.floats(0, count);
                 let matrix = model.weights.matrix(gate);
@@ -3089,7 +3398,10 @@ impl Recorder<'_> {
             Some(_) => scratch.gained.floats(rows.start * d, count * d),
             None => x,
         };
-        let post = layer.ffn_post_norm.map(|gain| model.weights.span(gain));
+        // Blocks with experts have a norm there, if anything.
+        let post = layer
+            .ffn_after
+            .map(|after| model.weights.span(after.gains()));
         let mut parts = 0;
         let mut set = |on: bool, part: u32| parts |= if on { part } else { 0 };
         set(tiled, 1);
@@ -3164,6 +3476,10 @@ impl Recorder<'_> {
         let gain =
             |norm: &Option<(Loaded, NormKind)>| norm.map_or(q, |(gain, _)| weights.span(gain));
         let [_, _, q_scales, k_scales] = scratch.scales;
+        let places = match layer.windowed {
+            true => scratch.windows,
+            false => scratch.rows,
+        };
         let start = self.rope_starts.get(layer.rope_kind).copied().unwrap_or(0);
 
         let mut bytes = Vec::with_capacity(RARE);
@@ -3184,7 +3500,7 @@ impl Recorder<'_> {
             .span(&k)
             .span(&v)
             .span(&result)
-            .span(&scratch.rows)
+            .span(&places)
             .span(&scratch.rope.floats(start, 0))
             .span(&scales.unwrap_or(q))
             .span(&gain(&w.q_norm))
@@ -3229,6 +3545,10 @@ impl DeviceModel {
         }
         let biased = |map: &Loaded| weights.matrix(*map).bias.is_some();
         for layer in layers {
+            // Limits are for the normalized rows.
+            if layer.limits.is_some() {
+                continue;
+            }
             let apart = |norm: &Option<DeviceNorm>| match norm {
                 Some(DeviceNorm { gain, bias: None }) if !config.layer_norm => *gain,
                 _ => None,
@@ -3319,4 +3639,33 @@ impl DeviceModel {
 /// Bytes of arguments that a program of `layers` layers has at most.
 pub fn argument_bytes(layers: usize) -> u64 {
     4 * (layers * RARE) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_product_has_the_shape_that_needs_the_fewest_rounds() {
+        // An RTX 4070, which runs 184 workgroups at once.
+        let units = Units {
+            subgroup: 32,
+            at_once: 103,
+            most_across: 256,
+            cores: 46,
+            precise: true,
+        };
+        // 1,025 rows of InternVL are 176 of the usual workgroups.
+        assert_eq!(units.part(1024, 1025, 1), (4, 3));
+        assert_eq!(units.part(1024, 1025, 3), (4, 3));
+        assert_eq!(units.part(4096, 1025, 1), (4, 3));
+        // 1,200 of Qwen3-VL would be 208, and 176 with fewer rows and more vectors.
+        assert_eq!(units.part(1024, 1200, 1), (3, 5));
+        assert_eq!(units.part(1024, 1200, 3), (3, 5));
+        // 1,656 of LightOnOCR: three products in four rounds rather than five.
+        assert_eq!(units.part(1024, 1656, 1), (4, 3));
+        assert_eq!(units.part(1024, 1656, 3), (3, 5));
+        // A few rows are one round in any shape.
+        assert_eq!(units.part(64, 20, 1), (4, 3));
+    }
 }

@@ -58,6 +58,9 @@ struct Row {
     // One past the last position there is.
     uint end;
     float temperature;
+    // The first position that it sees: that of its window in an encoder, and
+    // zero elsewhere, where `window` says how far back the rows of a layer see.
+    uint first;
 };
 
 // What few models need.
@@ -201,7 +204,7 @@ uint query_at(constant Push& p, uint head, uint row) {
 
 // The first position that a row sees, and one past the last.
 uint2 visible(constant Push& p, Row row) {
-    uint first = 0;
+    uint first = row.first;
     uint end = has(BOTH_WAYS) ? row.end : row.position + 1;
     if (p.window > 0) {
         if (has(CHUNKED)) {

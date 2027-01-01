@@ -15,18 +15,37 @@
 //! runs it.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use super::hearing::Hearing;
 use super::seen::Seen;
 use super::vision::Vision;
 use super::{Attachment, Piece};
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, Mapping};
+use crate::gpu::DeviceChoice;
 use crate::image::Image;
 use crate::kernels::{self, Kernels};
-use crate::model::{self, ActScratch, Adapters, Engine, Linear, Norm, Target};
+use crate::model::{self, ActScratch, Adapters, DeviceMaps, Engine, Linear, Norm, Opened, Target};
 use crate::tensor::Family;
 use crate::threads::{ThreadPool, default_batch_threads};
+
+/// Products of two numbers from which a graphics card multiplies rows that go
+/// there for that alone. Eight fast cores take half a millisecond for so many, as
+/// long as the way there and back, and four small ones ten times as long. Tests
+/// have smaller rows.
+const CARD_FROM: u64 = if cfg!(test) { 1 << 16 } else { 1 << 28 };
+
+/// Single maps of the encoders on a graphics card.
+#[derive(Default)]
+enum Maps {
+    /// No product was large enough yet.
+    #[default]
+    Untried,
+    /// No card has them.
+    None,
+    There(Box<DeviceMaps>),
+}
 
 /// The kinds of media.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,8 +109,18 @@ pub struct Projector {
     acts: Mutex<ActScratch>,
     /// None: what the multiply of a language model adds for its adapters.
     adapters: Adapters,
+    /// Where the blocks of its encoders are to run, with the bytes that have to
+    /// stay free there, and the graphics card where they do.
+    device: (DeviceChoice, u64),
+    card: OnceLock<String>,
+    /// The cards that were opened, and the maps that large products left there.
+    opened: Mutex<Opened>,
+    maps: Mutex<Maps>,
     /// The encoder of images, when the file has one.
     vision: Option<Vision>,
+    /// The encoder of sounds, once one came, where a graphics card may run its
+    /// blocks.
+    pub(super) hearing: OnceLock<Hearing>,
     /// Why the file's encoder of images is not read, in a file whose
     /// encoder of sounds is.
     unseen: Option<String>,
@@ -153,7 +182,12 @@ impl Projector {
             pool: ThreadPool::new(threads),
             acts: Mutex::new(ActScratch::default()),
             adapters: Adapters::default(),
+            device: (DeviceChoice::Cpu, 0),
+            card: OnceLock::new(),
+            opened: Mutex::default(),
+            maps: Mutex::default(),
             vision: None,
+            hearing: OnceLock::new(),
             unseen: None,
             seen: Seen::default(),
         };
@@ -169,6 +203,90 @@ impl Projector {
             }
         }
         Ok(projector)
+    }
+
+    /// Has the blocks of its encoders run on a graphics card, where one can run
+    /// them. They are most of the work. Large products elsewhere go there too. The
+    /// CPU does the rest, and all of it where no card can.
+    ///
+    /// They are loaded when the first image or sound comes, if there is room for
+    /// them, for its rows, and for `spare` bytes more. That is what others are
+    /// still to take there, such as the cache of a model's conversation
+    /// ([`Session::device_growth`](crate::Session::device_growth)).
+    pub fn run_on(mut self, device: DeviceChoice, spare: u64) -> Projector {
+        self.device = (device, spare);
+        self
+    }
+
+    /// The graphics card that runs the blocks of an encoder here, once an image
+    /// or a sound came.
+    pub fn card(&self) -> Option<&str> {
+        self.card.get().map(String::as_str)
+    }
+
+    /// Notes which card that is.
+    pub(crate) fn runs_on(&self, card: &str) {
+        self.card.get_or_init(|| card.to_string());
+    }
+
+    /// Where the blocks of its encoders are to run, and how many bytes have to
+    /// stay free there.
+    pub(crate) fn device(&self) -> &(DeviceChoice, u64) {
+        &self.device
+    }
+
+    /// The cards that were opened for the encoders.
+    pub(crate) fn opened(&self) -> MutexGuard<'_, Opened> {
+        // After a panic elsewhere they are still open.
+        self.opened
+            .lock()
+            .unwrap_or_else(|opened| opened.into_inner())
+    }
+
+    /// Multiplies the rows of `x`, `cols` wide, by each map of `targets`, whose
+    /// weights are in `map`, on the graphics card that the encoders may use.
+    /// `false` where the CPU has to: there is no such card, or the product is too
+    /// small for the way there and back.
+    pub(crate) fn multiply_on_card(
+        &self,
+        map: &Mapping,
+        (x, cols): (&[f32], usize),
+        targets: &mut [(&Linear, &mut [f32])],
+    ) -> bool {
+        let rows: usize = targets.iter().map(|(linear, _)| linear.rows).sum();
+        let products = x.len() as u64 * rows as u64;
+        if matches!(self.device.0, DeviceChoice::Cpu) || products < CARD_FROM {
+            return false;
+        }
+        // After a panic elsewhere the maps are still the same ones.
+        let mut maps = self.maps.lock().unwrap_or_else(|maps| maps.into_inner());
+        if matches!(*maps, Maps::Untried) {
+            *maps = match DeviceMaps::open(&mut self.opened(), &self.device) {
+                Ok(Some(there)) => Maps::There(Box::new(there)),
+                _ => Maps::None,
+            };
+        }
+        let Maps::There(there) = &mut *maps else {
+            return false;
+        };
+        let with = (&self.pool, self.kernels);
+        there
+            .multiply(map, with, (x, cols), targets)
+            .unwrap_or_else(|_| {
+                // The CPU can always do it, and does from now on.
+                *maps = Maps::None;
+                false
+            })
+    }
+
+    /// How many maps large products left on a card. None where there is no card for
+    /// them.
+    #[cfg(test)]
+    pub(crate) fn maps_on_card(&self) -> Option<usize> {
+        match &*self.maps.lock().unwrap() {
+            Maps::There(there) => Some(there.count()),
+            _ => None,
+        }
     }
 
     /// What the language model reads in the place of `image`: its rows, and
@@ -327,6 +445,9 @@ impl Projector {
         cols: usize,
         targets: &mut [(&Linear, &mut [f32])],
     ) {
+        if self.multiply_on_card(map, (x, cols), targets) {
+            return;
+        }
         let mut floats: Vec<(&Linear, &mut [f32])> = Vec::with_capacity(targets.len());
         for (linear, out) in targets.iter_mut() {
             match linear.matrix.ty.family() {
@@ -506,9 +627,15 @@ pub(crate) mod tests {
 
     /// [`tiny`] on a few threads.
     pub(crate) fn tiny_on(threads: usize) -> Projector {
+        tiny_with(threads, |_| {})
+    }
+
+    /// The same, with what `more` adds to its file.
+    pub(crate) fn tiny_with(threads: usize, more: impl FnOnce(&mut Builder)) -> Projector {
         let mut builder = Builder::new();
         builder.string("general.architecture", "clip");
         vision(&mut builder);
+        more(&mut builder);
         Projector::from_gguf(Gguf::from_bytes(builder.build()).unwrap(), threads).unwrap()
     }
 

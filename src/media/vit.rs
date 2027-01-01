@@ -10,13 +10,21 @@
 //! with floats whatever the weights are stored as ([`multiply`]).
 //! Attention splits into units of a head and a few queries, one unit per
 //! thread at a time.
+//!
+//! The blocks may also run on a graphics card (`vit/card.rs`), but for those
+//! that have parts which are only here.
+
+mod card;
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use self::card::Card;
 use super::{Projector, gemm};
 use crate::error::{Error, Result};
+use crate::gguf::Mapping;
 use crate::kernels::{GEMM_COLS, GEMM_ROWS, Kernels, exp_approx};
 use crate::model::{Linear, Norm};
 
@@ -30,6 +38,10 @@ const QUERIES: usize = 8 * GEMM_ROWS;
 /// matrices more often for less work, and leave the threads less of it to
 /// share.
 const NETWORK_ROWS: usize = 1152;
+
+/// Rows that it takes whole, as a few left over would be such little work. The
+/// 30 seconds of Whisper's encoder are 1500.
+const WHOLE_ROWS: usize = 1536;
 
 /// Rows from which a matrix of floats takes the matrix multiply of
 /// `gemm.rs`. Fewer meet it row by row in the engine, which keeps them as
@@ -113,6 +125,12 @@ pub(crate) struct Clamp {
 }
 
 impl Clamp {
+    /// One that changes nothing.
+    const NONE: Clamp = Clamp {
+        input: (f32::MIN, f32::MAX),
+        output: (f32::MIN, f32::MAX),
+    };
+
     /// `x` clamped to the limits of the input: `x` itself where all of it is
     /// within them, and a copy otherwise.
     pub fn input<'a>(self, projector: &Projector, x: &'a [f32]) -> Cow<'a, [f32]> {
@@ -225,7 +243,7 @@ const GATE: usize = 5;
 const DOWN: usize = 6;
 
 /// The middle of a block's network, kept from one block to the next: up to
-/// [`NETWORK_ROWS`] rows of its up projection, and of its gate.
+/// [`WHOLE_ROWS`] rows of its up projection, and of its gate.
 #[derive(Default)]
 struct Wide {
     up: Vec<f32>,
@@ -262,6 +280,8 @@ pub(crate) struct Vit {
     pub swiglu_clamp: Option<f32>,
     /// Where a block's two norms are.
     pub norms: Norms,
+    /// The blocks on a graphics card.
+    card: Mutex<Card>,
 }
 
 /// What the two norms of a block are of: one for attention, and one for the
@@ -531,6 +551,7 @@ impl Vit {
             value_norm: false,
             swiglu_clamp: None,
             norms: Norms::Inputs,
+            card: Mutex::default(),
         })
     }
 
@@ -543,6 +564,42 @@ impl Vit {
         x: &mut [f32],
         pass: &Pass<'_>,
         mut tap: impl FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        let range = pass.blocks.clone().unwrap_or(0..self.blocks.len());
+        if let Some(norm) = self.pre_norm.as_ref().filter(|_| range.start == 0) {
+            let input = x.to_vec();
+            self.norm(projector, &input, norm, x);
+        }
+        // The CPU goes on where a card did not do all of them.
+        let next = self.run_on_card(projector, x, pass, range.clone(), &mut tap)?;
+        if next < range.end {
+            self.run_blocks(projector, x, pass, next..range.end, &mut tap)?;
+        }
+        if let Some(norm) = self
+            .post_norm
+            .as_ref()
+            .filter(|_| range.end == self.blocks.len())
+        {
+            let input = x.to_vec();
+            self.norm(projector, &input, norm, x);
+        }
+        Ok(())
+    }
+
+    /// What the scores of attention are multiplied by.
+    fn score_scale(&self) -> f32 {
+        let usual = 1.0 / (self.head_dim as f32).sqrt();
+        self.score_scale.unwrap_or(usual)
+    }
+
+    /// Runs blocks `range` on the CPU.
+    fn run_blocks(
+        &self,
+        projector: &Projector,
+        x: &mut [f32],
+        pass: &Pass<'_>,
+        range: Range<usize>,
+        tap: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
     ) -> Result<()> {
         let d = self.width;
         let n = x.len() / d;
@@ -558,12 +615,7 @@ impl Vit {
         let mut wide = Wide::default();
         // The window of blocks that see the whole image.
         let whole_image = 0..n;
-        let scale = self.score_scale.unwrap_or(1.0 / (head_dim as f32).sqrt());
-        let range = pass.blocks.clone().unwrap_or(0..self.blocks.len());
-        if let Some(norm) = self.pre_norm.as_ref().filter(|_| range.start == 0) {
-            let input = x.to_vec();
-            self.norm(projector, &input, norm, x);
-        }
+        let scale = self.score_scale();
         for (index, block) in self
             .blocks
             .iter()
@@ -726,14 +778,6 @@ impl Vit {
                 tap(index, x)?;
             }
         }
-        if let Some(norm) = self
-            .post_norm
-            .as_ref()
-            .filter(|_| range.end == self.blocks.len())
-        {
-            let input = x.to_vec();
-            self.norm(projector, &input, norm, x);
-        }
         Ok(())
     }
 
@@ -757,7 +801,7 @@ impl Vit {
         }
     }
 
-    /// The network of a block on the normalized rows `h`, in place,
+    /// The network of a block on the normalized rows `h`, in place, of many
     /// [`NETWORK_ROWS`] at a time so that its wide middle stays small. With a
     /// gate, the activation of the gate times the up projection, as
     /// llama.cpp's `build_ffn` does. Without, the activation of the up
@@ -768,7 +812,10 @@ impl Vit {
             Network::Experts(experts) => return self.experts(projector, experts, h),
         };
         let (d, n_ff) = (self.width, up_map.rows);
-        let rows = NETWORK_ROWS.min(h.len() / d);
+        let rows = match h.len() / d {
+            few if few <= WHOLE_ROWS => few,
+            _ => NETWORK_ROWS,
+        };
         let kernels = projector.kernels();
         let Wide { up, gate } = wide;
         up.resize(rows * n_ff, 0.0);
@@ -916,7 +963,8 @@ fn clamped(
 /// rows to 8 bits for quantized weights, as llama.cpp does, which leaves
 /// rows of most encoders far from what floats give
 /// ([`Projector::multiply_in`]). A few rows of a matrix of floats go to the
-/// engine, which keeps them as floats and needs no packing.
+/// engine, which keeps them as floats and needs no packing. Large products go to
+/// the graphics card of the encoder, if it has one.
 pub(crate) fn multiply(
     projector: &Projector,
     x: &[f32],
@@ -930,7 +978,20 @@ pub(crate) fn multiply(
     if n < GEMM_FROM && floats {
         return projector.multiply(x, cols, targets);
     }
-    let map = projector.gguf().mapping();
+    multiply_in(projector, projector.gguf().mapping(), x, cols, targets);
+}
+
+/// The same for any number of rows, and by maps whose rows are in `map`.
+pub(crate) fn multiply_in(
+    projector: &Projector,
+    map: &Mapping,
+    x: &[f32],
+    cols: usize,
+    targets: &mut [(&Linear, &mut [f32])],
+) {
+    if projector.multiply_on_card(map, (x, cols), targets) {
+        return;
+    }
     for (linear, out) in targets.iter_mut() {
         gemm::multiply(projector, map, x, cols, linear, out);
     }

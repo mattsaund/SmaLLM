@@ -4,8 +4,9 @@
 //! `--mmproj` names a model's file. Without, one is looked for next to the
 //! model: the one `smallm pull` saved with it, `<model>.mmproj.gguf`, or
 //! else an mmproj file whose encoder makes rows as wide as the model reads
-//! and whose name is that of the model ([`Name`]). Encoders run on the CPU,
-//! and the model that reads their rows may run on a GPU.
+//! and whose name is that of the model ([`Name`]). Their blocks run on a
+//! graphics card where one can and has room for them besides the model
+//! ([`Place`]), and the rest of an encoder on the CPU.
 //!
 //! A text-to-speech model's file holds its synthesizer, which makes the
 //! sound of what the model writes. [`find_synth`] finds it the same way.
@@ -14,6 +15,7 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 use smallm::gguf::Gguf;
+use smallm::gpu::DeviceChoice;
 use smallm::media::{Kind, Projector};
 use smallm::{Model, Session};
 
@@ -291,15 +293,53 @@ pub fn threads(args: &Args) -> Result<usize, String> {
         .unwrap_or(0))
 }
 
+/// The devices that may run encoders: those of `--mmproj-device`, or else of
+/// `--device`, and none with `--no-mmproj-offload`.
+fn device(args: &Args) -> Result<DeviceChoice, String> {
+    match args.get("mmproj-device") {
+        _ if args.has("no-mmproj-offload") => Ok(DeviceChoice::Cpu),
+        Some(named) => super::devices_named("mmproj-device", named),
+        None => super::device_option(args),
+    }
+}
+
+/// Where encoders run.
+pub struct Place {
+    /// Threads on the CPU, zero for every core.
+    threads: usize,
+    /// The graphics cards that may run their blocks.
+    device: DeviceChoice,
+    /// Bytes that have to stay free there for the model's conversations.
+    spare: u64,
+}
+
+impl Place {
+    /// What the options say. `session` is the one that reads what the encoders make,
+    /// and `count` the conversations that are to fill a whole context.
+    pub fn of(args: &Args, session: &Session, count: usize) -> Result<Place, String> {
+        Ok(Place {
+            threads: threads(args)?,
+            device: device(args)?,
+            spare: session.device_growth() * count as u64,
+        })
+    }
+
+    /// Opens the encoders at `path` to run there.
+    pub fn open(&self, path: &Path) -> Result<Projector, String> {
+        let shown = path.display();
+        let file = Gguf::open(path).map_err(|error| format!("{shown}: {error}"))?;
+        let projector = Projector::from_gguf(file, self.threads);
+        let projector = projector.map_err(|error| format!("{shown}: {error}"))?;
+        Ok(projector.run_on(self.device.clone(), self.spare))
+    }
+}
+
 /// Opens the encoders at `path` for `model`. Those of images must make rows
 /// as wide as the model reads. Sounds are held to that as they are heard.
-pub fn open(path: &Path, model: &Model, threads: usize) -> Result<Projector, String> {
-    let shown = path.display();
-    let file = Gguf::open(path).map_err(|error| format!("{shown}: {error}"))?;
-    let projector =
-        Projector::from_gguf(file, threads).map_err(|error| format!("{shown}: {error}"))?;
+pub fn open(path: &Path, model: &Model, place: &Place) -> Result<Projector, String> {
+    let projector = place.open(path)?;
     let suits = projector.suits(model);
-    suits.map_err(|error| format!("{shown}: {error}"))?;
+    suits.map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(projector)
 }
 
@@ -314,6 +354,54 @@ pub fn refused(session: &Session) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::value;
+    use crate::commands::sound;
+    use crate::names;
+
+    /// By our names and by llama.cpp's, and by its variables.
+    #[test]
+    fn encoders_may_run_elsewhere_than_the_model() {
+        let specs = [
+            value("device", None, ""),
+            sound::MMPROJ_DEVICE,
+            sound::NO_MMPROJ_OFFLOAD,
+        ];
+        let chosen = |words: &str, variables: &[(&str, &str)]| {
+            let words = words.split_whitespace().map(str::to_string);
+            let variables = variables
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()));
+            let args = Args::parse_with(words, &specs, names::variables(variables));
+            match device(&args.unwrap()) {
+                Ok(DeviceChoice::Cpu) => "cpu".to_string(),
+                Ok(DeviceChoice::Auto) => "auto".to_string(),
+                Ok(DeviceChoice::Devices(_)) => "cards".to_string(),
+                Err(error) => error,
+            }
+        };
+        for (words, expected) in [
+            ("", "auto"),
+            ("--mmproj-offload", "auto"),
+            ("--device cpu", "cpu"),
+            ("-dev none -mmdev auto", "auto"),
+            ("--mmproj-device none", "cpu"),
+            ("--mmproj-device auto --no-mmproj-offload", "cpu"),
+        ] {
+            assert_eq!(chosen(words, &[]), expected, "{words}");
+        }
+        for (name, value, expected) in [
+            ("LLAMA_ARG_MMPROJ_OFFLOAD", "0", "cpu"),
+            ("LLAMA_ARG_MMPROJ_OFFLOAD", "1", "auto"),
+            ("MTMD_BACKEND_DEVICE", "none", "cpu"),
+        ] {
+            assert_eq!(chosen("", &[(name, value)]), expected, "{name}={value}");
+        }
+        let error = chosen("--mmproj-device 99", &[]);
+        assert!(
+            error.starts_with("--mmproj-device: there is no GPU '99'"),
+            "{error}"
+        );
+    }
 
     /// The words of a file's name.
     fn words(file: &str) -> String {

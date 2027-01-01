@@ -19,7 +19,7 @@ use crate::model::rope::RopeTables;
 use crate::model::weights::FeedForward;
 
 /// The most bytes of one block of weights that this reckons with.
-const BLOCK: u64 = 1 << 30;
+pub(super) const BLOCK: u64 = 1 << 30;
 
 /// A part of the model on a device.
 pub struct Share {
@@ -178,7 +178,7 @@ pub fn has_room(
 
 /// Bytes that may be taken on a device. A part stays free for what the cache
 /// of other conversations, and everyone else, needs.
-fn budget(info: &DeviceInfo) -> u64 {
+pub(super) fn budget(info: &DeviceInfo) -> u64 {
     info.available
         .saturating_sub((info.memory / 20).max(128 << 20))
 }

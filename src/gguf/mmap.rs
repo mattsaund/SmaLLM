@@ -13,7 +13,8 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::ahead::Ahead;
@@ -26,6 +27,8 @@ const FILE_ALIGNMENT: usize = 64 * 1024;
 
 /// The bytes of a model's files, mapped or owned.
 pub struct Mapping {
+    /// What tells it from every other one of this process.
+    number: usize,
     ptr: *const u8,
     len: usize,
     /// Where each file is. What lies between two of them is not to be read.
@@ -58,7 +61,19 @@ enum Backing {
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
+/// A number that no mapping had yet.
+fn new_number() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Mapping {
+    /// What tells this mapping from every other one that the process has or had.
+    /// A copy of something in it is found by that and the place.
+    pub fn number(&self) -> usize {
+        self.number
+    }
+
     /// Opens `path` read-only.
     pub fn open(path: &Path) -> Result<Mapping> {
         Mapping::open_all(&[path])
@@ -102,6 +117,7 @@ impl Mapping {
     pub fn from_vec(bytes: Vec<u8>) -> Mapping {
         let whole = 0..bytes.len();
         Mapping {
+            number: new_number(),
             ptr: bytes.as_ptr(),
             len: bytes.len(),
             files: vec![whole],
@@ -359,6 +375,7 @@ impl Mapping {
         }
         #[allow(unused_mut)]
         let mut mapping = Mapping {
+            number: new_number(),
             ptr: ptr as *const u8,
             len,
             files,
@@ -396,6 +413,7 @@ impl Mapping {
         let len = files.last().map_or(0, |file| file.end);
         for _ in 0..8 {
             let mut mapping = Mapping {
+                number: new_number(),
                 ptr: std::ptr::null(),
                 len,
                 files: Vec::new(),

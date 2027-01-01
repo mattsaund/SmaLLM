@@ -13,7 +13,7 @@ use smallm::pulse::{self, Pulse};
 use smallm::sha256::Sha256;
 
 use super::embed::POOLING;
-use super::sound::MMPROJ;
+use super::sound::{MMPROJ, MMPROJ_DEVICE, NO_MMPROJ_OFFLOAD};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, load_model, serve,
 };
@@ -36,7 +36,7 @@ const LAST_SAVE: Duration = Duration::from_secs(2);
 /// How many times a request may get nowhere when the command line does not say.
 const TRIES: usize = 3;
 
-const SPECS: [Spec; 9] = [
+const SPECS: [Spec; 11] = [
     value(
         "parallel",
         None,
@@ -71,17 +71,21 @@ const SPECS: [Spec; 9] = [
     STALL_LIMIT,
     POOLING,
     MMPROJ,
+    MMPROJ_DEVICE,
+    NO_MMPROJ_OFFLOAD,
 ];
 
 /// Options that change how fast the answers come and not what they are. The
 /// others belong to the job.
-const HARMLESS: [&str; 15] = [
+const HARMLESS: [&str; 17] = [
     "threads",
     "threads-batch",
     "cpus",
     "mlock",
     "device",
     "gpu-layers",
+    "mmproj-device",
+    "no-mmproj-offload",
     "parallel",
     "draft-max",
     "model-draft",

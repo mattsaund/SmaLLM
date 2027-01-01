@@ -121,6 +121,7 @@ fn option_of(name: &str) -> Option<String> {
         "LLAMA_ARG_THINK_BUDGET" => "--reasoning-budget",
         "LLAMA_ARG_SPEC_DRAFT_HF_REPO" => "--hf-repo-draft",
         "LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT" => "--checkpoint-min-step",
+        "MTMD_BACKEND_DEVICE" => "--mmproj-device",
         _ => {
             let name = name.strip_prefix("LLAMA_ARG_")?;
             return Some(format!("--{}", name.to_lowercase().replace('_', "-")));
@@ -192,13 +193,6 @@ fn cache_type(value: &str) -> Option<String> {
     Some(match value {
         "q8_0" => "q8".to_string(),
         "q4_0" => "q4".to_string(),
-        other => other.to_string(),
-    })
-}
-
-fn device(value: &str) -> Option<String> {
-    Some(match value {
-        "none" => "cpu".to_string(),
         other => other.to_string(),
     })
 }
@@ -277,7 +271,7 @@ const NAMES: &[(&[&str], Here)] = &[
         &["-ctk", "--cache-type-k", "-ctv", "--cache-type-v"],
         Value("cache-type", cache_type),
     ),
-    (&["-dev"], Value("device", device)),
+    (&["-dev"], Value("device", same)),
     (&["-ngl", "--n-gpu-layers"], Value("gpu-layers", layers)),
     (&["-Cr", "--cpu-range"], Value("cpus", same)),
     (&["--lora-scaled"], Value("lora", same)),
@@ -285,6 +279,7 @@ const NAMES: &[(&[&str], Here)] = &[
     (&["-np"], Value("parallel", same)),
     (&["--sleep-idle-seconds"], Value("unload-after", same)),
     (&["-mm"], Value("mmproj", same)),
+    (&["-mmdev"], Value("mmproj-device", same)),
     (&["--no-mmproj-auto"], Switch("no-mmproj")),
     // Guessing ahead.
     (&["-md", "--spec-draft-model"], Value("model-draft", same)),
@@ -352,7 +347,7 @@ const NAMES: &[(&[&str], Here)] = &[
             "--no-warmup",
             "--no-perf",
             "--mmproj-auto",
-            "--no-mmproj-offload",
+            "--mmproj-offload",
             "--spec-default",
             "--models-autoload",
         ],
@@ -375,7 +370,6 @@ const NAMES: &[(&[&str], Here)] = &[
             "--no-host",
             "-nocb",
             "--no-cont-batching",
-            "--mmproj-offload",
             "-kvo",
             "--kv-offload",
             "-kvu",

@@ -282,7 +282,13 @@ Fill in the answer in blocks of this many tokens (default: 32 for LLaDA)
 Draw the answer while it is filled in
 .TP
 \fB\-\-mmproj\fR \fIvalue\fR
-The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU. So does the model where the graphics cards cannot read what they make, unless \-\-device names one
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run where \-\-device says, as far as they can. The model runs on the CPU where the graphics cards cannot read what they make, unless \-\-device names one
+.TP
+\fB\-\-mmproj\-device\fR \fIvalue\fR
+The GPU that the encoders of \-\-mmproj run on, by its number, or cpu (default: as \-\-device)
+.TP
+\fB\-\-no\-mmproj\-offload\fR
+Run the encoders of \-\-mmproj on the CPU, wherever the model runs
 .TP
 \fB\-\-audio\fR \fIvalue\fR
 A sound for the model to hear: a WAV file, or samples at 24 kHz, 16\-bit in a .pcm file or floats in a .f32 one. May be repeated. <__media__> in the prompt says where each goes. \- reads a WAV file from standard input, which Voxtral Realtime, LFM3\-Audio and Cohere Transcribe write down while it is recorded
@@ -363,7 +369,13 @@ A file with the checksums of the model's files, as 'cksum \-a crc32b' prints the
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
 .TP
 \fB\-\-mmproj\fR \fIvalue\fR
-The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU. So does the model where the graphics cards cannot read what they make, unless \-\-device names one
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run where \-\-device says, as far as they can. The model runs on the CPU where the graphics cards cannot read what they make, unless \-\-device names one
+.TP
+\fB\-\-mmproj\-device\fR \fIvalue\fR
+The GPU that the encoders of \-\-mmproj run on, by its number, or cpu (default: as \-\-device)
+.TP
+\fB\-\-no\-mmproj\-offload\fR
+Run the encoders of \-\-mmproj on the CPU, wherever the model runs
 .TP
 \fB\-\-no\-mmproj\fR
 Leave an mmproj file that is next to the model alone
@@ -594,7 +606,13 @@ End the program with status 75 once nothing has moved for this many seconds, so 
 Make one vector of a text's tokens by 'mean', 'cls' or 'last', or keep them with 'none' (default: what the model asks for)
 .TP
 \fB\-\-mmproj\fR \fIvalue\fR
-The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run on the CPU. So does the model where the graphics cards cannot read what they make, unless \-\-device names one
+The encoders that read images and sounds for the model, an mmproj file (default: the one next to the model). They run where \-\-device says, as far as they can. The model runs on the CPU where the graphics cards cannot read what they make, unless \-\-device names one
+.TP
+\fB\-\-mmproj\-device\fR \fIvalue\fR
+The GPU that the encoders of \-\-mmproj run on, by its number, or cpu (default: as \-\-device)
+.TP
+\fB\-\-no\-mmproj\-offload\fR
+Run the encoders of \-\-mmproj on the CPU, wherever the model runs
 .TP
 \fB\-t\fR, \fB\-\-threads\fR \fIvalue\fR
 Threads to generate with (default: one per performance core, or fewer where that is faster)

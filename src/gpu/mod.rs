@@ -118,6 +118,10 @@ pub(crate) enum Feature {
     /// The most likely tokens of logits, the kernel `Top`, for a slow bus. A
     /// GPU whose memory is the system's needs none.
     Top,
+    /// The blocks of encoders of images and sounds: rows that say from where on
+    /// they see, updates with gains but without a norm (1024 of `Norm`), and
+    /// GELU's quick form.
+    Encoders,
 }
 
 /// Whether a device has what `feature` needs, which the planner asks before
@@ -134,6 +138,15 @@ pub(crate) fn has(device: &DeviceInfo, feature: Feature) -> bool {
         "Vulkan" => vulkan::Vulkan::has(feature),
         _ => false,
     }
+}
+
+/// The device whose number stands at `place` in `SMALLM_TEST_GPU`, which names
+/// one, or two with a comma between them.
+#[cfg(test)]
+pub(crate) fn test_device(place: usize) -> Option<DeviceInfo> {
+    let numbers = std::env::var("SMALLM_TEST_GPU").ok()?;
+    let index: usize = numbers.split(',').nth(place)?.parse().ok()?;
+    devices().into_iter().find(|device| device.index == index)
 }
 
 /// Opens a device that [`devices`] lists.

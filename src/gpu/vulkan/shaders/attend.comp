@@ -168,7 +168,7 @@ void main() {
 
     // The visible positions.
     uint end = row.end;
-    uint first = 0;
+    uint first = row.first;
     if (window > 0) {
         if (has(CHUNKED)) {
             first = position / window * window;

@@ -1,5 +1,5 @@
 // Weights out of a packed row as half floats, see `formats.glsl`. Include it
-// first.
+// first, and say with `PRECISE` whether each weight is to be rounded only once.
 //
 // The 32 weights of group `g` of the row that starts at quad `row`. What they
 // are made of is fetched first and unpacked later, so that a shader has
@@ -88,10 +88,16 @@ f16vec4 byte_halves(uint word) {
 
 // Scales and offsets a group's codes: the first 16 and the last 16 may have
 // scales of their own.
+// Rounding those makes the same error in all of the weights, and such errors add up.
 void scaled(uvec4 low, uvec4 high, vec2 scale, vec2 offset, out f16vec4 weights[8]) {
     [[unroll]] for (uint k = 0; k < 4; k++) {
-        weights[k] = fma(f16vec4(scale.x), byte_halves(low[k]), f16vec4(offset.x));
-        weights[4 + k] = fma(f16vec4(scale.y), byte_halves(high[k]), f16vec4(offset.y));
+        if (PRECISE) {
+            weights[k] = f16vec4(scale.x * vec4(unpack8(low[k])) + offset.x);
+            weights[4 + k] = f16vec4(scale.y * vec4(unpack8(high[k])) + offset.y);
+        } else {
+            weights[k] = fma(f16vec4(scale.x), byte_halves(low[k]), f16vec4(offset.x));
+            weights[4 + k] = fma(f16vec4(scale.y), byte_halves(high[k]), f16vec4(offset.y));
+        }
     }
 }
 

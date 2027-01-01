@@ -149,6 +149,21 @@ impl DeviceCache {
         self.groups.iter().map(pages).sum::<u64>() + self.states.bytes()
     }
 
+    /// Bytes that pages for a conversation of `positions` tokens take. A layer
+    /// that sees a window of them gives back the pages before it.
+    pub fn bytes_for(&self, positions: usize) -> u64 {
+        /// Positions of a batch that go beyond a window.
+        const BATCH: usize = 2048;
+        let bytes = |group: &Group| {
+            let held = match group.window {
+                0 => positions,
+                window => positions.min(window + BATCH),
+            };
+            group.page_bytes * held.div_ceil(CHUNK_POSITIONS) as u64
+        };
+        self.groups.iter().map(bytes).sum()
+    }
+
     /// Where the states of the convolutions and recurrent blocks start.
     pub fn states(&self) -> u64 {
         self.states.address()

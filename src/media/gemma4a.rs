@@ -40,6 +40,7 @@
 use std::sync::Arc;
 
 use super::convolve::{Conv, Depthwise, Walk};
+use super::hearing::name_of_piece;
 use super::vit::{self, Activation, Clamp};
 use super::{Kind, Projector};
 use crate::audio::fft::{Complex, RealFft};
@@ -533,7 +534,7 @@ impl Gemma4Audio {
     ) -> Result<Vec<Arc<Media>>> {
         let mut out = Vec::new();
         for (index, piece) in samples.chunks(SEGMENT).enumerate() {
-            let id = id ^ (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let id = name_of_piece(id, index);
             if let Some(three_n) = &self.three_n {
                 // Always 188 rows, those past the sound's of the padding.
                 let (mel, frames, masked) = three_n.spectrogram(piece, self.bands);

@@ -13,15 +13,19 @@
 //! | `device/latent.rs`  | Latent attention as programs.                   |
 //! | `device/streams.rs` | Gemma 3n's residual streams as programs.        |
 //! | `device/runner.rs`  | Some layers on one GPU, and how they are run.   |
+//! | `device/blocks.rs`  | The blocks of an encoder of images or sounds.   |
+//! | `device/maps.rs`    | Single maps of an encoder, for large products.  |
 //!
 //! The last layers of a model can run on one GPU or on several, one after
 //! another, and the CPU runs those before them. What a layer reads goes
 //! through the system's memory when it comes from elsewhere.
 
 mod bind;
+mod blocks;
 mod cache;
 mod latent;
 mod load;
+mod maps;
 mod mixers;
 mod plan;
 mod record;
@@ -42,9 +46,12 @@ use super::rope::RopeTables;
 use super::session::SessionConfig;
 use crate::error::{Error, Result};
 use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
+pub(crate) use blocks::{BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, Scaled, Turns};
 pub use cache::DeviceCache;
+pub(crate) use maps::{DeviceMaps, Opened};
 pub use plan::Share;
 use record::FEW;
+pub(crate) use record::Limits;
 use runner::{Goal, Input, Rows, Runner};
 
 /// How many rows a batch of guesses may have without waiting for shaders.
@@ -101,6 +108,16 @@ impl Ready {
         let relaxed = Ordering::Relaxed;
         let _ = self.wanted.compare_exchange(rows, 0, relaxed, relaxed);
     }
+}
+
+/// Devices that were chosen, with what is free of them now.
+fn fresh(chosen: &[DeviceInfo]) -> Vec<DeviceInfo> {
+    let mut now = gpu::devices();
+    now.retain(|info| {
+        let mut chosen = chosen.iter();
+        chosen.any(|own| (own.backend, own.index) == (info.backend, info.index))
+    });
+    now
 }
 
 /// The GPUs that run the last layers of a model and its output, in the order
@@ -169,16 +186,7 @@ impl Devices {
             _ if config.cache != CacheType::F16 => return None,
             DeviceChoice::Cpu => return None,
             DeviceChoice::Auto => gpu::cards(),
-            DeviceChoice::Devices(devices) => {
-                // How much of them is free may have changed since they were chosen.
-                let is_chosen = |info: &DeviceInfo| {
-                    let mut chosen = devices.iter();
-                    chosen.any(|own| (own.backend, own.index) == (info.backend, info.index))
-                };
-                let mut now = gpu::devices();
-                now.retain(is_chosen);
-                now
-            }
+            DeviceChoice::Devices(devices) => fresh(devices),
         };
         let batch = match config.batch {
             0 => DEFAULT_BATCH_DEVICES,

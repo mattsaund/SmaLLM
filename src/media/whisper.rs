@@ -6,7 +6,8 @@
 //! time, 3,000 frames. Two convolutions over time, the second of stride two,
 //! make 1,500 rows of them, and learned positions are added. Blocks of
 //! attention, every row to every row, and of a feed-forward network follow,
-//! each behind a layer norm, and then a last layer norm:
+//! each behind a layer norm, and then a last layer norm. They are the blocks of
+//! a vision transformer, so `vit.rs` runs them:
 //!
 //! ```text
 //! x = gelu(conv3(gelu(conv3(mel)), stride 2)) + positions
@@ -40,25 +41,13 @@
 
 use std::sync::Arc;
 
-use super::cohereasr::{self, CohereAsr};
-use super::conformer::{self, Conformer};
-use super::dots3a::{self, Dots3Audio};
-use super::gemma4a::{self, Gemma4Audio};
-use super::granite::{self, GraniteSpeech};
-use super::lfm3a::{self, Lfm3Audio};
-use super::mimoaudio::{self, MimoAudio};
-use super::qwen3a::{self, Qwen3Audio};
-use super::spark::{self, SparkAudio};
-use super::synth::{MIMI_RATE, PocketVoice};
-use super::transcribe::Transcribe;
-use super::vibevoice::{self, VibeVoice};
-use super::vit::{self, Activation};
-use super::{Kind, Piece, Projector, gemm};
+use super::hearing::name_of_piece;
+use super::vit::{self, Activation, Pass, Vit};
+use super::{Kind, Projector};
 use crate::audio::mel::{CHUNK_FRAMES, LogMel, SAMPLE_RATE};
-use crate::audio::wav::Sound;
 use crate::error::{Error, Result};
 use crate::gguf::TensorInfo;
-use crate::model::{Layout, Linear, Matrix, Media, Norm, hash_bytes};
+use crate::model::{Layout, Linear, Matrix, Media, Norm};
 
 /// The projectors that follow Whisper's encoder.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,29 +70,14 @@ const PIECE_ROWS: usize = 16;
 /// Rows whose surroundings are gathered at once for a convolution.
 const GATHER_ROWS: usize = 256;
 
-/// One block of the encoder.
-struct Block {
-    attention_norm: Norm,
-    query: Linear,
-    key: Linear,
-    value: Linear,
-    out: Linear,
-    network_norm: Norm,
-    up: Linear,
-    down: Linear,
-}
-
-/// The encoder of a file, bound to its tensors.
-struct Encoder {
+/// Whisper's encoder and the projector after it, bound to a file's tensors.
+pub(super) struct Whisper {
     projection: Projection,
     bands: usize,
-    width: usize,
-    heads: usize,
-    eps: f32,
     convolutions: [Linear; 2],
     /// A row for each of the encoder's positions.
     positions: Vec<f32>,
-    blocks: Vec<Block>,
+    vit: Vit,
     /// The norm after the blocks, which GLM-ASR's encoder has not.
     last_norm: Option<Norm>,
     /// How many rows the projector stacks into one.
@@ -118,241 +92,6 @@ struct Encoder {
     /// Higgs Audio's depthwise convolution of three rows: the taps of each
     /// channel, and its bias.
     downsample: Option<(Vec<f32>, Vec<f32>)>,
-}
-
-impl Projector {
-    /// What the language model reads in the place of `sound`: rows of
-    /// embeddings for every 30 seconds, between the text that the model
-    /// expects around them. The sound is resampled to the encoder's rate
-    /// first, 16 kHz but for Muse Spark's and VibeVoice-ASR's 24.
-    pub fn hear(&self, sound: &Sound) -> Result<Vec<Piece>> {
-        if sound.rate == 0 {
-            return Err(Error::invalid("the sound has no rate"));
-        }
-        let rate = self.sound_rate();
-        let resampled;
-        let samples = match sound.rate == rate {
-            true => &sound.samples,
-            false => {
-                resampled = sound.at_rate(rate);
-                &resampled.samples
-            }
-        };
-        if samples.is_empty() {
-            return Err(Error::invalid("the sound has no samples"));
-        }
-        if self.sound_projector() == Some("voxtral_rt") {
-            return Err(Error::unsupported(
-                "sounds in a prompt for a model that transcribes as it hears",
-            ));
-        }
-        // Moshi's ear makes rows that its loop adds to the text and to what
-        // the model says, a frame at a time (`speech::Listener`), as
-        // llama.cpp only lets its stream read them.
-        if self.sound_projector() == Some("moshi") {
-            return Err(Error::unsupported(
-                "sounds in a prompt for Moshi, which hears as it speaks",
-            ));
-        }
-        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let id = hash_bytes(&bytes);
-        let (begin, end) = self.marks(Kind::Sound);
-        let mut pieces = Vec::new();
-        if !begin.is_empty() {
-            pieces.push(Piece::Markup(begin.to_string()));
-        }
-        if self.is_qwen3_audio() {
-            let encoder = Qwen3Audio::bind(self)?;
-            let media = encoder.encode(self, samples, id)?;
-            pieces.extend(media.into_iter().map(Piece::Media));
-        } else if self.sound_projector() == Some("fish_rt_a") {
-            // Each second stands between marks of its own.
-            let encoder = Qwen3Audio::bind(self)?;
-            for (index, media) in encoder.encode(self, samples, id)?.into_iter().enumerate() {
-                if index > 0 {
-                    pieces.push(Piece::Markup(format!("{end}{begin}")));
-                }
-                pieces.push(Piece::Media(media));
-            }
-        } else if self.sound_projector() == Some("muse-spark-audio") {
-            let encoder = SparkAudio::bind(self)?;
-            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
-        } else if self.sound_projector() == Some("vibevoice_asr") {
-            let encoder = VibeVoice::bind(self)?;
-            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
-        } else if self.sound_projector() == Some("nemotron_transcribe") {
-            let encoder = Transcribe::bind(self)?;
-            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
-        } else if self.sound_projector() == Some("mimo_audio") {
-            let encoder = MimoAudio::bind(self)?;
-            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
-        } else if self.sound_projector() == Some("pockettts_spkenc") {
-            let voice = PocketVoice::bind(self)?;
-            let rows = voice.rows(self, samples);
-            let media = Media::new(rows, voice.width(), Layout::Line, id)?;
-            pieces.push(Piece::Media(Arc::new(media)));
-        } else if self.sound_projector() == Some("dots3note_a") {
-            let encoder = Dots3Audio::bind(self)?;
-            let mel = LogMel::new(encoder.bands());
-            let chunks = mel.pieces(samples, dots3a::PIECE_SECONDS);
-            for (index, (chunk, frames)) in chunks.iter().enumerate() {
-                // Each piece is media of its own, told apart by its place.
-                let id = id ^ (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                pieces.push(Piece::Media(encoder.encode(self, chunk, *frames, id)?));
-            }
-        } else if matches!(self.sound_projector(), Some("gemma4a" | "gemma3na")) {
-            let encoder = Gemma4Audio::bind(self)?;
-            let media = encoder.encode(self, samples, id)?;
-            pieces.extend(media.into_iter().map(Piece::Media));
-        } else if self.sound_projector() == Some("granite_speech") {
-            let encoder = GraniteSpeech::bind(self)?;
-            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
-        } else if matches!(
-            self.sound_projector(),
-            Some("lfm2a" | "parakeet" | "d1omni_a")
-        ) {
-            let encoder = Conformer::bind(self)?;
-            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
-        } else if self.sound_projector() == Some("lfm3a") {
-            let encoder = Lfm3Audio::bind(self)?;
-            pieces.push(Piece::Media(encoder.encode(self, samples, id)?));
-        } else if self.sound_projector() == Some("cohere_asr_v2") {
-            let encoder = CohereAsr::bind(self)?;
-            let media = encoder.encode(self, samples, id)?;
-            pieces.extend(media.into_iter().map(Piece::Media));
-        } else {
-            let encoder = Encoder::bind(self)?;
-            let mel = LogMel::new(encoder.bands);
-            let chunks: Vec<(Vec<f32>, usize)> = match encoder.projection {
-                Projection::Higgs => higgs_pieces(&mel, samples),
-                _ => mel
-                    .chunks(samples)
-                    .into_iter()
-                    .map(|chunk| (chunk, CHUNK_FRAMES))
-                    .collect(),
-            };
-            for (index, (chunk, frames)) in chunks.iter().enumerate() {
-                let rows = encoder.encode(self, chunk, *frames);
-                // Each chunk is media of its own, told apart by its place.
-                let id = id ^ (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                let media = Media::new(rows, encoder.output(), Layout::Line, id)?;
-                pieces.push(Piece::Media(Arc::new(media)));
-            }
-        }
-        if !end.is_empty() {
-            pieces.push(Piece::Markup(end.to_string()));
-        }
-        Ok(pieces)
-    }
-
-    /// How many rows of media [`hear`](Self::hear) makes of `sound`,
-    /// without making them, so that a sound too long for a context is
-    /// refused before the work.
-    pub fn heard_rows(&self, sound: &Sound) -> Result<usize> {
-        if sound.rate == 0 {
-            return Err(Error::invalid("the sound has no rate"));
-        }
-        // As many samples as the resampled sound has.
-        let rate = self.sound_rate() as u64;
-        let samples = (sound.samples.len() as u64 * rate).div_ceil(sound.rate as u64);
-        let samples = samples.min(usize::MAX as u64) as usize;
-        if self.sound_projector() == Some("muse-spark-audio") {
-            let per_row = SparkAudio::bind(self)?.samples_per_row();
-            return Ok(samples.div_ceil(per_row).max(1));
-        }
-        if self.sound_projector() == Some("vibevoice_asr") {
-            let per_row = VibeVoice::bind(self)?.samples_per_row();
-            return Ok(samples.div_ceil(per_row).max(1));
-        }
-        if self.sound_projector() == Some("nemotron_transcribe") {
-            return Ok(Transcribe::rows_for(samples));
-        }
-        if self.sound_projector() == Some("mimo_audio") {
-            return Ok(MimoAudio::bind(self)?.rows_for(samples));
-        }
-        if self.sound_projector() == Some("pockettts_spkenc") {
-            let per_row = PocketVoice::bind(self)?.samples_per_row();
-            return Ok(samples.div_ceil(per_row).max(1));
-        }
-        if self.sound_projector() == Some("dots3note_a") {
-            // Pieces of 60 seconds, a frame every 160 samples of each.
-            let size = dots3a::PIECE_SECONDS * SAMPLE_RATE as usize;
-            let frames = (0..samples)
-                .step_by(size)
-                .map(|start| (size.min(samples - start)) / 160);
-            return Ok(frames.map(|f| f.div_ceil(dots3a::FRAMES_PER_ROW)).sum());
-        }
-        if self.sound_projector() == Some("gemma3na") {
-            return Ok(gemma4a::rows_for_3n(samples));
-        }
-        if self.sound_projector() == Some("gemma4a") {
-            return Ok(gemma4a::rows_for(samples));
-        }
-        if self.sound_projector() == Some("granite_speech") {
-            let file = self.gguf();
-            let read = |key: &str| file.get_usize(key).unwrap_or(1).max(1);
-            let window = read("clip.audio.projector.window_size");
-            let count = window / read("clip.audio.projector.downsample_rate");
-            return Ok(granite::rows_for(samples, window, count));
-        }
-        if matches!(
-            self.sound_projector(),
-            Some("lfm2a" | "parakeet" | "d1omni_a")
-        ) {
-            let d1 = self.sound_projector() == Some("d1omni_a");
-            return Ok(conformer::rows_for(samples, d1));
-        }
-        if self.sound_projector() == Some("lfm3a") {
-            return Ok(lfm3a::rows_for(samples));
-        }
-        // The decoder attends to one piece at a time.
-        if self.sound_projector() == Some("cohere_asr_v2") {
-            return Ok(cohereasr::rows_for(samples));
-        }
-        if self.sound_projector() == Some("fish_rt_a") {
-            return Ok(qwen3a::fish_rows_for(samples));
-        }
-        if self.is_qwen3_audio() {
-            // A frame every 160 samples, the windows of 800 of them apart.
-            let frames = (samples / 160).max(1);
-            let windows = (0..frames).step_by(qwen3a::WINDOW);
-            let rows = windows.map(|first| qwen3a::rows_for(qwen3a::WINDOW.min(frames - first)));
-            return Ok(rows.sum());
-        }
-        let (projection, stack) = projection(self)?;
-        if projection == Projection::Higgs {
-            // Pieces of 4 seconds, a frame every 160 samples of each.
-            let size = HIGGS_SECONDS * SAMPLE_RATE as usize;
-            let frames = (0..samples)
-                .step_by(size)
-                .map(|start| (size.min(samples - start)) / 160);
-            return Ok(frames.filter(|&frames| frames >= 3).map(higgs_rows).sum());
-        }
-        let chunks = LogMel::chunk_count(samples);
-        Ok(chunks.saturating_mul(projection.rows(stack)))
-    }
-
-    /// The rate the file's encoder of sounds hears at.
-    pub fn sound_rate(&self) -> u32 {
-        match self.sound_projector() {
-            Some("muse-spark-audio") => spark::SAMPLE_RATE,
-            Some("vibevoice_asr") => vibevoice::SAMPLE_RATE,
-            Some("mimo_audio") => mimoaudio::SAMPLE_RATE,
-            Some("pockettts_spkenc") => MIMI_RATE,
-            _ => SAMPLE_RATE,
-        }
-    }
-
-    /// Whether the file's encoder of sounds is Qwen3-ASR's (`qwen3a.rs`).
-    fn is_qwen3_audio(&self) -> bool {
-        self.sound_projector() == Some("qwen3a")
-    }
-
-    /// The name of the projector of the file's encoder of sounds.
-    pub(crate) fn sound_projector(&self) -> Option<&str> {
-        self.settings(Kind::Sound)
-            .map(|settings| settings.projector.as_str())
-    }
 }
 
 impl Projection {
@@ -419,6 +158,21 @@ fn projection(projector: &Projector) -> Result<(Projection, usize)> {
     Ok((projection, stack))
 }
 
+/// How many rows the encoder of `projector`'s file makes of so many samples.
+pub(super) fn rows_for(projector: &Projector, samples: usize) -> Result<usize> {
+    let (projection, stack) = projection(projector)?;
+    if projection == Projection::Higgs {
+        // Pieces of 4 seconds, a frame every 160 samples of each.
+        let size = HIGGS_SECONDS * SAMPLE_RATE as usize;
+        let frames = (0..samples)
+            .step_by(size)
+            .map(|start| (size.min(samples - start)) / 160);
+        return Ok(frames.filter(|&frames| frames >= 3).map(higgs_rows).sum());
+    }
+    let chunks = LogMel::chunk_count(samples);
+    Ok(chunks.saturating_mul(projection.rows(stack)))
+}
+
 /// The rows Higgs Audio's encoder makes of a piece of `frames` frames: the
 /// second convolution halves them, rounding up, the average halves them,
 /// and the depthwise convolution halves them again, rounding up.
@@ -436,9 +190,9 @@ fn higgs_pieces(mel: &LogMel, samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
     pieces
 }
 
-impl Encoder {
+impl Whisper {
     /// Binds the encoder of sounds of `projector`'s file.
-    fn bind(projector: &Projector) -> Result<Encoder> {
+    pub fn bind(projector: &Projector) -> Result<Whisper> {
         let (projection, stack) = projection(projector)?;
         let settings = projector
             .settings(Kind::Sound)
@@ -451,10 +205,7 @@ impl Encoder {
             .get_usize(key)
             .filter(|bands| (1..=256).contains(bands));
         let bands = bands.ok_or_else(|| wrong(key))?;
-        let (d, ff, heads) = (settings.width, settings.n_ff, settings.heads);
-        if d % heads != 0 {
-            return Err(wrong("clip.audio.attention.head_count"));
-        }
+        let d = settings.width;
         let rows = |name: &str| -> Result<usize> {
             let tensor = file.tensor(&format!("{name}.weight"));
             let rows = tensor.map(TensorInfo::rows).filter(|&rows| rows > 0);
@@ -465,19 +216,16 @@ impl Encoder {
         if length < CHUNK_FRAMES / 2 {
             return Err(Error::format(format!("{table} has too few positions")));
         }
-        let block = |index: usize| -> Result<Block> {
-            let name = |part: &str| format!("a.blk.{index}.{part}");
-            Ok(Block {
-                attention_norm: projector.norm(&name("ln1"), d)?,
-                query: projector.linear(&name("attn_q"), d, d)?,
-                key: projector.linear(&name("attn_k"), d, d)?,
-                value: projector.linear(&name("attn_v"), d, d)?,
-                out: projector.linear(&name("attn_out"), d, d)?,
-                network_norm: projector.norm(&name("ln2"), d)?,
-                up: projector.linear(&name("ffn_up"), ff, d)?,
-                down: projector.linear(&name("ffn_down"), d, ff)?,
-            })
-        };
+        let mut vit = Vit::bind_in(
+            projector,
+            "a",
+            settings.layers,
+            d,
+            settings.n_ff,
+            settings.heads,
+            settings.eps,
+            Activation::GeluErf,
+        )?;
         let (mut norms, mut maps) = (Vec::new(), Vec::new());
         let (mut layer_norm, mut bounds, mut downsample) = (None, None, None);
         match projection {
@@ -534,22 +282,17 @@ impl Encoder {
                 maps.push(projector.linear("mm.a.mlp.2", rows("mm.a.mlp.2")?, hidden)?);
             }
         }
-        Ok(Encoder {
+        Ok(Whisper {
             projection,
             bands,
-            width: d,
-            heads,
-            eps: settings.eps,
             convolutions: [
                 convolution(projector, "a.conv1d.1", bands, d)?,
                 convolution(projector, "a.conv1d.2", d, d)?,
             ],
             positions: projector.vector(table, length * d)?,
-            blocks: (0..settings.layers).map(block).collect::<Result<_>>()?,
-            last_norm: match file.tensor("a.post_ln.weight") {
-                Some(_) => Some(projector.norm("a.post_ln", d)?),
-                None => None,
-            },
+            // Pairs of rows are averaged before it.
+            last_norm: vit.post_norm.take(),
+            vit,
             stack,
             norms,
             maps,
@@ -564,10 +307,33 @@ impl Encoder {
         self.maps.last().map_or(0, |map| map.rows)
     }
 
+    /// The rows of `samples`, every 30 seconds as media of their own.
+    pub fn encode(
+        &self,
+        projector: &Projector,
+        samples: &[f32],
+        id: u64,
+    ) -> Result<Vec<Arc<Media>>> {
+        let mel = LogMel::new(self.bands);
+        let chunks: Vec<(Vec<f32>, usize)> = match self.projection {
+            Projection::Higgs => higgs_pieces(&mel, samples),
+            _ => {
+                let chunks = mel.chunks(samples).into_iter();
+                chunks.map(|chunk| (chunk, CHUNK_FRAMES)).collect()
+            }
+        };
+        let encode = |(index, (chunk, frames)): (usize, (Vec<f32>, usize))| {
+            let rows = self.rows(projector, &chunk, frames)?;
+            let id = name_of_piece(id, index);
+            Ok(Arc::new(Media::new(rows, self.output(), Layout::Line, id)?))
+        };
+        chunks.into_iter().enumerate().map(encode).collect()
+    }
+
     /// The rows of one chunk of a spectrogram of `count` frames, given band
     /// after band.
-    fn encode(&self, projector: &Projector, mel: &[f32], count: usize) -> Vec<f32> {
-        let (bands, d) = (self.bands, self.width);
+    fn rows(&self, projector: &Projector, mel: &[f32], count: usize) -> Result<Vec<f32>> {
+        let (bands, d) = (self.bands, self.vit.width);
         let mut frames = vec![0.0; mel.len()];
         for (band, row) in mel.chunks_exact(count).enumerate() {
             for (frame, &value) in row.iter().enumerate() {
@@ -578,13 +344,11 @@ impl Encoder {
         gelu(projector, &mut x);
         let mut x = convolve(projector, &self.convolutions[1], &x, d, 2);
         gelu(projector, &mut x);
-        let n = x.len() / d;
         for (row, position) in x.chunks_exact_mut(d).zip(self.positions.chunks_exact(d)) {
             add(row, position);
         }
-        for block in &self.blocks {
-            self.block(projector, block, &mut x, n);
-        }
+        self.vit
+            .run(projector, &mut x, &Pass::default(), |_, _| Ok(()))?;
         if self.projection.averages() {
             // Pairs of rows averaged, a last one without a pair left out.
             let pairs = x.chunks_exact(2 * d).map(|pair| {
@@ -594,50 +358,14 @@ impl Encoder {
             x = pairs.flatten().collect();
         }
         if let Some(norm) = &self.last_norm {
-            x = normed(projector, &x, norm, self.eps);
+            x = normed(projector, &x, norm, self.vit.eps);
         }
-        self.project(projector, x)
-    }
-
-    /// One block, on the `n` rows of `x`.
-    fn block(&self, projector: &Projector, block: &Block, x: &mut [f32], n: usize) {
-        let d = self.width;
-        let mut h = normed(projector, x, &block.attention_norm, self.eps);
-        let (mut q, mut k, mut v) = (vec![0.0; n * d], vec![0.0; n * d], vec![0.0; n * d]);
-        multiply(
-            projector,
-            &h,
-            d,
-            &mut [
-                (&block.query, &mut q),
-                (&block.key, &mut k),
-                (&block.value, &mut v),
-            ],
-        );
-        let attended = self.attend(projector, &q, &k, &v, n);
-        multiply(projector, &attended, d, &mut [(&block.out, &mut h)]);
-        vit::add_all(projector, x, &h);
-        vit::layer_norm_rows(projector, x, &block.network_norm, self.eps, &mut h);
-        let mut up = vec![0.0; n * block.up.rows];
-        multiply(projector, &h, d, &mut [(&block.up, &mut up)]);
-        gelu(projector, &mut up);
-        multiply(projector, &up, block.up.rows, &mut [(&block.down, &mut h)]);
-        vit::add_all(projector, x, &h);
-    }
-
-    /// Attention of every row to every row.
-    fn attend(&self, projector: &Projector, q: &[f32], k: &[f32], v: &[f32], n: usize) -> Vec<f32> {
-        let scale = 1.0 / ((self.width / self.heads) as f32).sqrt();
-        let mut out = vec![0.0; n * self.width];
-        let every = 0..n;
-        let sights = std::slice::from_ref(&every);
-        vit::attend(projector, q, k, v, self.heads, sights, scale, &mut out);
-        out
+        Ok(self.project(projector, x))
     }
 
     /// The projector, on rows of the encoder's width.
     fn project(&self, projector: &Projector, x: Vec<f32>) -> Vec<f32> {
-        let d = self.width;
+        let d = self.vit.width;
         let width = d * self.stack;
         // Whole stacks of rows only.
         let rows = x.len() / width;
@@ -684,7 +412,7 @@ impl Encoder {
                             .map(|&v| (f64::from(v) - mean).powi(2))
                             .sum::<f64>()
                             / width as f64;
-                        let scale = 1.0 / (var + f64::from(self.eps)).sqrt();
+                        let scale = 1.0 / (var + f64::from(self.vit.eps)).sqrt();
                         for (i, value) in row.iter_mut().enumerate() {
                             let normed = ((f64::from(*value) - mean) * scale) as f32;
                             *value = normed * norm.gain[i % d]
@@ -714,9 +442,9 @@ impl Encoder {
     /// GLM-ASR's projector: a layer norm of each row, then stacks of rows
     /// through a GELU network, between its own first and last rows.
     fn project_glm(&self, projector: &Projector, mut x: Vec<f32>) -> Vec<f32> {
-        let d = self.width;
+        let d = self.vit.width;
         if let Some(norm) = &self.layer_norm {
-            x = normed(projector, &x, norm, self.eps);
+            x = normed(projector, &x, norm, self.vit.eps);
         }
         let width = d * self.stack;
         let rows = x.len() / width;
@@ -745,7 +473,7 @@ impl Encoder {
     /// Higgs Audio's projector: each channel over three rows, stride two,
     /// then a ReLU network.
     fn project_higgs(&self, projector: &Projector, x: &[f32]) -> Vec<f32> {
-        let d = self.width;
+        let d = self.vit.width;
         let n = x.len() / d;
         let out_rows = n.saturating_sub(1) / 2 + 1;
         let (weights, bias) = self
@@ -854,10 +582,7 @@ pub(crate) fn convolve(
 /// encoders of images (`gemm.rs`). It keeps its sums in registers, and is as
 /// good as with floats whatever the weights are stored as.
 fn multiply(projector: &Projector, x: &[f32], cols: usize, targets: &mut [(&Linear, &mut [f32])]) {
-    let map = projector.gguf().mapping();
-    for (linear, out) in targets.iter_mut() {
-        gemm::multiply(projector, map, x, cols, linear, out);
-    }
+    vit::multiply_in(projector, projector.gguf().mapping(), x, cols, targets);
 }
 
 /// `x += other`.
@@ -888,8 +613,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::audio::wav::Sound;
     use crate::gguf::Gguf;
     use crate::gguf::testing::Builder;
+    use crate::gpu::DeviceChoice;
+    use crate::media::Piece;
     use crate::tensor::f16::{f16_to_f32, f32_to_f16};
     use crate::testing::Rng;
 
@@ -1164,8 +892,8 @@ mod tests {
         ] {
             let (bytes, values) = build(kind, stack);
             let projector = Projector::from_gguf(Gguf::from_bytes(bytes).unwrap(), 3).unwrap();
-            let encoder = Encoder::bind(&projector).unwrap();
-            let got = encoder.encode(&projector, &mel, CHUNK_FRAMES);
+            let encoder = Whisper::bind(&projector).unwrap();
+            let got = encoder.rows(&projector, &mel, CHUNK_FRAMES).unwrap();
             assert_eq!(got.len(), rows * OUT, "{kind}");
             let want = plain(&values, kind, stack, &mel);
             let top = want.iter().fold(1e-9f64, |m, v| m.max(v.abs()));
@@ -1205,6 +933,34 @@ mod tests {
     }
 
     #[test]
+    fn the_encoder_stays_where_a_card_may_run_it() {
+        let sound = Sound {
+            samples: Rng(4).floats(4_000, -0.5, 0.5),
+            rate: 16_000,
+        };
+        let (bytes, _) = build("voxtral", 4);
+        let open = || Projector::from_gguf(Gguf::from_bytes(bytes.clone()).unwrap(), 2).unwrap();
+        let rows = |projector: &Projector| {
+            let pieces = projector.hear(&sound).unwrap();
+            let media = pieces.iter().find_map(|piece| match piece {
+                Piece::Media(media) => Some(media.clone()),
+                _ => None,
+            });
+            media.unwrap()
+        };
+        let projector = open();
+        let first = rows(&projector);
+        assert!(projector.hearing.get().is_none());
+        // None is named, so none runs it, but one could.
+        let projector = open().run_on(DeviceChoice::Devices(Vec::new()), 0);
+        for _ in 0..2 {
+            let again = rows(&projector);
+            assert!(projector.hearing.get().is_some());
+            assert_eq!(again.rows(), first.rows());
+        }
+    }
+
+    #[test]
     fn what_cannot_be_heard_is_refused() {
         let (bytes, _) = build("ultravox", 8);
         let projector = Projector::from_gguf(Gguf::from_bytes(bytes).unwrap(), 1).unwrap();
@@ -1216,7 +972,7 @@ mod tests {
         // Another projector, and a file without one of its tensors.
         let (bytes, _) = build("glma", 8);
         let projector = Projector::from_gguf(Gguf::from_bytes(bytes).unwrap(), 1).unwrap();
-        assert!(Encoder::bind(&projector).is_err());
+        assert!(Whisper::bind(&projector).is_err());
         let mut builder = Builder::new();
         builder.string("general.architecture", "clip");
         builder.bool("clip.has_audio_encoder", true);
@@ -1231,6 +987,6 @@ mod tests {
             builder.u32(&format!("clip.audio.{key}"), 8);
         }
         let projector = Projector::from_gguf(Gguf::from_bytes(builder.build()).unwrap(), 1);
-        assert!(Encoder::bind(&projector.unwrap()).is_err());
+        assert!(Whisper::bind(&projector.unwrap()).is_err());
     }
 }

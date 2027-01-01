@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use super::Projector;
 use super::convolve::{Conv, Walk, rows_of_bands};
+use super::hearing::name_of_piece;
 use super::vit::{self, Activation, Pass, Vit};
 use crate::audio::mel::LogMel;
 use crate::error::{Error, Result};
@@ -206,7 +207,7 @@ impl Qwen3Audio {
         };
         let media = |(index, rows): (usize, Vec<f32>)| {
             // Each piece is media of its own, told apart by its place.
-            let id = id ^ (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let id = name_of_piece(id, index);
             Ok(Arc::new(Media::new(rows, self.width(), Layout::Line, id)?))
         };
         pieces.into_iter().enumerate().map(media).collect()

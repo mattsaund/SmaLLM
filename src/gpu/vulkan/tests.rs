@@ -4,6 +4,7 @@ use super::*;
 use crate::gpu::pack::{Format, pack_row};
 use crate::gpu::program::{Dispatch, Push};
 use crate::tensor::TensorType;
+use crate::tensor::f16::{f16_to_f32, f32_to_f16};
 use crate::tensor::quant::{DecodedRow, dequantize_row};
 use crate::testing::{Rng, random_weights};
 
@@ -266,6 +267,118 @@ fn matvec_speed() {
     vulkan.discard(compiled);
 }
 
+/// Large numbers that cancel out leave the small ones nearly as they are, where the
+/// sums are whole floats.
+#[test]
+#[ignore = "needs a GPU"]
+fn whole_sums_keep_small_numbers() {
+    let Some(mut vulkan) = device() else { return };
+    if !vulkan.multiplies_matrices() {
+        return;
+    }
+    let mut rng = Rng(11);
+    let (rows, cols, vectors) = (90, 512, 150);
+    // Numbers that half floats have.
+    let mut some = |count: usize, most: f32| -> Vec<f32> {
+        let numbers = rng.floats(count, -most, most);
+        numbers.iter().map(|v| (v * 64.0).round() / 64.0).collect()
+    };
+    let (mut weights, mut x) = (some(rows * cols, 1.0), some(cols * vectors, 2.0));
+    let mut bias = some(rows, 1.0);
+    for (row, bias) in weights.chunks_exact_mut(cols).zip(&mut bias) {
+        // The third of these is what the bias takes back.
+        row[300] = row[7];
+        *bias -= 1000.0 * row[100];
+    }
+    for row in x.chunks_exact_mut(cols) {
+        (row[7], row[300], row[100]) = (400.0, -400.0, 1000.0);
+    }
+    let format = Format::of(TensorType::F32);
+    let quads = format.row_quads(cols);
+    let mut packed = vec![0u32; 4 * quads * rows];
+    let mut decoded = DecodedRow::default();
+    for (row, out) in weights
+        .chunks_exact(cols)
+        .zip(packed.chunks_exact_mut(4 * quads))
+    {
+        let row: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        pack_row(
+            format,
+            TensorType::F32,
+            cols,
+            (&row, 1.0),
+            &mut decoded,
+            out,
+        );
+    }
+    let bytes: Vec<u8> = packed.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let matrix = vulkan.allocate(bytes.len() as u64, Place::Device).unwrap();
+    vulkan.write(&matrix, &bytes).unwrap();
+    let bias_span = floats(&mut vulkan, &bias);
+
+    // Rows of half floats in tiles, see `tiles.glsl`.
+    let tile_at = |row: usize, column: usize, width: usize| {
+        row / 16 * 16 * width + column / 16 * 256 + row % 16 * 16 + column % 16
+    };
+    let (padded, padded_vectors) = (rows.next_multiple_of(32), vectors.next_multiple_of(16));
+    let mut tiles = vec![0u8; 2 * cols * padded_vectors];
+    for (at, value) in x.iter().enumerate() {
+        let at = 2 * tile_at(at / cols, at % cols, cols);
+        tiles[at..at + 2].copy_from_slice(&f32_to_f16(*value).to_le_bytes());
+    }
+    let x_span = vulkan.allocate(tiles.len() as u64, Place::Device).unwrap();
+    vulkan.write(&x_span, &tiles).unwrap();
+    let y = floats(&mut vulkan, &vec![0.0; padded * padded_vectors / 2]);
+
+    // The largest error of sums in half floats, and in whole ones.
+    let mut errors = [0.0f64; 2];
+    for (error, whole) in errors.iter_mut().zip([false, true]) {
+        let kind = if whole { 2 } else { 0 };
+        let mut program = Program::new();
+        program.dispatch(Dispatch {
+            kernel: Kernel::MatMul,
+            constants: [2 * vulkan.subgroup(), format as u32, 64, 128, kind, 4, 4],
+            push: Push::new()
+                .span(&matrix)
+                .span(&x_span)
+                .span(&y)
+                .u32(rows)
+                .u32(cols / 32)
+                .u32(quads)
+                .u32(vectors)
+                .u32(cols)
+                .u32(padded)
+                .u32(cols / 32)
+                .u32(0)
+                .span(&bias_span)
+                .u32(1)
+                .u32(0),
+            groups: Groups([rows.div_ceil(64) as u32, vectors.div_ceil(128) as u32, 1]),
+            reads: vec![x_span],
+            writes: vec![y],
+        });
+        vulkan.run(&program).unwrap();
+        let words = read(&mut vulkan, &y, padded * padded_vectors / 2);
+        let halves: Vec<u16> = words
+            .iter()
+            .flat_map(|word| [word.to_bits() as u16, (word.to_bits() >> 16) as u16])
+            .collect();
+        for (vector, x) in x.chunks_exact(cols).enumerate() {
+            for (row, weights) in weights.chunks_exact(cols).enumerate() {
+                let products = weights.iter().zip(x).map(|(w, x)| *w as f64 * *x as f64);
+                // Sums in halves leave the bias to another shader.
+                let bias = if whole { bias[row] as f64 } else { 0.0 };
+                // Results are stored 16 times smaller.
+                let got = 16.0 * f16_to_f32(halves[tile_at(vector, row, padded)]) as f64;
+                *error = error.max((got - products.sum::<f64>() - bias).abs());
+            }
+        }
+    }
+    println!("off by {errors:.3?} at most, in halves and in whole floats");
+    // Matrix units may drop what is less than a 4,096th of the largest product.
+    assert!(errors[1] < 1000.0 / 4096.0, "{errors:?}");
+}
+
 /// How fast matrices are multiplied by a batch.
 #[test]
 #[ignore = "a measurement"]
@@ -325,6 +438,8 @@ fn matmul_speed() {
     constants[1] = format as u32;
     constants[2] = tile as u32;
     constants[3] = across as u32;
+    // 2 is for sums in whole floats.
+    constants[4] = number("KIND", 0) as u32;
     constants[5] = part_rows as u32;
     constants[6] = part_vectors as u32;
     let repeats = number("REPEATS", 8);
@@ -343,7 +458,10 @@ fn matmul_speed() {
                 .u32(cols)
                 .u32(rows)
                 .u32((cols / 32).div_ceil(ranges))
-                .u32(rows.next_multiple_of(32) * batch.next_multiple_of(32)),
+                .u32(rows.next_multiple_of(32) * batch.next_multiple_of(32))
+                .span(&x)
+                .u32(0)
+                .u32(0),
             groups: Groups([
                 rows.div_ceil(tile) as u32,
                 batch.div_ceil(across) as u32,

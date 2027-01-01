@@ -425,9 +425,17 @@ belongs to `Qwen3-VL-2B-Instruct-Q4_K_M.gguf`, whoever made the two files, and
 that is named after another model is not taken. The program says so where it
 needs an encoder, and `--mmproj` names it then.
 
-The encoders of images and sounds run on the CPU. The model that reads what
-they make runs where it would without them, on a graphics card through Vulkan
-too. CogVLM, DeepSeek V4 and models on Apple's GPUs cannot do that yet. With
+The blocks of an encoder, most of its work, run on a graphics card through
+Vulkan where one has room for them besides the model, and so do large products
+around them. `--device` names the card for both, `--mmproj-device` another one
+for the encoder, and `--no-mmproj-offload` keeps it on the CPU. Encoders that are
+no plain transformer have only their large products there. Those are the
+Conformers of most models that hear, and the encoders of images of Gemma 3n,
+Mage-VL, LFM3 and, for their first half, DeepSeek-OCR. Synthesizers run on the
+CPU.
+
+The model that reads what an encoder makes runs where it would without one.
+CogVLM, DeepSeek V4 and models on Apple's GPUs cannot do that yet. With
 `--image`, `--audio` or `--mmproj` those run on the CPU, unless `--device` names
 a GPU. A server that only finds the encoders next to such a model keeps it on
 its GPU and leaves them unused.

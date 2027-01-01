@@ -819,6 +819,13 @@ impl Session {
         (model, self.context().kv.device_bytes())
     }
 
+    /// Bytes of device memory that this session's context may still take, when a
+    /// conversation fills it. What else is to run on the same card should leave
+    /// that much free.
+    pub fn device_growth(&self) -> u64 {
+        self.context().kv.device_growth(self.n_ctx())
+    }
+
     /// Name of the kernel backend in use.
     pub fn kernels(&self) -> &'static str {
         self.kernels.name

@@ -81,9 +81,17 @@ The leads in speed, memory and size have to hold. These come first:
 - [x] The language models that read images with more than rows (0.8.1): CogVLM's visual experts, SenseNova's turns
       by line and column, DeepSeek V4's and V4.1's routing of image rows and V4's two-way block, and Hy 4 Flash's
       M-RoPE and Engram.
-- [x] The model that reads images and sounds on a Vulkan GPU, with its encoder on the CPU.
-- [ ] Encoders of images and sounds on GPUs. CogVLM's blocks and DeepSeek V4's choice of experts for the rows of images
-      on GPUs, which keep both on the CPU when they are shown one.
+- [x] The model that reads images and sounds on a Vulkan GPU.
+- [x] The encoders there too: the blocks of every one that is a plain transformer, and the large products of the others.
+- [ ] The rest of those others on GPUs: the Conformers of most encoders of sounds, SAM's attention with relative
+      positions (DeepSeek-OCR), Gemma 3n's MobileNetV5, Mage-VL's two angles, LFM3's gated convolutions and the
+      Q-Formers of Granite. Synthesizers. Everything on Apple's GPUs.
+- [ ] What comes before and after the blocks of an encoder in the same program as those: the patches, the positions,
+      the last norm and the projector. Several tiles of an image at once.
+- [ ] What an encoder makes of an image, without a question and an answer: its rows as numbers, in a file or from a
+      server, for programs that compare images or have a model of their own.
+- [ ] CogVLM's blocks and DeepSeek V4's choice of experts for the rows of images on GPUs, which keep both on the CPU when
+      they are shown one.
 - [x] Audio as input through Whisper's encoder (Ultravox, Voxtral, Qwen2-Audio, Qwen2.5-Omni): `smallm run --audio`,
       `input_audio` parts and `/v1/audio/transcriptions`.
 - [x] Qwen3-ASR's encoder of sounds: windows of 800 frames, convolutions over chunks of 100, positions per chunk.

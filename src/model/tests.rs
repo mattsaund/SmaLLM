@@ -567,6 +567,7 @@ mod oracle {
                 let erf = sum * 2.0 / std::f64::consts::PI.sqrt();
                 0.5 * gate * (1.0 + erf) * up
             }
+            Activation::GeluQuick => gate / (1.0 + (-1.702 * gate).exp()) * up,
             Activation::SwigluOai => {
                 let (gate, up) = (gate.min(7.0), up.clamp(-7.0, 7.0));
                 gate / (1.0 + (-1.702 * gate).exp()) * (up + 1.0)

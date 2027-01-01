@@ -134,7 +134,8 @@ text, reasoning or tool calls.
 file that `smallm_model_load_encoders` opens. Then requests may hold images and
 sounds as the server takes them. A program that has pixels or samples in memory
 gives them to `smallm_media_new_image` or `smallm_media_new_sound`, and asks about
-them with `smallm_request_media`:
+them with `smallm_request_media`. `smallm_model_load_encoders_on` has a GPU do most
+of the work:
 
 ```c
 smallm_model_load_encoders(model, "mmproj-model.gguf", 0);

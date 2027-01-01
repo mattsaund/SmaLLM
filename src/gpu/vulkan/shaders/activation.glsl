@@ -11,6 +11,7 @@ const uint RELU_SQUARED = 5;
 const uint XIELU = 6;
 const uint SILU_CLAMPED = 7;
 const uint RELU = 8;
+const uint GELU_QUICK = 9;
 
 vec4 tanh4(vec4 x) {
     // Some drivers get tanh of large numbers wrong.
@@ -31,6 +32,9 @@ vec4 activate(uint kind, vec4 g, vec4 u, vec4 p) {
     if (kind == GELU) {
         vec4 z = 0.7978846 * g * (1.0 + 0.044715 * g * g);
         return g / (1.0 + exp(-2.0 * z)) * u;
+    }
+    if (kind == GELU_QUICK) {
+        return g / (1.0 + exp(-1.702 * g)) * u;
     }
     if (kind == GELU_EXACT) {
         return 0.5 * g * (1.0 + erf4(g * 0.70710678)) * u;

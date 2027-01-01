@@ -7,7 +7,7 @@
 // A block's output joins the hidden state, and the hidden state is
 // normalized for what reads it next. Either half can be left out.
 //
-//     x += factor * [rms norm] update
+//     x += factor * [rms norm, gains] update
 //     out = norm(x) * gain + bias
 //
 // Or only the gains are applied: `out = x * gain`. Without an update, `out`
@@ -22,6 +22,7 @@ layout(local_size_x = 128) in;
 // 8: that norm is LayerNorm. 16: it has a bias. 32: it has gains. 64: there is
 // no norm, only gains. 128: `out` is tiles. 256: `out` is times `factor`.
 // 512: the hidden state is times `block_scale` after the update is added.
+// 1024: the update has gains without a norm (LayerScale).
 layout(constant_id = 1) const uint PARTS = 0;
 // The update is rows of floats, or it is tiles, the results of this many
 // ranges of columns that are still to be added up.
@@ -97,7 +98,7 @@ void main() {
         vec4 value = x.at[at + i];
         if ((PARTS & 1) != 0) {
             vec4 added = updated(row, i);
-            if ((PARTS & 2) != 0) {
+            if ((PARTS & (2 | 1024)) != 0) {
                 added *= update_scale * update_gain.at[i];
             }
             value += factor * added;

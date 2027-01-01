@@ -99,6 +99,9 @@ pub use config::{
 pub(crate) use cost::Cost;
 pub use cross::{CrossStack, CrossWeights};
 pub use decide::{Asked, DecisionHead, Labeled, Marked, Packed, QuestionKind};
+pub(crate) use device::{
+    BlockWeights, BlocksPass, BlocksShape, DeviceBlocks, DeviceMaps, Limits, Opened, Scaled, Turns,
+};
 pub use draft::{DraftWeights, Next, Pick, Place};
 pub use embed::{Embedder, Pooling, normalize};
 pub use encoder::ENCODERS;

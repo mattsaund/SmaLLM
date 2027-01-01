@@ -164,6 +164,20 @@ pub struct SmallmSessionParams {
 /// A [`SmallmSessionParams::device`] that leaves the choice to the library.
 pub const SMALLM_DEVICE_AUTO: u32 = u32::MAX;
 
+const NO_SUCH_GPU: &str = "there is no GPU of this number";
+
+/// The device of a [`SmallmSessionParams::device`], if there is one.
+fn device_of(number: u32) -> Option<DeviceChoice> {
+    match number {
+        0 => Some(DeviceChoice::Cpu),
+        SMALLM_DEVICE_AUTO => Some(DeviceChoice::Auto),
+        number => {
+            let device = smallm::gpu::devices().into_iter().nth(number as usize - 1);
+            device.map(|device| DeviceChoice::Devices(vec![device]))
+        }
+    }
+}
+
 /// Options for sampling. See `smallm_sampler_default_params`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -386,15 +400,36 @@ pub unsafe extern "C" fn smallm_model_load_encoders(
     path: *const c_char,
     n_threads: u32,
 ) -> i32 {
+    // SAFETY: forwarded contract.
+    unsafe { smallm_model_load_encoders_on(model, path, n_threads, 0) }
+}
+
+/// The same, with most of the work on `device`, which is numbered as in
+/// [`SmallmSessionParams::device`]. What the GPU cannot do, or has no room for,
+/// runs on the threads.
+///
+/// # Safety
+///
+/// As for [`smallm_model_load_encoders`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn smallm_model_load_encoders_on(
+    model: *const SmallmModel,
+    path: *const c_char,
+    n_threads: u32,
+    device: u32,
+) -> i32 {
     // SAFETY: guaranteed by the caller.
     let (Some(model), Some(path)) = (unsafe { (model.as_ref(), text_arg(path)) }) else {
         return fail(Status::Invalid, "the model or the path is null") as i32;
+    };
+    let Some(device) = device_of(device) else {
+        return fail(Status::Invalid, NO_SUCH_GPU) as i32;
     };
     let opened = Gguf::open(&path)
         .and_then(|file| Projector::from_gguf(file, n_threads as usize))
         .and_then(|encoders| encoders.suits(&model.0).map(|()| encoders));
     let encoders = match opened {
-        Ok(encoders) => encoders,
+        Ok(encoders) => encoders.run_on(device, 0),
         Err(error) => return fail(fail_with(&error), format!("{path}: {error}")) as i32,
     };
     match model.1.set(encoders) {
@@ -649,17 +684,9 @@ pub unsafe extern "C" fn smallm_session_new(
     let params = unsafe { params.as_ref() }
         .copied()
         .unwrap_or(smallm_session_default_params());
-    let device = match params.device {
-        0 => DeviceChoice::Cpu,
-        SMALLM_DEVICE_AUTO => DeviceChoice::Auto,
-        number => {
-            let device = smallm::gpu::devices().into_iter().nth(number as usize - 1);
-            let Some(device) = device else {
-                fail(Status::Invalid, "there is no GPU of this number");
-                return std::ptr::null_mut();
-            };
-            DeviceChoice::Devices(vec![device])
-        }
+    let Some(device) = device_of(params.device) else {
+        fail(Status::Invalid, NO_SUCH_GPU);
+        return std::ptr::null_mut();
     };
     let cache = match params.cache_type {
         0 => CacheType::F16,
@@ -1732,6 +1759,10 @@ mod tests {
             );
             assert_eq!(
                 smallm_model_load_encoders(null(), null(), 0),
+                Status::Invalid as i32
+            );
+            assert_eq!(
+                smallm_model_load_encoders_on(null(), null(), 0, 1),
                 Status::Invalid as i32
             );
             assert!(!smallm_model_sees(null()) && !smallm_model_hears(null()));

@@ -580,16 +580,22 @@ pub fn places(session: &Session) -> Option<String> {
 /// what is in the computer's own memory can be.
 fn device_option(args: &Args) -> Result<DeviceChoice, String> {
     let is_checked = args.has("check-weights");
-    let numbers = match args.get("device") {
-        None | Some("auto") if is_checked => return Ok(DeviceChoice::Cpu),
-        None | Some("auto") => return Ok(DeviceChoice::Auto),
-        Some("cpu") => return Ok(DeviceChoice::Cpu),
-        Some(_) if is_checked => {
-            return Err(
-                "--check-weights is for models on the CPU, and --device names a GPU".into(),
-            );
+    match devices_named("device", args.get("device").unwrap_or("auto"))? {
+        DeviceChoice::Auto if is_checked => Ok(DeviceChoice::Cpu),
+        DeviceChoice::Devices(_) if is_checked => {
+            Err("--check-weights is for models on the CPU, and --device names a GPU".into())
         }
-        Some(numbers) => numbers,
+        choice => Ok(choice),
+    }
+}
+
+/// The devices that the value of `option` names: `auto`, `cpu`, which llama.cpp
+/// calls `none`, or the numbers of GPUs.
+fn devices_named(option: &str, value: &str) -> Result<DeviceChoice, String> {
+    let numbers = match value {
+        "auto" => return Ok(DeviceChoice::Auto),
+        "cpu" | "none" => return Ok(DeviceChoice::Cpu),
+        numbers => numbers,
     };
     let devices = smallm::gpu::devices();
     let mut chosen = Vec::new();
@@ -601,7 +607,7 @@ fn device_option(args: &Args) -> Result<DeviceChoice, String> {
             .and_then(|n| n.checked_sub(1));
         let device = index.and_then(|index| devices.get(index));
         chosen.push(device.cloned().ok_or_else(|| {
-            format!("--device: there is no GPU '{number}'. 'smallm devices' lists them")
+            format!("--{option}: there is no GPU '{number}'. 'smallm devices' lists them")
         })?);
     }
     Ok(DeviceChoice::Devices(chosen))

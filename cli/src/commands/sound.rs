@@ -24,21 +24,37 @@ use smallm::model::Prompt;
 use smallm::request::MEDIA_MARK;
 use smallm::{Model, Session, SessionConfig};
 
-use super::encoders;
-use crate::args::{Args, Spec, value};
+use super::encoders::{self, Place};
+use crate::args::{Args, Spec, switch, value};
 
 /// The encoders of a model, shared with `smallm serve`.
 pub const MMPROJ: Spec = value(
     "mmproj",
     None,
     "The encoders that read images and sounds for the model, an mmproj file (default: the \
-     one next to the model). They run on the CPU. So does the model where the graphics cards \
-     cannot read what they make, unless --device names one",
+     one next to the model). They run where --device says, as far as they can. The model runs \
+     on the CPU where the graphics cards cannot read what they make, unless --device names one",
+);
+
+/// Where those run, by llama.cpp's name.
+pub const MMPROJ_DEVICE: Spec = value(
+    "mmproj-device",
+    None,
+    "The GPU that the encoders of --mmproj run on, by its number, or cpu (default: as --device)",
+);
+
+/// Keeps them off the graphics cards, by llama.cpp's name.
+pub const NO_MMPROJ_OFFLOAD: Spec = switch(
+    "no-mmproj-offload",
+    None,
+    "Run the encoders of --mmproj on the CPU, wherever the model runs",
 );
 
 /// Options of `smallm run` that give a model sounds to hear.
-pub const SOUND_SPECS: [Spec; 3] = [
+pub const SOUND_SPECS: [Spec; 5] = [
     MMPROJ,
+    MMPROJ_DEVICE,
+    NO_MMPROJ_OFFLOAD,
     value(
         "audio",
         None,
@@ -309,18 +325,6 @@ pub fn media_config(args: &Args, model: &Model) -> Result<SessionConfig, String>
 /// llama.cpp's server asks it for a transcription.
 const TRANSCRIBE: &str = "Transcribe audio to text";
 
-/// Opens the encoders of `--mmproj`, to run on `threads` threads, zero for
-/// every core. They must read sounds.
-pub fn open_projector(path: &str, threads: usize) -> Result<Projector, String> {
-    let file = smallm::gguf::Gguf::open(path).map_err(|error| format!("{path}: {error}"))?;
-    let projector =
-        Projector::from_gguf(file, threads).map_err(|error| format!("{path}: {error}"))?;
-    if !projector.reads(Kind::Sound) {
-        return Err(format!("{path} has no encoder of sounds"));
-    }
-    Ok(projector)
-}
-
 /// Reads a sound file: a WAV file of any rate and number of channels, or
 /// raw samples at 24 kHz, as [`wav::read_named`] tells them apart. [`STDIN`] is
 /// a WAV file from standard input.
@@ -357,7 +361,8 @@ pub struct Ears {
 impl Ears {
     /// Opens the encoder of the model that the user named as `name`, if there
     /// is anything to hear.
-    pub fn open(args: &Args, name: &str, model: &Model) -> Result<Option<Ears>, String> {
+    pub fn open(args: &Args, name: &str, session: &Session) -> Result<Option<Ears>, String> {
+        let model = session.model();
         let paths = args.all("audio");
         if paths.is_empty() {
             return match only_writes_down(model) {
@@ -370,7 +375,10 @@ impl Ears {
             };
         }
         let path = encoders::path(args, name, model, Kind::Sound, true)?.expect("needed");
-        let projector = open_projector(&path.to_string_lossy(), encoders::threads(args)?)?;
+        let projector = Place::of(args, session, 1)?.open(&path)?;
+        if !projector.reads(Kind::Sound) {
+            return Err(format!("{} has no encoder of sounds", path.display()));
+        }
         let language = args.get("language").unwrap_or_default().to_string();
         Ok(Some(Ears {
             projector,

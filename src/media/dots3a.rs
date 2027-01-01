@@ -24,17 +24,19 @@ use std::sync::Arc;
 
 use super::convolve::Conv;
 use super::convolve::rows_of_bands;
+use super::hearing::name_of_piece;
 use super::vision::convolve;
 use super::vit::{self, Activation, Pass, Vit};
 use super::{Kind, Projector};
+use crate::audio::mel::{LogMel, SAMPLE_RATE};
 use crate::error::{Error, Result};
 use crate::model::{Layout, Linear, Media, Norm};
 
 /// Seconds of sound in a piece.
-pub(crate) const PIECE_SECONDS: usize = 60;
+const PIECE_SECONDS: usize = 60;
 
 /// Frames a row takes: the steps of the three convolutions.
-pub(crate) const FRAMES_PER_ROW: usize = 8;
+const FRAMES_PER_ROW: usize = 8;
 
 /// Rows the convolutions make at a time, about five seconds.
 const STEM_ROWS: usize = 64;
@@ -47,6 +49,16 @@ const ROPE_BASE: f32 = 10_000.0;
 
 /// The epsilon of the adapter's layer norm.
 const ADAPTER_EPS: f32 = 1e-5;
+
+/// How many rows it makes of so many samples: of pieces of a minute, a frame every
+/// 160 samples of each.
+pub(super) fn rows_for(samples: usize) -> usize {
+    let size = PIECE_SECONDS * SAMPLE_RATE as usize;
+    let pieces = (0..samples).step_by(size);
+    pieces
+        .map(|start| (size.min(samples - start) / 160).div_ceil(FRAMES_PER_ROW))
+        .sum()
+}
 
 /// dots3-note's encoder of sounds.
 pub(crate) struct Dots3Audio {
@@ -114,25 +126,30 @@ impl Dots3Audio {
         })
     }
 
-    /// The bands of the spectrogram it reads.
-    pub fn bands(&self) -> usize {
-        self.bands
-    }
-
-    /// The width of the rows it makes.
-    pub fn width(&self) -> usize {
-        self.down.rows
+    /// The rows of `samples`, each piece of a minute as media of its own.
+    pub fn encode(
+        &self,
+        projector: &Projector,
+        samples: &[f32],
+        id: u64,
+    ) -> Result<Vec<Arc<Media>>> {
+        let pieces = LogMel::new(self.bands).pieces(samples, PIECE_SECONDS);
+        let encode = |(index, (mel, frames)): (usize, (Vec<f32>, usize))| {
+            let rows = self.rows(projector, &mel, frames)?;
+            let id = name_of_piece(id, index);
+            Ok(Arc::new(Media::new(
+                rows,
+                self.down.rows,
+                Layout::Line,
+                id,
+            )?))
+        };
+        pieces.into_iter().enumerate().map(encode).collect()
     }
 
     /// The rows of a piece, from its `frames` frames of `mel`, band after
     /// band.
-    pub fn encode(
-        &self,
-        projector: &Projector,
-        mel: &[f32],
-        frames: usize,
-        id: u64,
-    ) -> Result<Arc<Media>> {
+    fn rows(&self, projector: &Projector, mel: &[f32], frames: usize) -> Result<Vec<f32>> {
         let rows = frames.div_ceil(FRAMES_PER_ROW);
         let d = self.vit.width;
         let mut x = Vec::with_capacity(rows * d);
@@ -156,7 +173,7 @@ impl Dots3Audio {
         vit::activate(projector, Activation::GeluErf, &mut middle);
         let mut out = vec![0.0f32; rows * self.down.rows];
         vit::multiply(projector, &middle, hidden, &mut [(&self.down, &mut out)]);
-        Ok(Arc::new(Media::new(out, self.width(), Layout::Line, id)?))
+        Ok(out)
     }
 
     /// The rows `range` of a piece of `frames` frames, from the

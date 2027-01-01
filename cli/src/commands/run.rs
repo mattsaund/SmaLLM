@@ -195,8 +195,8 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         return Err(reason);
     }
     let voice = aloud::voice(&args, name, model)?;
-    let ears = sound::Ears::open(&args, name, model)?;
-    let images = image::attachments(&args, name, model, verbose)?;
+    let ears = sound::Ears::open(&args, name, &session)?;
+    let images = image::attachments(&args, name, &session, verbose)?;
     // What is asked about the sounds or answered aloud. Standard input may have
     // a sound instead, and is not waited for where nothing can be asked.
     let text = match &ears {

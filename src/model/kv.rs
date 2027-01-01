@@ -774,6 +774,16 @@ impl KvCache {
         self.devices.iter().map(DeviceCache::bytes).sum()
     }
 
+    /// Bytes of device memory that a conversation of `positions` tokens takes
+    /// besides those.
+    pub fn device_growth(&self, positions: usize) -> u64 {
+        let more = |device: &DeviceCache| {
+            let all = device.bytes_for(positions);
+            all.saturating_sub(device.bytes())
+        };
+        self.devices.iter().map(more).sum()
+    }
+
     /// Makes room for positions up to `end` on the GPUs, of which those that
     /// the cache does not hold yet are about to be written.
     pub fn reserve_devices(&mut self, end: usize) -> Result<()> {

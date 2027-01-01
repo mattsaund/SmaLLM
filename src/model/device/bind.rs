@@ -6,7 +6,7 @@ use super::mixers::{
     DeviceConv, DeviceDelta, DeviceLightning, DeviceLowRank, DeviceMamba, LowNorms,
 };
 use super::record::{
-    DeviceAltup, DeviceAltupLayer, DeviceAttention, DeviceDense, DeviceExperts, DeviceFfn,
+    After, DeviceAltup, DeviceAltupLayer, DeviceAttention, DeviceDense, DeviceExperts, DeviceFfn,
     DeviceInputs, DeviceLayer, DeviceMixer, DeviceNorm, DevicePerLayer, ExpertMap, NormKind,
 };
 use crate::model::config::{Beside, Config, LayerSpec, Mixer, Ssm};
@@ -38,11 +38,11 @@ pub fn bind_layer(
     spec: &LayerSpec,
     rope: &RopeTables,
 ) -> DeviceLayer {
-    let mut post_norm = |gain: &Option<Vec<f32>>| gain.as_ref().map(|gain| loader.floats(gain));
-    let (attn_post_norm, ffn_post_norm) = (
-        post_norm(&layer.attn_post_norm),
-        post_norm(&layer.ffn_post_norm),
-    );
+    let mut after = |gains: &Option<Vec<f32>>| {
+        let gains = gains.as_ref()?;
+        Some(After::Norm(loader.floats(gains)))
+    };
+    let (attn_after, ffn_after) = (after(&layer.attn_post_norm), after(&layer.ffn_post_norm));
     let mixer = match (&layer.mixer, spec.mixer) {
         (MixerWeights::Attention(w), _) => DeviceMixer::Attention(bind_attention(loader, w, spec)),
         (MixerWeights::ShortConv(w), _) => DeviceMixer::ShortConv(bind_conv(loader, w)),
@@ -92,10 +92,10 @@ pub fn bind_layer(
         attn_norm: layer.attn_norm.as_ref().map(|norm| bind_norm(loader, norm)),
         mixer,
         beside,
-        attn_post_norm,
+        attn_after,
         ffn_norm: layer.ffn_norm.as_ref().map(|norm| bind_norm(loader, norm)),
         ffn,
-        ffn_post_norm,
+        ffn_after,
         attn_apart: None,
         ffn_apart: None,
         state: 0,
@@ -103,6 +103,8 @@ pub fn bind_layer(
         output_scale: layer.output_scale,
         altup: None,
         direction: None,
+        windowed: false,
+        limits: None,
     }
 }
 

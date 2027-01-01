@@ -48,8 +48,10 @@
 //! | `kimi.rs`      | Kimi-VL's, K2.5's and K3.1's MoonViT, a 2D rope.     |
 //! | `paddle.rs`    | PaddleOCR-VL's and dots.ocr's, with a 2D rope.       |
 //! | `vit.rs`       | The blocks of a vision transformer, which they share. |
+//! | `vit/card.rs`  | Those blocks on a graphics card.                     |
 //! | `gemm.rs`      | Many rows times a matrix, as good as with floats.    |
 //! | `resize.rs`    | Images made the size an encoder reads.               |
+//! | `hearing.rs`   | The encoders of sounds, by the kind of projector.    |
 //! | `whisper.rs`   | Whisper's encoder of sounds, and its projectors.     |
 //! | `qwen3a.rs`    | Qwen3-ASR's and Fish Realtime's encoders of sounds.  |
 //! | `gemma4a.rs`   | Gemma 4's and Gemma 3n's encoders of sounds.         |
@@ -82,6 +84,7 @@ mod gemma4a;
 mod glimmer;
 mod granite;
 mod granite4v;
+mod hearing;
 mod hunyuan;
 mod inkling;
 mod internvl;

@@ -11,6 +11,7 @@ constant uint RELU_SQUARED = 5;
 constant uint XIELU = 6;
 constant uint SILU_CLAMPED = 7;
 constant uint RELU = 8;
+constant uint GELU_QUICK = 9;
 
 float4 tanh4(float4 x) {
     return tanh(clamp(x, -20.0f, 20.0f));
@@ -30,6 +31,9 @@ float4 activate(uint kind, float4 g, float4 u, float4 p) {
     if (kind == GELU) {
         float4 z = 0.7978846f * g * (1.0f + 0.044715f * g * g);
         return g / (1.0f + exp(-2.0f * z)) * u;
+    }
+    if (kind == GELU_QUICK) {
+        return g / (1.0f + exp(-1.702f * g)) * u;
     }
     if (kind == GELU_EXACT) {
         return 0.5f * g * (1.0f + erf4(g * 0.70710678f)) * u;

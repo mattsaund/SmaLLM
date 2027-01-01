@@ -1013,9 +1013,6 @@ impl Vulkan {
         }
     }
 
-    /// What comes before ends, and its writes are seen, before what comes
-    /// after begins. A `wide` barrier is for copies and indirect dispatches
-    /// as well, and costs three times as much.
     /// Records a copy.
     fn copy(&self, commands: ffi::CommandBuffer, from: &Span, to: &Span) {
         let region = ffi::BufferCopy {
@@ -1029,6 +1026,9 @@ impl Vulkan {
         unsafe { (self.f.copy_buffer)(commands, from, to, 1, &region) };
     }
 
+    /// What comes before ends, and its writes are seen, before what comes
+    /// after begins. A `wide` barrier is for copies and indirect dispatches
+    /// as well, and costs three times as much.
     fn barrier(&self, commands: ffi::CommandBuffer, wide: bool) {
         let mut access = bits::ACCESS_SHADER_READ | bits::ACCESS_SHADER_WRITE;
         let mut written = bits::ACCESS_SHADER_WRITE;

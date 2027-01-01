@@ -13,8 +13,8 @@ use smallm::speech::{Options, Speech, Voice};
 use smallm::{Session, SessionConfig};
 
 use super::embed::{POOLING, pooling};
-use super::encoders;
-use super::sound::{MMPROJ, media_config, only_writes_down};
+use super::encoders::{self, Place};
+use super::sound::{MMPROJ, MMPROJ_DEVICE, NO_MMPROJ_OFFLOAD, media_config, only_writes_down};
 use super::speak::{
     LANG, SPEAKER, VOCODER, VOICE, VOICE_TEXT, choose_voice, open_listener, open_vocoder,
     open_voice, speaker,
@@ -47,7 +47,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Models that stay loaded when the command line does not say.
 const MODELS: usize = 2;
 
-const SPECS: [Spec; 27] = [
+const SPECS: [Spec; 29] = [
     value(
         "host",
         None,
@@ -143,6 +143,8 @@ const SPECS: [Spec; 27] = [
     CHECK_WEIGHTS,
     POOLING,
     MMPROJ,
+    MMPROJ_DEVICE,
+    NO_MMPROJ_OFFLOAD,
     switch(
         "no-mmproj",
         None,
@@ -464,10 +466,10 @@ pub fn open_model(
     }
     let template = chat_template(args, model)?;
     // The model's encoders of images and sounds: those of --mmproj, or one
-    // found next to it. They run on the CPU, and the model where it runs
-    // otherwise. Where that is a GPU that does not read their rows for it,
-    // --mmproj has it run on the CPU too, and encoders that were only found go
-    // unused. Those of a model that only speaks are for the voices it clones.
+    // found next to it. Where the model runs on a GPU that does not read their
+    // rows for it, --mmproj has it run on the CPU, and encoders that were only
+    // found go unused. Those of a model that only speaks are for the voices it
+    // clones.
     let encoders = match args.get("mmproj") {
         _ if model.is_speech() => None,
         Some(path) => Some(models::resolve(path)?),
@@ -492,6 +494,7 @@ pub fn open_model(
     );
     let parallel = parallel(args)?;
     let refused = encoders::refused(&session);
+    let place = Place::of(args, &session, parallel.unwrap_or(1))?;
     // Granite Switch makes decisions as well, in a context of its own.
     let decider = model.decides().then(|| Decider::over(session.sibling()));
     let pool = Pool::new(session, parallel.unwrap_or(PARALLEL), parallel.is_some());
@@ -507,7 +510,7 @@ pub fn open_model(
     let own = voice.as_ref();
     let own = own.map(|(file, voice)| (file.as_path(), voice.projector()));
     if let Some(path) = encoders {
-        server.encoders = open_encoders(&path, args, model, refused, own)?;
+        server.encoders = open_encoders(&path, args, model, (refused, place), own)?;
     }
     server.speaking = match voice {
         Some((_, voice)) => Some(speaking(args, voice)?),
@@ -552,8 +555,9 @@ fn open_decider(
     };
     let mut opened = None;
     if let Some(path) = encoders {
-        let refused = encoders::refused(decider.session());
-        opened = open_encoders(&path, args, model, refused, None)?;
+        let session = decider.session();
+        let (refused, place) = (encoders::refused(session), Place::of(args, session, 1)?);
+        opened = open_encoders(&path, args, model, (refused, place), None)?;
     }
     if let Some(projector) = &opened {
         let set = decider.set_encoders(Arc::clone(projector));
@@ -608,8 +612,9 @@ pub fn parallel(args: &Args) -> Result<Option<usize>, String> {
     }
 }
 
-/// The encoders at `path` that the model sees and hears through, unless
-/// the model runs where their rows cannot be read (`refused`). Encoders
+/// The encoders at `path` that the model sees and hears through, to run at
+/// `place`, unless the model runs where their rows cannot be read (`refused`).
+/// Encoders
 /// that were found rather than named, and do not open, are left out. `own` is
 /// what the model speaks through and where that is from, which may be the same
 /// file.
@@ -617,7 +622,7 @@ fn open_encoders(
     path: &Path,
     args: &Args,
     model: &smallm::Model,
-    refused: Option<String>,
+    (refused, place): (Option<String>, Place),
     own: Option<(&Path, &Arc<Projector>)>,
 ) -> Result<Option<Arc<Projector>>, String> {
     if let Some(reason) = refused {
@@ -626,7 +631,7 @@ fn open_encoders(
     }
     let opened = match own {
         Some((file, projector)) if file == path => Ok(Arc::clone(projector)),
-        _ => encoders::open(path, model, encoders::threads(args)?).map(Arc::new),
+        _ => encoders::open(path, model, &place).map(Arc::new),
     };
     let projector = match opened {
         Ok(projector) => projector,

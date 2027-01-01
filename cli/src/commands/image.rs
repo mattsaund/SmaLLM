@@ -8,11 +8,11 @@
 
 use std::time::Instant;
 
+use smallm::Session;
 use smallm::media::{Attachment, Kind, Projector};
 use smallm::request::MEDIA_MARK;
-use smallm::{Model, Session};
 
-use super::encoders;
+use super::encoders::{self, Place};
 use crate::args::{Args, Spec, value};
 
 /// Options of `smallm run` that show a model images, besides `--mmproj`.
@@ -25,9 +25,10 @@ pub const IMAGE_SPECS: [Spec; 1] = [value(
 
 /// The encoder of images of the model the user named as `name`: that of
 /// `--mmproj`, or one found next to the model. `verbose` says which.
-fn open(args: &Args, name: &str, model: &Model, verbose: bool) -> Result<Projector, String> {
+fn open(args: &Args, name: &str, session: &Session, verbose: bool) -> Result<Projector, String> {
+    let model = session.model();
     let path = encoders::path(args, name, model, Kind::Image, true)?.expect("needed");
-    let projector = encoders::open(&path, model, encoders::threads(args)?)?;
+    let projector = encoders::open(&path, model, &Place::of(args, session, 1)?)?;
     if projector.image_width().is_none() {
         return Err(format!("{} has no encoder of images", path.display()));
     }
@@ -47,11 +48,13 @@ pub fn attach(projector: &Projector, path: &str, verbose: bool) -> Result<Attach
         .map_err(|error| format!("{path}: {error}"))?;
     if verbose {
         let rows: usize = attachment.media().map(|media| media.len()).sum();
+        let card = projector.card().map(|card| format!(" on {card}"));
         eprintln!(
-            "{path}: {} by {} pixels, {rows} rows in {:.2} s",
+            "{path}: {} by {} pixels, {rows} rows in {:.2} s{}",
             image.width(),
             image.height(),
-            start.elapsed().as_secs_f64()
+            start.elapsed().as_secs_f64(),
+            card.unwrap_or_default()
         );
     }
     Ok(attachment)
@@ -62,14 +65,14 @@ pub fn attach(projector: &Projector, path: &str, verbose: bool) -> Result<Attach
 pub fn attachments(
     args: &Args,
     name: &str,
-    model: &Model,
+    session: &Session,
     verbose: bool,
 ) -> Result<Vec<Attachment>, String> {
     let paths = args.all("image");
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let projector = open(args, name, model, verbose)?;
+    let projector = open(args, name, session, verbose)?;
     paths
         .iter()
         .map(|path| attach(&projector, path, verbose))
@@ -118,8 +121,7 @@ impl<'a> Sight<'a> {
         }
         let verbose = self.args.has("verbose");
         if self.projector.is_none() {
-            let model = session.model();
-            self.projector = Some(open(self.args, self.name, model, verbose)?);
+            self.projector = Some(open(self.args, self.name, session, verbose)?);
         }
         let projector = self.projector.as_ref().expect("opened above");
         attach(projector, path, verbose)

@@ -28,7 +28,19 @@ import json
 import os
 import sys
 
-__all__ = ["Embedder", "Media", "Model", "Session", "SmallmError", "limit_threads", "version"]
+__all__ = [
+    "DEVICE_AUTO",
+    "Embedder",
+    "Media",
+    "Model",
+    "Session",
+    "SmallmError",
+    "limit_threads",
+    "version",
+]
+
+#: A `device` that stands for the GPUs there are. 0 is the CPU, and 1 the first GPU.
+DEVICE_AUTO = 2**32 - 1
 
 
 class SmallmError(RuntimeError):
@@ -43,6 +55,7 @@ class _SessionParams(ctypes.Structure):
         ("device", ctypes.c_uint32),
         ("n_threads_batch", ctypes.c_uint32),
         ("cache_type", ctypes.c_uint32),
+        ("n_gpu_layers", ctypes.c_uint32),
     ]
 
 
@@ -174,7 +187,7 @@ def _load_library():
             ],
             c_int,
         ),
-        "smallm_model_load_encoders": ([c_void, c_char, ctypes.c_uint32], c_int),
+        "smallm_model_load_encoders_on": ([c_void, c_char, ctypes.c_uint32, ctypes.c_uint32], c_int),
         "smallm_model_sees": ([c_void], ctypes.c_bool),
         "smallm_model_hears": ([c_void], ctypes.c_bool),
         "smallm_media_new_image": ([c_void, c_char, ctypes.c_uint32, ctypes.c_uint32], c_void),
@@ -243,9 +256,12 @@ class Model:
         if _lib.smallm_model_load_control_vector(self._handle, os.fsencode(path), scale) < 0:
             raise SmallmError(_last_error())
 
-    def load_encoders(self, path, threads=0):
-        """Opens what the model sees or hears through, its mmproj file."""
-        if _lib.smallm_model_load_encoders(self._handle, os.fsencode(path), threads) < 0:
+    def load_encoders(self, path, threads=0, device=0):
+        """Opens what the model sees or hears through, its mmproj file.
+
+        Most of its work is done on device, numbered as for a session.
+        """
+        if _lib.smallm_model_load_encoders_on(self._handle, os.fsencode(path), threads, device) < 0:
             raise SmallmError(_last_error())
 
     @property
@@ -349,14 +365,15 @@ class Model:
         """True when the token ends a generation."""
         return _lib.smallm_token_is_end(self._handle, token)
 
-    def session(self, n_ctx=0, threads=0, batch=0, cache_type="f16"):
+    def session(self, n_ctx=0, threads=0, batch=0, cache_type="f16", device=0):
         """Starts an empty conversation. Zero lets the engine choose.
 
         cache_type is what the key/value cache keeps: "f16", "q8" for about
         half the memory, "q4" for about a third, or "f32" for exactly what
-        was computed.
+        was computed. device is 0 for the CPU, 1 for the first GPU, and
+        DEVICE_AUTO for those that suit the model. GPUs keep "f16".
         """
-        return Session(self, n_ctx, threads, batch, cache_type)
+        return Session(self, n_ctx, threads, batch, cache_type, device)
 
     def embedder(self, pooling=None, threads=0):
         """Prepares to make embeddings, or to score documents.
@@ -373,10 +390,10 @@ class Session:
     # What there is to release when the arguments are refused.
     _handle = None
 
-    def __init__(self, model, n_ctx=0, threads=0, batch=0, cache_type="f16"):
+    def __init__(self, model, n_ctx=0, threads=0, batch=0, cache_type="f16", device=0):
         if cache_type not in _CACHE_TYPES:
             raise SmallmError(f"cache_type is one of {', '.join(_CACHE_TYPES)}")
-        params = _SessionParams(n_ctx, threads, batch, 0, 0, _CACHE_TYPES.index(cache_type))
+        params = _SessionParams(n_ctx, threads, batch, device, 0, _CACHE_TYPES.index(cache_type), 0)
         self._start(model, _lib.smallm_session_new(model._handle, ctypes.byref(params)))
 
     def _start(self, model, handle):

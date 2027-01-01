@@ -17,6 +17,8 @@ fn every_shader_compiles() {
         (Kernel::Gate, [0, 3, 1, 1, 0, 0, 0]),
         (Kernel::Bias, [0; CONSTANTS]),
         (Kernel::Bias, [0, 1, 0, 0, 0, 0, 0]),
+        (Kernel::Bias, [0, 0, 1, 0, 0, 0, 0]),
+        (Kernel::Bias, [0, 0, 2, 0, 0, 0, 0]),
         (Kernel::Cache, heads(0)),
         (Kernel::Query, heads(0)),
         (Kernel::Attend, heads(2)),

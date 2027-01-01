@@ -1246,6 +1246,40 @@ where the rows stand, the rotary tables and the tokens.
   sees, so the rows of an image may attend to each other both ways. What
   deepstack blocks add to their output the CPU writes too, a row for each row
   of the batch and each such block, with zeros for tokens.
+- **Encoders** of images and sounds have the blocks of a language model that
+  reads both ways, so the same programs run them (`device/blocks.rs`). The CPU
+  makes the first rows and does what follows the last block. Large products
+  there, such as the networks that merge the rows, go to the card one by one and
+  come back (`device/maps.rs`). The rows of an
+  image come in one batch, as many as it has patches, and the buffers grow with
+  the largest image so far. All blocks write their keys and values to the cache
+  of one layer, since nothing is kept between images. Where a rope turns the two
+  halves of a head by themselves, or a part of a head alone, the rows of the
+  query and key matrices are loaded in another order, so one shader does for
+  every kind. A block that sees windows of the image reads another list of rows,
+  which says for each where its window begins and ends. The blocks run a few at a
+  time, so that no program keeps a slow card for seconds. They are loaded with
+  the first image, if the card has room for them besides what the conversation
+  may still grow to, and otherwise the CPU runs them. It also runs those with
+  parts that have no shader (`media/vit/card.rs`).
+- **Encoders are added up in whole floats.** What their networks put out is
+  often far smaller than some of the numbers it is the sum of, and a matrix unit
+  that adds in half floats loses it. Even one that adds in whole floats keeps
+  only some 13 bits below the largest number on an RTX 4070. So each unit adds
+  up 32 products from zero, and the shader adds those sums itself. That is as
+  near to the unrounded encoder as the CPU comes. Language models do not need it.
+- **The shape of a product follows its rounds.** Whole sums take twice the
+  registers of half ones, so two subgroups that share a core hold parts of 64 rows
+  by 48 vectors each, where they would hold 64 by 128. An RTX 4070 runs 184
+  workgroups of two subgroups at once, and a second round with a few of them takes
+  as long as a full one. There are four shapes, and each product takes the one
+  that needs the least time by its number of rounds (`Units::part`). The blocks of
+  Qwen3-VL take a fifth less time with that than with one shape for all.
+- **Attention leaves room between rows in shared memory.** That memory has 32
+  banks on NVIDIA's cards, and each gives one number at a time. Rows of scores that
+  begin 64 floats apart have a whole column in one bank, and the subgroup that reads
+  it waits for each number. With room for four floats after every row, attention
+  over many rows takes half the time (`attend_many.comp`).
 - **Logits on a slow bus.** Where reading a vocabulary's logits takes longer
   than 150 microseconds, as on a card behind a PCIe x1 link, they are copied
   in pieces while the rest are computed. And where the sampler's pick
@@ -1733,7 +1767,9 @@ prompt with one.
 ## What the engine does not do
 
 - NPUs, and some kinds of models on GPUs.
-- Encoders of images and sounds run on the CPU alone.
+- Of encoders that are no plain transformer, such as Conformers, SAM and
+  MobileNet, only the large products run on a GPU. Synthesizers run on the CPU
+  alone.
 - It is little-endian only, like the GGUF files themselves.
 
 [TODO.md](TODO.md) has the full list of what is left.

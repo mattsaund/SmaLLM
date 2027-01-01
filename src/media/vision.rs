@@ -33,7 +33,6 @@ use super::cohere::Cohere;
 use super::convolve::{Conv, Walk};
 use super::deepseekocr::DeepseekOcr;
 use super::deepseekv4::DeepseekV4;
-use super::gemm;
 use super::gemma4::Gemma4;
 use super::glimmer::Glimmer;
 use super::granite4v::Granite4Vision;
@@ -634,15 +633,8 @@ impl Gemma3 {
             vit::rms_norm(out, &self.soft_norm, self.siglip.vit.eps);
         }
         let mut rows = vec![0.0f32; pooled_side * pooled_side * self.output];
-        let projection = (&self.projection_map, &self.projection);
-        gemm::multiply(
-            projector,
-            projection.0,
-            &pooled,
-            width,
-            projection.1,
-            &mut rows,
-        );
+        let projection = &mut [(&self.projection, &mut rows[..])];
+        vit::multiply_in(projector, &self.projection_map, &pooled, width, projection);
         let layout = Layout::Grid {
             width: pooled_side,
             height: pooled_side,

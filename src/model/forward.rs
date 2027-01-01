@@ -2927,6 +2927,12 @@ pub(super) fn apply_gate(
                 *g *= u;
             }
         }
+        Activation::GeluQuick => {
+            // The SiLU of a multiple, over that multiple.
+            gate.iter_mut().for_each(|g| *g *= 1.702);
+            up.iter_mut().for_each(|u| *u /= 1.702);
+            kernels.silu_mul(gate, up);
+        }
         Activation::SwigluOai => swiglu_oai(kernels, gate, up),
         Activation::SiluClamped {
             gate: cap,

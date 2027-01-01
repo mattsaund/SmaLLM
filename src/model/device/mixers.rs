@@ -19,7 +19,8 @@ use std::ops::Range;
 
 use super::load::Loaded;
 use super::record::{
-    DeviceLayer, DeviceMixer, FEW, Input, Output, Pending, RANGES, Recorder, Shape, padded, tiles,
+    DeviceLayer, DeviceMixer, End, FEW, Input, Output, Pending, RANGES, Recorder, Shape, padded,
+    tiles,
 };
 use crate::gpu::program::{CONSTANTS, Dispatch, Groups, Kernel, Push, Span};
 use crate::model::config::{Config, DeltaNet, Lightning, Mixer, Ssm};
@@ -447,7 +448,7 @@ impl Recorder<'_> {
             let parts = self.many_parts(matrix, input, scratch.update, count, d, RANGES);
             self.pending = Some(Pending {
                 rows: out.rows,
-                post_norm: layer.attn_post_norm,
+                after: layer.attn_after,
                 parts,
                 scale: None,
             });
@@ -455,7 +456,11 @@ impl Recorder<'_> {
         }
         let x = scratch.x.floats(out.rows.start * d, count * d);
         let input = Input::Plain(input);
-        self.add_block(matrix, input, layer.attn_post_norm, out.next, x, out.rows);
+        let end = End {
+            after: layer.attn_after,
+            ..End::default()
+        };
+        self.add_block(matrix, input, end, out.next, x, out.rows);
     }
 
     /// A short convolution block (LFM): `c * conv(b * x)`, which the output

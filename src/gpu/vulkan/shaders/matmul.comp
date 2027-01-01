@@ -10,7 +10,8 @@
 //
 // Inputs and results are tiles (`tiles.glsl`), so that an invocation loads or
 // stores what it holds of a matrix in one go. That matters as much as all the
-// rest. There is room for the rows and vectors of a whole workgroup.
+// rest. There is room for whole tiles of them, and not for the vectors of a whole
+// workgroup.
 //
 // The units add up half floats fastest, and 32-bit ones take twice the
 // registers. The weights are made 16 times smaller on the way, so that the sums
@@ -23,6 +24,18 @@
 // A device has room for many more workgroups than a small matrix has. So its
 // columns can be split into ranges, whose results are added up by what reads
 // them.
+//
+// Encoders of images ask for more than half floats have. Some numbers of their
+// rows are hundreds of times larger than the others and nearly cancel out in a
+// sum, which keeps what was rounded on the way. So their sums are whole floats,
+// and a bias joins them before they are rounded once. The units of an RTX 4070
+// keep only some 13 bits below the largest number that they add to. So they add
+// up 32 products at a time, and those sums are added without them. GeForce cards
+// do this at half the speed of half floats.
+//
+// Registers decide how many vectors a subgroup takes. Two subgroups have to fit
+// into those of each part of a core of NVIDIA's, as one alone waits half the time.
+// That is 128 vectors with sums in half floats and 48 in whole ones.
 //
 // For a mixture of experts, the matrix holds the same projection of every
 // expert, and the vectors are sorted by expert, each expert's padded to whole
@@ -40,8 +53,10 @@ layout(constant_id = 1) const uint FORMAT = 0;
 // Rows, and vectors, of a tile.
 layout(constant_id = 2) const uint TILE_ROWS = 96;
 layout(constant_id = 3) const uint TILE_VECTORS = 128;
-// Whether the matrix is every expert's.
-layout(constant_id = 4) const uint EXPERTS = 0;
+// 1 where the matrix is every expert's, and 2 for sums in whole floats.
+layout(constant_id = 4) const uint KIND = 0;
+const bool EXPERTS = KIND == 1;
+const bool PRECISE = KIND == 2;
 // Matrices of 16 rows, and of 16 vectors, that a subgroup's part has.
 layout(constant_id = 5) const uint PART_ROWS = 2;
 layout(constant_id = 6) const uint PART_VECTORS = 4;
@@ -69,7 +84,8 @@ layout(push_constant, scalar) uniform Push {
     uint range_groups;
     uint region;
     // The expert of each tile of vectors, rows from one expert's projection
-    // to the next, and where expert zero's start.
+    // to the next, and where expert zero's start. For sums in whole floats, the
+    // bias, and 1 if there is one.
     Words tile_expert;
     uint expert_stride;
     uint expert_offset;
@@ -88,8 +104,17 @@ shared f16vec4 left[TILE_ROWS * 8];
 #define MatrixA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MatrixB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MatrixC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MatrixP coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 const uint NONE = 0xFFFFFFFFu;
+
+// Where 16 columns of 16 inputs start: those of `vector`, or of the last ones
+// where there are none any more. The result of those is not stored. This is
+// worked out again for every load, as an array of these places made the whole
+// shader a tenth slower.
+uint input_at(uint vector, uint columns) {
+    return min(vector, vectors - 1) / 16 * 4 * x_width + columns * 64;
+}
 
 void main() {
     uint invocation = gl_LocalInvocationIndex;
@@ -97,7 +122,7 @@ void main() {
     uint vector0 = gl_WorkGroupID.y * TILE_VECTORS;
     // The expert's first row. A whole workgroup leaves together.
     uint first = 0;
-    if (EXPERTS != 0) {
+    if (EXPERTS) {
         uint expert = tile_expert.at[gl_WorkGroupID.y];
         if (expert == NONE) {
             return;
@@ -108,7 +133,6 @@ void main() {
     const uint side = TILE_ROWS / (16 * PART_ROWS);
     uint part_row = (gl_SubgroupID % side) * 16 * PART_ROWS;
     uint part_vector = (gl_SubgroupID / side) * 16 * PART_VECTORS;
-    bool works = row0 + part_row < rows && vector0 + part_vector < vectors;
     uint first_group = gl_WorkGroupID.z * range_groups;
     uint end_group = min(first_group + range_groups, groups);
     uvec4 raw[LINES][8];
@@ -117,9 +141,15 @@ void main() {
         starts[n] = (first + min(row0 + invocation + n * WIDTH, rows - 1)) * row_quads;
         fetch32(weights, starts[n], groups, first_group, raw[n]);
     }
+    // One of these is used.
     MatrixC total[PART_ROWS * PART_VECTORS];
+    MatrixP whole[PART_ROWS * PART_VECTORS];
     [[unroll]] for (uint i = 0; i < PART_ROWS * PART_VECTORS; i++) {
-        total[i] = MatrixC(float16_t(0.0));
+        if (PRECISE) {
+            whole[i] = MatrixP(0.0);
+        } else {
+            total[i] = MatrixC(float16_t(0.0));
+        }
     }
     for (uint g = first_group; g < end_group; g++) {
         [[unroll]] for (uint n = 0; n < LINES; n++) {
@@ -138,24 +168,77 @@ void main() {
             }
         }
         barrier();
-        [[unroll]] for (uint k = 0; k < 2; k++) {
-            MatrixB b[PART_VECTORS];
-            [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
-                uint lane = (vector0 + part_vector) / 16 + j;
-                uint at = lane * 4 * x_width + (2 * g + k) * 64;
-                coopMatLoad(b[j], x.at, at, 4, gl_CooperativeMatrixLayoutColumnMajor);
+        if (PRECISE) {
+            MatrixB b[2 * PART_VECTORS];
+            [[unroll]] for (uint k = 0; k < 2; k++) {
+                [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
+                    uint at = input_at(vector0 + part_vector + 16 * j, 2 * g + k);
+                    coopMatLoad(b[2 * j + k], x.at, at, 4, gl_CooperativeMatrixLayoutColumnMajor);
+                }
             }
             [[unroll]] for (uint i = 0; i < PART_ROWS; i++) {
-                MatrixA a;
-                uint at = (part_row + 16 * i) * 8 + 4 * k;
-                coopMatLoad(a, left, at, 8, gl_CooperativeMatrixLayoutRowMajor);
+                MatrixA a[2];
+                uint at = (part_row + 16 * i) * 8;
+                coopMatLoad(a[0], left, at, 8, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a[1], left, at + 4, 8, gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
                     uint part = PART_VECTORS * i + j;
-                    total[part] = coopMatMulAdd(a, b[j], total[part]);
+                    MatrixP sum = coopMatMulAdd(a[0], b[2 * j], MatrixP(0.0));
+                    whole[part] = whole[part] + coopMatMulAdd(a[1], b[2 * j + 1], sum);
+                }
+            }
+        } else {
+            [[unroll]] for (uint k = 0; k < 2; k++) {
+                MatrixB b[PART_VECTORS];
+                [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
+                    uint at = input_at(vector0 + part_vector + 16 * j, 2 * g + k);
+                    coopMatLoad(b[j], x.at, at, 4, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint i = 0; i < PART_ROWS; i++) {
+                    MatrixA a;
+                    uint at = (part_row + 16 * i) * 8 + 4 * k;
+                    coopMatLoad(a, left, at, 8, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
+                        uint part = PART_VECTORS * i + j;
+                        total[part] = coopMatMulAdd(a, b[j], total[part]);
+                    }
                 }
             }
         }
         barrier();
+    }
+    if (PRECISE && expert_stride != 0) {
+        // The bias of each row for 16 vectors, as two half floats, of which the
+        // second is what the first one leaves.
+        [[unroll]] for (uint n = 0; n < LINES; n++) {
+            uint line = invocation + n * WIDTH;
+            if (line < TILE_ROWS) {
+                float bias = Floats(tile_expert).at[min(row0 + line, rows - 1)] / 16.0;
+                // The first has ten bits of it. Compilers take a number that was
+                // made a half float for the same number, so this is done by hand.
+                int power;
+                frexp(bias, power);
+                float unit = ldexp(1.0, max(power, -13) - 10);
+                float16_t high = float16_t(round(bias / unit) * unit);
+                float16_t low = float16_t(bias - round(bias / unit) * unit);
+                [[unroll]] for (uint i = 0; i < 4; i++) {
+                    left[line * 8 + i] = f16vec4(high);
+                    left[line * 8 + 4 + i] = f16vec4(low);
+                }
+            }
+        }
+        barrier();
+        [[unroll]] for (uint i = 0; i < PART_ROWS; i++) {
+            MatrixC high;
+            MatrixC low;
+            uint at = (part_row + 16 * i) * 8;
+            coopMatLoad(high, left, at, 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(low, left, at + 4, 8, gl_CooperativeMatrixLayoutRowMajor);
+            MatrixP bias = MatrixP(high) + MatrixP(low);
+            [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
+                whole[PART_VECTORS * i + j] = whole[PART_VECTORS * i + j] + bias;
+            }
+        }
     }
     [[unroll]] for (uint i = 0; i < PART_ROWS; i++) {
         [[unroll]] for (uint j = 0; j < PART_VECTORS; j++) {
@@ -163,8 +246,13 @@ void main() {
             uint vector = vector0 + part_vector + 16 * j;
             if (row < rows && vector < vectors) {
                 uint at = gl_WorkGroupID.z * region + vector / 16 * 4 * y_width + row / 16 * 64;
-                coopMatStore(total[PART_VECTORS * i + j], y.at, at, 4,
-                             gl_CooperativeMatrixLayoutColumnMajor);
+                uint part = PART_VECTORS * i + j;
+                if (PRECISE) {
+                    coopMatStore(MatrixC(whole[part]), y.at, at, 4,
+                                 gl_CooperativeMatrixLayoutColumnMajor);
+                } else {
+                    coopMatStore(total[part], y.at, at, 4, gl_CooperativeMatrixLayoutColumnMajor);
+                }
             }
         }
     }

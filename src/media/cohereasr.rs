@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use super::conformer::{self, even_bands, lines_of_bands, nemo_logs, nemo_mel};
 use super::convolve::{Depthwise, Subsampling, Walk, rows_of_bands};
+use super::hearing::name_of_piece;
 use super::scribe::{self, Desk, Until, likeliest};
 use super::vit::{self, Activation};
 use super::{Kind, Projector};
@@ -228,7 +229,7 @@ impl CohereAsr {
             }
             let rows = self.rows(projector, piece);
             // Each piece is media of its own, told apart by its place.
-            let id = id ^ (pieces.len() as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let id = name_of_piece(id, pieces.len());
             pieces.push(Arc::new(Media::new(rows, self.output(), Layout::Line, id)?));
         }
         match pieces.is_empty() {

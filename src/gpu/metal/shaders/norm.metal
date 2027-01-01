@@ -1,7 +1,7 @@
 // A block's output joins the hidden state, and the hidden state is
 // normalized for what reads it next. Either half can be left out.
 //
-//     x += factor * [rms norm] update
+//     x += factor * [rms norm, gains] update
 //     out = norm(x) * gain + bias
 //
 // Or only the gains are applied: `out = x * gain`. Without an update, `out`
@@ -11,6 +11,7 @@
 // 1: an update is added. 2: it is normalized first. 4: `out` is written.
 // 8: that norm is LayerNorm. 16: it has a bias. 32: it has gains. 64: there is
 // no norm, only gains. 128: `out` is tiles. 256: `out` is times `factor`.
+// 1024: the update has gains without a norm (LayerScale).
 constant uint PARTS [[function_constant(1)]];
 // The update is rows of floats, or it is tiles, the results of this many
 // ranges of columns that are still to be added up.
@@ -79,7 +80,7 @@ kernel void run(constant Push& p [[buffer(0)]],
         float4 value = p.x[at + i];
         if ((PARTS & 1) != 0) {
             float4 added = updated(p, row, i);
-            if ((PARTS & 2) != 0) {
+            if ((PARTS & (2 | 1024)) != 0) {
                 added *= update_scale * p.update_gain[i];
             }
             value += p.factor * added;

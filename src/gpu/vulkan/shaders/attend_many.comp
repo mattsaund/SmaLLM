@@ -23,6 +23,11 @@ layout(local_size_x = 128) in;
 //
 // The rows share what is loaded of the cache, which is most of the work. So
 // there are as many of them as the registers hold the queries of.
+//
+// Shared memory has banks, 32 on NVIDIA's cards, and each gives one number at a
+// time. If rows were 64 numbers apart, a subgroup that reads the same column of
+// 16 of them would wait for a single bank. So there is some room between them,
+// which halves the time of all this on an RTX 4070.
 
 // 64, 32 or 16.
 layout(constant_id = 4) const uint ROWS = 64;
@@ -41,6 +46,12 @@ const uint EACH = BLOCK / TEAM;
 const uint OWN_BLOCKS = 4 / SUBGROUPS;
 const uint OWN_COLUMNS = (TILES + SUBGROUPS - 1) / SUBGROUPS;
 const uint PADDED = 16 * TILES;
+// The room between rows, and from one row to the next: of the scores, of the
+// sums that take their place in the end, and of the factors.
+const uint ROOM = 4;
+const uint SCORE_ROW = BLOCK + ROOM;
+const uint SUM_ROW = PADDED + ROOM;
+const uint FACTOR_ROW = 16 + ROOM;
 
 layout(buffer_reference, scalar, buffer_reference_align = 8) restrict readonly buffer Halves {
     f16vec4 at[];
@@ -50,9 +61,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) restrict writeonly 
 };
 
 // Scores and then weights, a row after another. In the end, the sums.
-shared float scores[ROWS * (BLOCK > PADDED ? BLOCK : PADDED)];
+shared float scores[ROWS * (SCORE_ROW > SUM_ROW ? SCORE_ROW : SUM_ROW)];
 // What the sums of each row are scaled by, for each column of a matrix.
-shared float factors[ROWS * 16];
+shared float factors[ROWS * FACTOR_ROW];
 
 #define MatrixA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MatrixB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -76,7 +87,7 @@ float team_add(float value) {
 
 // The first position that a row sees, and one past the last.
 uvec2 visible(Row row) {
-    uint first = 0;
+    uint first = row.first;
     uint end = row.end;
     if (window > 0) {
         if (has(CHUNKED)) {
@@ -144,7 +155,7 @@ void main() {
                 }
             }
             [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
-                coopMatStore(scored[lane], scores, 16 * lane * BLOCK + t, BLOCK,
+                coopMatStore(scored[lane], scores, 16 * lane * SCORE_ROW + t, SCORE_ROW,
                              gl_CooperativeMatrixLayoutRowMajor);
             }
         }
@@ -155,7 +166,7 @@ void main() {
         float best = -1e30;
         [[unroll]] for (uint i = 0; i < EACH; i++) {
             uint slot = member + i * TEAM;
-            float value = scores[line * BLOCK + slot];
+            float value = scores[line * SCORE_ROW + slot];
             if (has(SOFTCAP)) {
                 value = soft_capped(value, rare.softcap);
             }
@@ -172,18 +183,19 @@ void main() {
         weight_sum *= shrink;
         [[unroll]] for (uint i = 0; i < EACH; i++) {
             float weight = own_scores[i] > -1e29 ? exp(own_scores[i] - best) : 0.0;
-            scores[line * BLOCK + member + i * TEAM] = weight;
+            scores[line * SCORE_ROW + member + i * TEAM] = weight;
             weight_sum += weight;
         }
         [[unroll]] for (uint i = member; i < 16; i += TEAM) {
-            factors[line * 16 + i] = shrink;
+            factors[line * FACTOR_ROW + i] = shrink;
         }
         barrier();
 
         // Values. Each subgroup adds up some of the columns.
         [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
             MatrixC factor;
-            coopMatLoad(factor, factors, 256 * lane, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(factor, factors, 16 * lane * FACTOR_ROW, FACTOR_ROW,
+                        gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint own = 0; own < OWN_COLUMNS; own++) {
                 sums[lane * OWN_COLUMNS + own] = sums[lane * OWN_COLUMNS + own] * factor;
             }
@@ -192,7 +204,7 @@ void main() {
             MatrixA weights[LANES];
             [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
                 MatrixW whole;
-                coopMatLoad(whole, scores, 16 * (lane * BLOCK + t), BLOCK,
+                coopMatLoad(whole, scores, 16 * (lane * SCORE_ROW + t), SCORE_ROW,
                             gl_CooperativeMatrixLayoutRowMajor);
                 weights[lane] = MatrixA(whole);
             }
@@ -217,8 +229,9 @@ void main() {
         uint column = gl_SubgroupID + own * SUBGROUPS;
         if (column < TILES) {
             [[unroll]] for (uint lane = 0; lane < LANES; lane++) {
-                coopMatStore(sums[lane * OWN_COLUMNS + own], scores, 16 * (lane * PADDED + column),
-                             PADDED, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatStore(sums[lane * OWN_COLUMNS + own], scores,
+                             16 * (lane * SUM_ROW + column), SUM_ROW,
+                             gl_CooperativeMatrixLayoutRowMajor);
             }
         }
     }
@@ -232,7 +245,7 @@ void main() {
         scale *= head_gate(batch_row, head, 1.0);
     }
     for (uint j = 2 * member; j < DIM; j += 2 * TEAM) {
-        vec2 value = vec2(scores[line * PADDED + j], scores[line * PADDED + j + 1]) * scale;
+        vec2 value = vec2(scores[line * SUM_ROW + j], scores[line * SUM_ROW + j + 1]) * scale;
         uint at = head * DIM + j;
         if (has(GATES)) {
             value *= vec2(element_gate(batch_row, at, 1.0), element_gate(batch_row, at + 1, 1.0));

@@ -145,11 +145,20 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   LFM3. Those are all that llama.cpp has. Granite Switch writes text as well, so
   one server chats and decides. D1 on LFM3 also finds numbers, every option that
   holds, and where things are in an image.
-- **Models read images and sounds on Vulkan GPUs.** The encoder still runs on the
-  CPU, and the model where it would without an image. An RTX 4070 reads a photo and
+- **Models read images and sounds on Vulkan GPUs.** An RTX 4070 reads a photo and
   a question for Qwen3-VL 2B, 323 tokens, at 1,200 tokens/s, and four efficiency
   cores of an i7-14700K at 116. Twelve models were tried there with real images and
   sounds. CogVLM, DeepSeek V4 and models on Apple's GPUs keep to the CPU for that.
+- **Encoders of images and sounds run on Vulkan GPUs as well**, on graphics cards with
+  matrix units. Their blocks do, and large products of those that are no plain
+  transformer. Every number is added up in whole floats, so the rows are as exact as
+  the CPU's. They run where the model does if there is room. `--mmproj-device` names
+  another card for them, and `--no-mmproj-offload` keeps them on the CPU. In the C API
+  that is `smallm_model_load_encoders_on`, and `device` in the Python binding.
+- **Prompts are read faster on NVIDIA's cards.** Attention over many rows takes half
+  the time there, since the numbers that it reads at once come from different banks of
+  the card's shared memory. Llama 3.2 1B gets 28,100 tokens/s on an RTX 4070 in place
+  of 25,100, and Qwen3-VL 2B 17,500 in place of 17,100.
 - **Another question about an image no longer encodes it again** on the server and
   through the C API's requests. A client sends the whole conversation each time, and
   a photo for Qwen3-VL 2B took ten seconds more with every question on four

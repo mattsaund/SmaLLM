@@ -245,6 +245,8 @@ SmaLLM/
 │   │   ├── device/mixers.rs convolutions and recurrent blocks as programs
 │   │   ├── device/latent.rs latent attention as programs
 │   │   ├── device/streams.rs  Gemma 3n's residual streams as programs
+│   │   ├── device/blocks.rs the blocks of an encoder of images or sounds there
+│   │   ├── device/maps.rs   single large products of an encoder there
 │   │   ├── device/runner.rs some layers on one GPU, and how they are run
 │   │   ├── device/tests.rs  models on a GPU against the CPU's exact math
 │   │   ├── device/tests/hybrids.rs  the states of recurrent blocks there
@@ -322,10 +324,12 @@ SmaLLM/
 │   │   ├── kimi.rs          Kimi-VL's, K2.5's and K3.1's MoonViT, with a 2D rope
 │   │   ├── paddle.rs        PaddleOCR-VL's and dots.ocr's, with a 2D rope
 │   │   ├── vit.rs           the blocks of a vision transformer, which they share
+│   │   ├── vit/card.rs      those blocks on a graphics card
 │   │   ├── gemm.rs          many rows times a matrix of any format, as good as with floats
 │   │   ├── convolve.rs      convolutions over images and over time, for all encoders
 │   │   ├── resize.rs        images made the size an encoder reads, as Pillow and
 │   │   │                    torchvision resize
+│   │   ├── hearing.rs       which encoder of sounds a file has, and what it gives the model
 │   │   ├── whisper.rs       Whisper's encoder of sounds, and the projectors after it
 │   │   ├── qwen3a.rs        Qwen3-ASR's encoder of sounds, and Fish Realtime's
 │   │   ├── gemma4a.rs       Gemma 4's and Gemma 3n's encoders of sounds, Conformers
