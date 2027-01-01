@@ -74,9 +74,6 @@ const SPECS: [Spec; 10] = [
     ),
 ];
 
-/// Tokens kept free for the answer when a long chat is trimmed to fit.
-const ANSWER_RESERVE: usize = 256;
-
 fn specs() -> Vec<Spec> {
     SPECS
         .into_iter()
@@ -589,7 +586,7 @@ fn fitted(
         messages,
         media,
         session.n_ctx(),
-        ANSWER_RESERVE,
+        generate::room_for_answer(session.n_ctx()),
         options.overflow,
     )
     .map_err(|error| error.to_string())?;

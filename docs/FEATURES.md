@@ -630,6 +630,10 @@ When the window is full, `--overflow` (or the `overflow` setting) decides:
 Kept tokens are not evaluated again. Their cached keys are rotated to their
 new positions, which takes milliseconds.
 
+A prompt stays whole as long as it leaves room for its answer: as many tokens as the
+request allows, and 256 are enough (a quarter of a context of less than 1,024). Only a
+longer one loses its oldest tokens before it is read.
+
 ## Threads
 
 Prompts are read on every core. Tokens are generated on the fast ones, and on

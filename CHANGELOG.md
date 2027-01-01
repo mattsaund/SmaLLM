@@ -40,6 +40,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   sound. The server tells when someone begins and stops to speak, answers after half a
   second of silence, and ends its answer when someone speaks up. With
   `conversation.item.truncate` a client says how much of an answer was heard.
+- **A prompt that fits into the context stays whole.** One that took more than three
+  quarters of it lost its oldest tokens, so that a quarter was left for the answer. 256
+  tokens are enough for that now, or as many as the request allows.
 - **`/health` needs no API key**, as in llama.cpp, so a watcher does not have to know one.
   `HEAD` requests are answered, as `wget --spider` sends them. A request without the key is
   refused before its body is read. Before, it could take 32 MB of memory first.

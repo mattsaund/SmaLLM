@@ -1202,9 +1202,6 @@ pub unsafe extern "C" fn smallm_chat(
     user: *mut c_void,
     stats: *mut SmallmStats,
 ) -> i32 {
-    /// Tokens kept free for the answer when a long chat is trimmed.
-    const ANSWER_RESERVE: usize = 256;
-
     // SAFETY: guaranteed by the caller.
     let Some(session) = (unsafe { session.as_mut() }) else {
         return fail(Status::Invalid, "the session is null") as i32;
@@ -1240,7 +1237,7 @@ pub unsafe extern "C" fn smallm_chat(
         &format,
         &messages,
         session.0.n_ctx(),
-        ANSWER_RESERVE,
+        generate::room_for_answer(session.0.n_ctx()),
         Overflow::default(),
     );
     let tokens = match fitting {

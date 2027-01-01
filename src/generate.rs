@@ -526,10 +526,14 @@ pub fn chat_prompt_fitting(
     }
 }
 
-/// How much of a context of `n_ctx` tokens a prompt leaves to its answer. A longer one loses
-/// its oldest tokens, unless the answer ends with the context ([`Overflow::Stop`]).
+/// How much of a context of `n_ctx` tokens a prompt leaves to an answer that may be longer.
+/// A prompt that leaves less loses its oldest tokens, unless the answer ends with the context
+/// ([`Overflow::Stop`]).
+///
+/// It is not much, since what a prompt loses is lost to every answer, and few answers go on
+/// until the context is full. Those drop the oldest tokens when they get there.
 pub fn room_for_answer(n_ctx: usize) -> usize {
-    n_ctx / 4
+    (n_ctx / 4).min(256)
 }
 
 /// The number of tokens a chat prompt spends on its opening: the system
@@ -787,12 +791,14 @@ fn run_loop(
     };
 
     // A prompt too long for the window loses its oldest tokens after the
-    // kept start, leaving a quarter of the window for the answer. One that an
-    // encoder reads does not share the window with the answer.
+    // kept start, which leaves room for the answer. One that fits together with
+    // the longest answer there may be stays whole. One that an encoder reads
+    // does not share the window with the answer.
     let n_ctx = session.n_ctx();
-    let reserve = match decoder_start {
-        Some(_) if heard.is_none() => 0,
-        _ => room_for_answer(n_ctx),
+    let reserve = match (decoder_start, options.max_tokens) {
+        (Some(_), _) if heard.is_none() => 0,
+        (_, 0) => room_for_answer(n_ctx),
+        (_, most) => room_for_answer(n_ctx).min(most),
     };
     let cut: Prompt;
     let prompt = if prompt.len() + reserve > n_ctx && options.overflow != Overflow::Stop {
@@ -1402,6 +1408,40 @@ mod tests {
         let prompt = [1, 5, 9, 12, 7, 30, 8, 8, 21, 3];
         let stats = run_tokens(&mut session, &prompt, &options, |_| true).unwrap();
         (stats, session.tokens().to_vec())
+    }
+
+    /// A prompt that fits into the context loses nothing, unless it would leave too little
+    /// room for an answer that may be long.
+    #[test]
+    fn a_prompt_that_fits_stays_whole() {
+        let model =
+            Arc::new(Model::from_bytes(TinyModel::new("llama", TensorType::F32).build()).unwrap());
+        let dropped = |n_ctx: usize, len: usize, max_tokens: usize, overflow: Overflow| {
+            let config = SessionConfig {
+                n_ctx,
+                threads: 1,
+                ..Default::default()
+            };
+            let mut session = Session::new(Arc::clone(&model), config).unwrap();
+            let options = Options {
+                max_tokens,
+                overflow,
+                ..Default::default()
+            };
+            let prompt: Vec<u32> = (0..len as u32).map(|i| 3 + i * 7 % 23).collect();
+            // An answer without a limit ends here with its first piece.
+            let stats = run_tokens(&mut session, &prompt, &options, |_| max_tokens > 0).unwrap();
+            (stats.dropped_tokens, stats.prompt_tokens)
+        };
+        // The answer is short, and there is room for it.
+        assert_eq!(dropped(2048, 2040, 8, Overflow::Middle), (0, 2040));
+        // It may be long.
+        assert_eq!(dropped(2048, 1792, 0, Overflow::Middle), (0, 1792));
+        assert_eq!(dropped(2048, 1793, 0, Overflow::Middle), (1, 1792));
+        assert_eq!(dropped(2048, 1793, 0, Overflow::Stop), (0, 1793));
+        // In a small context a quarter is enough.
+        assert_eq!(dropped(64, 48, 0, Overflow::Slide), (0, 48));
+        assert_eq!(dropped(64, 50, 0, Overflow::Slide), (2, 48));
     }
 
     #[test]

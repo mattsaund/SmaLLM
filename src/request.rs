@@ -27,9 +27,6 @@ pub const MEDIA_MARK: &str = "<__media__>";
 /// The largest image a request may hold, decoded: 64 MiB.
 const MAX_IMAGE: usize = 64 << 20;
 
-/// Tokens kept free for the answer when a long chat is trimmed to fit.
-const ANSWER_RESERVE: usize = 256;
-
 /// Reads a request's `logit_bias`: OpenAI's object of token ids and
 /// biases, or llama.cpp's list of `[token, bias]` pairs, where `false`
 /// bans the token.
@@ -306,7 +303,8 @@ impl Job {
             Input::Gap(gap) => return gap.prompt(tokenizer, n_ctx),
             Input::Chat(_) => {}
         }
-        let (prompt, _) = self.chat_prompt(model, format, n_ctx, ANSWER_RESERVE, &[])?;
+        let (prompt, _) =
+            self.chat_prompt(model, format, n_ctx, generate::room_for_answer(n_ctx), &[])?;
         Ok(prompt.tokens().to_vec())
     }
 
@@ -339,7 +337,13 @@ impl Job {
         if let Input::Text(text) = &self.input {
             return Ok(generate::text_prompt(model.tokenizer(), text, attachments));
         }
-        let prompt = self.chat_prompt(model, format, n_ctx, ANSWER_RESERVE, attachments);
+        let prompt = self.chat_prompt(
+            model,
+            format,
+            n_ctx,
+            generate::room_for_answer(n_ctx),
+            attachments,
+        );
         prompt.map(|(prompt, _)| prompt)
     }
 
