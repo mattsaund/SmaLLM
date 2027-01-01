@@ -404,7 +404,7 @@ impl Llava {
         let first = usize::from(self.class.is_some());
         let depth = self.vit.blocks.len();
         if let (true, Some((up, down))) = (self.layers.is_empty(), self.projection.network()) {
-            let end = End::network(depth - 1, 1, (up, Activation::Gelu, down));
+            let end = End::network(1, (up, Activation::Gelu, down));
             let order: Vec<usize> = (first..first + patches).collect();
             let pass = Pass::default();
             let mapped = self

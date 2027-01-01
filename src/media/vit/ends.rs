@@ -17,8 +17,9 @@ use crate::model::{Linear, RowNorm};
 /// An end of an encoder.
 #[derive(Default)]
 pub(crate) struct End<'a> {
-    /// The block whose rows it reads.
-    pub block: usize,
+    /// The block whose rows it reads, as that left them. `None` for the rows that
+    /// leave the encoder, which went through the norm after the last block as well.
+    pub block: Option<usize>,
     /// So many of them that follow each other become their average, if it is more
     /// than one.
     pub averaged: usize,
@@ -36,15 +37,13 @@ pub(crate) struct End<'a> {
 }
 
 impl<'a> End<'a> {
-    /// The end most encoders have after block `block`: `joined` rows side by side,
-    /// and two maps with an activation between them. Norms are to be added.
+    /// The end that most encoders have: `joined` rows side by side, and two maps with
+    /// an activation between them. Norms are to be added.
     pub fn network(
-        block: usize,
         joined: usize,
         (up, activation, down): (&'a Linear, Activation, &'a Linear),
     ) -> End<'a> {
         End {
-            block,
             joined,
             maps: vec![(up, Some(activation)), (down, None)],
             ..End::default()
@@ -184,8 +183,7 @@ fn normalize(projector: &Projector, x: &mut [f32], width: usize, norm: Option<Ro
 impl Vit {
     /// Runs all blocks over the rows `x`, and returns what each of `ends` makes of
     /// them. Those read the rows in `order`, where one is given, and all of them as
-    /// they are otherwise. The norm after the last block comes before the end there.
-    /// The taps of `pass` do not matter.
+    /// they are otherwise. The taps of `pass` do not matter.
     pub fn run_to_ends(
         &self,
         projector: &Projector,
@@ -202,21 +200,20 @@ impl Vit {
         let mut made = vec![Vec::new(); ends.len()];
         let mut reach = |block: usize, rows: &[f32]| {
             for (end, made) in ends.iter().zip(&mut made) {
-                if end.block == block {
+                if end.block == Some(block) {
                     *made = end.run(projector, rows.into(), self.width, order);
                 }
             }
             Ok(())
         };
-        let taps = ends.iter().map(|end| end.block);
-        let taps: Vec<usize> = taps.filter(|block| block + 1 < blocks).collect();
+        let taps: Vec<usize> = ends.iter().filter_map(|end| end.block).collect();
         let pass = Pass {
             taps: &taps,
             ..pass.clone()
         };
         self.run_rest(projector, &mut x, &pass, 0..blocks, &mut reach)?;
         let ends = ends.iter().zip(&mut made);
-        let mut last = ends.filter(|(end, _)| end.block + 1 == blocks).peekable();
+        let mut last = ends.filter(|(end, _)| end.block.is_none()).peekable();
         while let Some((end, made)) = last.next() {
             // The last of them may have the rows themselves.
             let rows = match last.peek() {
@@ -255,11 +252,11 @@ pub(super) mod tests {
     /// An end to test, without its weights.
     #[derive(Clone)]
     pub struct Tail {
-        block: usize,
+        pub block: Option<usize>,
         pub averaged: usize,
         /// The norms of each row and of those side by side, and whether they are RMS
         /// norms.
-        each: Option<bool>,
+        pub each: Option<bool>,
         whole: Option<bool>,
         pub joined: usize,
         interleaved: bool,
@@ -275,10 +272,10 @@ pub(super) mod tests {
     }
 
     impl Tail {
-        /// Two maps with an activation between them after block 2.
+        /// Two maps with an activation between them after the last block.
         fn network(joined: usize, activation: Activation) -> Tail {
             Tail {
-                block: 2,
+                block: None,
                 averaged: 1,
                 each: None,
                 whole: None,
@@ -441,7 +438,7 @@ pub(super) mod tests {
         let (gelu, exact) = (Activation::Gelu, Activation::GeluErf);
         let (layer, rms) = (Some(false), Some(true));
         let deep = |block: usize| Tail {
-            block,
+            block: Some(block),
             whole: layer,
             ..network(4, gelu)
         };
@@ -451,7 +448,17 @@ pub(super) mod tests {
             ..network(4, exact)
         };
         vec![
-            ("InternVL", vec![deep(2)]),
+            (
+                "InternVL",
+                vec![Tail {
+                    whole: layer,
+                    ..network(4, gelu)
+                }],
+            ),
+            (
+                "the last block's rows with and without its norm",
+                vec![deep(0), deep(2), network(4, exact)],
+            ),
             (
                 "Qwen3-VL",
                 vec![

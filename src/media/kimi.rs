@@ -274,7 +274,7 @@ impl KimiVision {
                 rms: false,
                 eps: 1e-5,
             }),
-            ..End::network(self.vit.blocks.len() - 1, self.merge * self.merge, maps)
+            ..End::network(self.merge * self.merge, maps)
         };
         let order = vit::squares(across, down, self.merge, 0);
         let mut rows = self

@@ -241,7 +241,7 @@ impl Pixtral {
         let (out_across, out_down) = (across / m, down / m);
         let order = vit::squares(across, down, m, 0);
         let maps = (&self.up, Activation::Gelu, &self.down);
-        let mut end = End::network(self.vit.blocks.len() - 1, 1, maps);
+        let mut end = End::network(1, maps);
         if let Some((norm, map)) = &self.merger {
             end.each = Some(RowNorm {
                 norm,

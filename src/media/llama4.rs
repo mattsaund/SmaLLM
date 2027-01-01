@@ -190,7 +190,6 @@ impl Llama4 {
         // shuffle orders them. The class row after the patches goes no further.
         let order = vit::squares(side, side, self.merge, 0);
         let end = End {
-            block: self.vit.blocks.len() - 1,
             joined: self.merge * self.merge,
             maps: vec![
                 (&self.up, Some(Activation::Gelu)),

@@ -383,7 +383,6 @@ impl Whisper {
             _ => return None,
         };
         Some(End {
-            block: self.vit.blocks.len() - 1,
             averaged: if self.projection.averages() { 2 } else { 1 },
             each: self.last_norm.as_ref().map(|norm| RowNorm {
                 norm,

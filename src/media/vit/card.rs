@@ -288,7 +288,7 @@ impl Vit {
     }
 
     /// The ends as a card takes them. `None` if it cannot run one of them. The norm
-    /// after the last block is that of each row which the end there reads.
+    /// after the last block is that of each row which the ends after it read.
     fn ends_on_card<'a>(&'a self, ends: &[End<'a>]) -> Option<Vec<EndWeights<'a>>> {
         let blocks = self.blocks.len();
         let weights = ends.iter().map(|end| {
@@ -297,7 +297,7 @@ impl Vit {
                 rms: self.rms,
                 eps: self.eps,
             });
-            let each = match after.filter(|_| end.block + 1 == blocks) {
+            let each = match after.filter(|_| end.block.is_none()) {
                 // That norm comes before an average, and the end's own after it.
                 Some(_) if end.each.is_some() || end.averaged > 1 => return None,
                 Some(after) => Some(after),
@@ -306,7 +306,7 @@ impl Vit {
             let maps = end.maps.iter();
             let maps = maps.map(|(map, after)| (*map, after.map(of_model)));
             let end = EndWeights {
-                block: end.block,
+                block: end.block.unwrap_or(blocks - 1),
                 averaged: end.averaged,
                 each,
                 joined: end.joined,
@@ -316,7 +316,11 @@ impl Vit {
             };
             end.runs(self.width, blocks).then_some(end)
         });
-        weights.collect()
+        let weights: Vec<EndWeights<'_>> = weights.collect::<Option<_>>()?;
+        // One that writes over the rows it reads has them to itself.
+        let last = weights.iter().filter(|end| end.block + 1 == blocks);
+        let alone = last.count() == 1 || !weights.iter().any(EndWeights::writes);
+        alone.then_some(weights)
     }
 }
 
@@ -407,6 +411,8 @@ mod tests {
         clamp: Option<f32>,
         /// Whether what the maps read and make is clamped.
         limits: bool,
+        /// Whether a norm follows the last block.
+        post_norm: bool,
     }
 
     impl Form {
@@ -429,6 +435,7 @@ mod tests {
                 score_scale: None,
                 clamp: None,
                 limits: false,
+                post_norm: false,
             }
         }
 
@@ -516,7 +523,15 @@ mod tests {
                     block.extras.clamps = clamps(self.gated);
                 });
             }
+            let post_norm = self.post_norm.then(|| Norm {
+                gain: rng.floats(width, 0.5, 1.5),
+                bias: match self.rms {
+                    true => Vec::new(),
+                    false => rng.floats(width, -0.3, 0.3),
+                },
+            });
             let vit = Vit {
+                post_norm,
                 rms: self.rms,
                 value_norm: self.value_norm,
                 score_scale: self.score_scale,
@@ -788,7 +803,14 @@ mod tests {
             },
         ];
         for (number, (name, tails)) in tails().into_iter().enumerate() {
-            let form = &forms[number % 3];
+            // The encoder's own norm after the last block, where the end there does
+            // not begin with something else.
+            let begins = |tail: &Tail| tail.each.is_some() || tail.averaged > 1;
+            let mut last = tails.iter().filter(|tail| tail.block.is_none());
+            let form = &Form {
+                post_norm: !last.any(begins),
+                ..forms[number % 3].clone()
+            };
             let bind = |on_card: bool| {
                 let (projector, vit) = form.build_with(&tails);
                 let choice = match on_card {
@@ -859,6 +881,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The norm after the last block is for the rows that leave the encoder, and not for
+    /// an end of that block.
+    #[test]
+    fn an_end_of_the_last_block_reads_its_rows_as_they_are() {
+        let form = Form::siglip("SigLIP");
+        let (_, tails) = tails().pop().expect("the ends to test");
+        let (projector, mut vit) = form.build_with(&tails);
+        let bound = tails[0].clone().bind(&projector, "a.end0", form.width);
+        let (x, _) = image(&form, 30);
+        let run = |vit: &Vit, end: End<'_>| {
+            let pass = Pass::default();
+            vit.run_to_end(&projector, x.clone(), &pass, None, end)
+                .unwrap()
+        };
+        let plain = run(&vit, bound.end());
+        let post_norm = norm(form.width, form.width);
+        vit.post_norm = Some(norm(form.width, form.width));
+        let of_block = |each, whole| End {
+            block: Some(BLOCKS - 1),
+            each,
+            whole,
+            ..bound.end()
+        };
+        let after = RowNorm {
+            norm: &post_norm,
+            rms: false,
+            eps: vit.eps,
+        };
+        assert!(run(&vit, of_block(None, None)) == plain);
+        let normed = run(&vit, bound.end());
+        assert!(normed != plain && normed == run(&vit, of_block(Some(after), None)));
+
+        // A card writes the results of the first of two norms over the rows. So no other
+        // end may read them.
+        let twice = || End {
+            whole: Some(after),
+            ..bound.end()
+        };
+        let takes = |ends: &[End<'_>]| vit.ends_on_card(ends).is_some();
+        assert!(takes(&[twice()]) && takes(&[of_block(None, None), bound.end()]));
+        assert!(!takes(&[of_block(None, None), twice()]));
     }
 
     /// A device without matrix units, as many older ones are, leaves all blocks to the

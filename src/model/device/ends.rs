@@ -57,12 +57,17 @@ impl EndWeights<'_> {
         width.div_ceil(self.taken().max(1))
     }
 
+    /// Whether it writes over the rows that it reads.
+    pub fn writes(&self) -> bool {
+        self.averaged > 1 || self.each.is_some() && self.whole.is_some()
+    }
+
     /// Whether the device can run it after one of `blocks` blocks with rows of
     /// `width` numbers.
     pub fn runs(&self, width: usize, blocks: usize) -> bool {
         // Rows that stand side by side have no room between them. Averages are written
-        // over the rows, and so is a norm of each that another one follows. No later
-        // block may read those.
+        // over the rows, and so is a norm of each that another one follows (`writes`).
+        // No later block may read those.
         let last = self.block + 1 == blocks;
         let gained = |norm: &Option<RowNorm<'_>>, width: usize| {
             let fits = |vector: &[f32]| vector.is_empty() || vector.len() == width;
@@ -84,7 +89,7 @@ impl EndWeights<'_> {
             && !(self.interleaved && self.whole.is_some())
             && gained(&self.each, width)
             && gained(&self.whole, width * self.joined)
-            && (last || self.averaged < 2 && (self.each.is_none() || self.whole.is_none()))
+            && (last || !self.writes())
             && (self.averaged < 2 || self.whole.is_none())
     }
 

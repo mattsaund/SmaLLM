@@ -317,7 +317,7 @@ impl Lfm2 {
                 rms: false,
                 eps: 1e-5,
             }),
-            ..End::network(self.vit.blocks.len() - 1, self.scale * self.scale, maps)
+            ..End::network(self.scale * self.scale, maps)
         };
         let (pass, order) = (Pass::default(), vit::squares(across, down, self.scale, 0));
         let rows = self

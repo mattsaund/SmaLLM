@@ -200,7 +200,7 @@ impl NemotronVision {
                     None => 1e-6,
                 },
             }),
-            ..End::network(self.vit.blocks.len() - 1, self.merge * self.merge, maps)
+            ..End::network(self.merge * self.merge, maps)
         };
         // The registers go no further.
         let order = vit::squares(across, down, self.merge, self.registers.len() / d);

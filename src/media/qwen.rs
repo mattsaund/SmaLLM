@@ -534,13 +534,14 @@ impl Qwen {
             eps,
         };
         let merge = |block, each, whole, up, down| End {
+            block,
             each,
             whole,
-            ..End::network(block, MERGE * MERGE, (up, Activation::Gelu, down))
+            ..End::network(MERGE * MERGE, (up, Activation::Gelu, down))
         };
         let deep = self.deepstack.iter().map(|stack| {
             let whole = Some(layer(&stack.norm));
-            merge(stack.block, None, whole, &stack.fc1, &stack.fc2)
+            merge(Some(stack.block), None, whole, &stack.fc1, &stack.fc2)
         });
         let each = self.merger_norm.as_ref().map(|norm| match norm {
             MergerNorm::Layer(norm) => layer(norm),
@@ -550,8 +551,7 @@ impl Qwen {
                 eps: YOUTU_MERGER_EPS,
             },
         });
-        let last = self.vit.blocks.len() - 1;
-        deep.chain([merge(last, each, None, up, down)]).collect()
+        deep.chain([merge(None, each, None, up, down)]).collect()
     }
 
     /// The rows of the patches, in the order of `patches`: the convolution

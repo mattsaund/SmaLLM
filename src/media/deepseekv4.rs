@@ -162,7 +162,7 @@ impl DeepseekV4 {
         let maps = (&self.up, Activation::GeluErf, &self.down);
         let end = End {
             interleaved: true,
-            ..End::network(self.vit.blocks.len() - 1, m * m, maps)
+            ..End::network(m * m, maps)
         };
         let order = vit::squares(across, down, m, 0);
         let grid = self

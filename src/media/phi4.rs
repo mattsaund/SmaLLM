@@ -132,7 +132,7 @@ impl Phi4 {
             vit::add(row, position);
         }
         let maps = (&self.up, Activation::GeluErf, &self.down);
-        let end = End::network(self.vit.blocks.len() - 1, 1, maps);
+        let end = End::network(1, maps);
         let pass = Pass::default();
         let rows = self.vit.run_to_end(projector, x, &pass, None, end)?;
         let layout = Layout::Grid {

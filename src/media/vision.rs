@@ -517,7 +517,6 @@ impl Siglip {
     ) -> Result<Vec<f32>> {
         let x = self.embed(projector, image);
         let end = End {
-            block: self.vit.blocks.len() - 1,
             joined,
             maps,
             ..End::default()

@@ -168,7 +168,7 @@ impl Inkling {
             ..Pass::default()
         };
         let maps = (&self.up, Activation::GeluErf, &self.down);
-        let end = End::network(self.vit.blocks.len() - 1, self.merge * self.merge, maps);
+        let end = End::network(self.merge * self.merge, maps);
         // The patches come after one other row.
         let order = vit::squares(across, down, self.merge, 1);
         let rows = self

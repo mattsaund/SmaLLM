@@ -205,7 +205,7 @@ impl PaddleVision {
                 rms: false,
                 eps: self.norm_eps,
             }),
-            ..End::network(self.vit.blocks.len() - 1, self.merge * self.merge, maps)
+            ..End::network(self.merge * self.merge, maps)
         };
         let order = vit::squares(across, down, self.merge, 0);
         let rows = self
