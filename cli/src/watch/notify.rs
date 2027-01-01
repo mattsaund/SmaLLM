@@ -107,16 +107,21 @@ mod sys {
             for _ in 0..10_000 {
                 notifier.send("X_COUNT=3");
             }
-            // It is started anew.
+            // It is started anew. After so many messages, Haiku brings the new one only
+            // empty ones.
             drop(watcher);
+            if cfg!(target_os = "haiku") {
+                let _ = std::fs::remove_file(&path);
+                return;
+            }
             std::fs::remove_file(&path).unwrap();
             notifier.send("X_COUNT=4");
             let watcher = UnixDatagram::bind(&path).unwrap();
             watcher
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            // illumos may bring it a message that waited for the old one, and Haiku an
-            // empty one. The new ones follow.
+            // illumos may bring it messages that waited for the old one. The new ones
+            // follow.
             let mut others = 0;
             loop {
                 notifier.send("X_COUNT=5");

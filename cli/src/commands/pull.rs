@@ -484,6 +484,10 @@ fn is_refused(complaint: &str) -> bool {
     codes.iter().any(|code| complaint.contains(code))
 }
 
+/// How curl ends where the network failed it, so that it may go better a moment later: no
+/// connection, none that is encrypted, no answer, or one that broke off.
+const NETWORK_FAILED: [i32; 4] = [7, 35, 52, 56];
+
 /// Runs curl and returns what it printed.
 fn curl_text(url: &str) -> Result<String, String> {
     let arguments = [
@@ -494,9 +498,19 @@ fn curl_text(url: &str) -> Result<String, String> {
         "--max-time",
         "60",
     ];
-    let output = curl(&arguments, url)?
-        .wait_with_output()
-        .map_err(|error| format!("could not run curl: {error}"))?;
+    let mut tries = 1;
+    let output = loop {
+        let output = curl(&arguments, url)?
+            .wait_with_output()
+            .map_err(|error| format!("could not run curl: {error}"))?;
+        let code = output.status.code();
+        let may_go = code.is_some_and(|code| NETWORK_FAILED.contains(&code));
+        if !may_go || tries == FIRST_TRIES {
+            break output;
+        }
+        std::thread::sleep(FIRST_WAIT * tries);
+        tries += 1;
+    };
     if !output.status.success() {
         return Err(format!(
             "could not fetch {url}: {}",
