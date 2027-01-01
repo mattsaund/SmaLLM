@@ -124,7 +124,8 @@ pub(crate) enum Feature {
     Encoders,
     /// LoRA adapters: kind 3 of `MatMul`, a product that is added to what is there.
     Adapters,
-    /// A key/value cache of 8-bit integers: flag `SMALL` of the attention shaders.
+    /// A key/value cache of 8- or 4-bit integers: flags `SMALL` and `PACKS` of the attention
+    /// shaders.
     SmallCache,
     /// Attention of a few rows whose context several workgroups share out.
     SharedContext,

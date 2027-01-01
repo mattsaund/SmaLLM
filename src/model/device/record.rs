@@ -927,6 +927,12 @@ mod flag {
     pub const VALUES_ARE_KEYS: u32 = 262144;
     pub const ALIBI: u32 = 524288;
     pub const SMALL: u32 = 1048576;
+    pub const PACKS: u32 = 2097152;
+}
+
+/// The rows of a head that a workgroup of `turn.comp` does: as many as fit into 1024 floats.
+fn turned_rows(head_dim: usize) -> usize {
+    (1024 / head_dim).clamp(1, 16)
 }
 
 /// The rows of a head that a workgroup of `attend_many.comp` does, and the tiles of a key that it
@@ -1557,7 +1563,9 @@ impl Recorder<'_> {
         // The cache of latent attention keeps keys only, which are the values.
         let latent = matches!(layer.mixer, DeviceMixer::Latent(_));
         set(latent, flag::VALUES_ARE_KEYS);
-        set(model.cache == CacheType::Q8, flag::SMALL);
+        let small = matches!(model.cache, CacheType::Q8 | CacheType::Q4);
+        set(small, flag::SMALL);
+        set(model.cache == CacheType::Q4, flag::PACKS);
         let norm_flag = |norm: &Option<(Loaded, NormKind)>| match norm {
             Some((_, NormKind::Head)) => flag::HEAD_NORM,
             Some((_, NormKind::OwnGains)) => flag::HEAD_NORM | flag::OWN_GAINS,
@@ -1619,7 +1627,6 @@ impl Recorder<'_> {
         let whole = matches!(route, Route::Many { whole: true })
             && spec.head_dim % 2 == 0
             && matches!(self.subgroup, 32 | 64);
-        let small = flags & flag::SMALL != 0;
         let room = match (self.shares_queries, spec.head_dim) {
             (true, head_dim) => rows_of_attention(head_dim, small, self.shared_memory),
             (false, ..=64) => Some((64, 4)),
@@ -1702,6 +1709,21 @@ impl Recorder<'_> {
                 1,
             ]),
             reads,
+            writes: vec![attended],
+        });
+        if constants[3] & flag::PACKS == 0 {
+            return;
+        }
+        // The values are rotated there, and so are the sums of them.
+        let rows = turned_rows(spec.head_dim);
+        constants[4] = rows as u32;
+        let push = self.attention_push(layer, &None, (query, k, v), attended, active);
+        self.program.dispatch(Dispatch {
+            kernel: Kernel::Turn,
+            constants,
+            push,
+            groups: Groups([spec.n_head as u32, active.len().div_ceil(rows) as u32, 1]),
+            reads: vec![attended, self.scratch.gates],
             writes: vec![attended],
         });
     }

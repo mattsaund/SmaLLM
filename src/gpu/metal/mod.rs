@@ -241,9 +241,13 @@ fn source(kernel: Kernel) -> [&'static str; 5] {
         // blocks on the CPU (`model/device/support.rs`), so these are never
         // compiled. Top is for a slow bus, and the memory of Apple's GPUs is
         // the system's.
-        Kernel::Inputs | Kernel::Streams | Kernel::Sparse | Kernel::Latent | Kernel::Top => {
-            [COMMON, "", "", "", ""]
-        }
+        Kernel::Inputs
+        | Kernel::Streams
+        | Kernel::Sparse
+        | Kernel::Latent
+        | Kernel::Top
+        | Kernel::Pack
+        | Kernel::Turn => [COMMON, "", "", "", ""],
     }
 }
 

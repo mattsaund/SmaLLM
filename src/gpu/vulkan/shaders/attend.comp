@@ -25,6 +25,11 @@ layout(local_size_x = 128) in;
 // The row's own position is left out of the chunks and comes last, since its
 // key and value may not have reached the cache yet.
 //
+// Chunks that are packed (`chunks.glsl`) lack what the keys of a head have in common.
+// That adds the same number to the scores of a chunk, which is worked out once. They
+// have a loop of their own, and open chunks another. An RTX 4070 takes 40 percent longer
+// where one loop has the code for both.
+//
 // Drivers may compile variants of this to arithmetic that rounds differently.
 // So single rows and several take the same one, and agree to the last bit.
 
@@ -50,8 +55,12 @@ shared bool is_last;
 const uint SHARES = WIDTH / UNITS;
 const uint SLOTS = (256 + SHARES - 1) / SHARES;
 
-// Where a unit of a row of head `part` is in a chunk.
-uint unit_at(uint part, uint slot, uint unit) {
+// Where a unit of a row of head `part` is in an open chunk. Or in a packed one, if it is
+// one of those rows that stay bytes there.
+uint unit_at(bool kept, uint part, uint slot, uint unit) {
+    if (has(PACKS) && kept) {
+        return kept_of(all_parts(), kv_heads, part, slot, unit);
+    }
     if (has(SMALL)) {
         return (part * 256 + slot / 16 * 16) * TILES + unit * 16 + slot % 16;
     }
@@ -59,14 +68,272 @@ uint unit_at(uint part, uint slot, uint unit) {
 }
 
 // What the integers of a unit are scaled by.
-float unit_scale(Quads chunk, uint part, uint slot, uint unit) {
+float unit_scale(Quads chunk, bool kept, uint part, uint slot, uint unit) {
+    if (has(PACKS) && kept) {
+        return Floats(chunk).at[kept_scale_of(all_parts(), kv_heads, part, slot, unit / 2)];
+    }
     return has(SMALL) ? Floats(chunk).at[scale_at(part, slot, unit / 2)] : 1.0;
+}
+
+// What a group of packed integers is scaled by, which come 16 times as large as they are.
+float packed_scale(Quads chunk, uint part, uint slot, uint group) {
+    uint at = packed_scale_of(all_parts(), part, slot, group);
+    return half_word(Words(chunk).at[at / 2], at % 2) / 16.0;
+}
+
+// Four elements of what was taken out of the packed keys of a head.
+vec4 center_four(Quads chunk, uint kv_head, uint four) {
+    return Vecs(chunk).at[center_of(all_parts(), kv_head) / 4 + four];
+}
+
+// The products of the query and the key for `slot` of an open chunk.
+float open_score(Quads chunk, bool kept, uint kv_head, uint slot) {
+    uvec4 keys[UNITS];
+    float key_scales[UNITS];
+    [[unroll]] for (uint unit = 0; unit < UNITS; unit++) {
+        keys[unit] = chunk.at[unit_at(kept, kv_head, slot, unit)];
+        key_scales[unit] = unit_scale(chunk, kept, kv_head, slot, unit);
+    }
+    float dotted = 0.0;
+    [[unroll]] for (uint unit = 0; unit < UNITS; unit++) {
+        uvec4 words = keys[unit];
+        uint at = PIECES * unit;
+        if (has(SMALL)) {
+            float sum = dot(four_bytes(words.x), query[at]);
+            sum += dot(four_bytes(words.y), query[at + 1]);
+            sum += dot(four_bytes(words.z), query[at + 2]);
+            sum += dot(four_bytes(words.w), query[at + 3]);
+            dotted += key_scales[unit] * sum;
+        } else {
+            dotted += dot(low_half(words), query[at]);
+            dotted += dot(high_half(words), query[at + 1]);
+        }
+    }
+    return dotted;
+}
+
+// The same for a packed chunk, without what was taken out of it.
+float packed_score(Quads chunk, uint kv_head, uint slot) {
+    uvec4 keys[GROUPS];
+    float key_scales[GROUPS];
+    [[unroll]] for (uint group = 0; group < GROUPS; group++) {
+        keys[group] = chunk.at[packed_at(kv_head, slot, group)];
+        key_scales[group] = packed_scale(chunk, kv_head, slot, group);
+    }
+    float dotted = 0.0;
+    [[unroll]] for (uint group = 0; group < GROUPS; group++) {
+        uvec4 lower = lower_halves(keys[group]);
+        uvec4 upper = upper_halves(keys[group]);
+        float sum = 0.0;
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            sum += dot(four_bytes(lower[i]), query[8 * group + i]);
+        }
+        if (2 * group + 1 < TILES) {
+            [[unroll]] for (uint i = 0; i < 4; i++) {
+                sum += dot(four_bytes(upper[i]), query[8 * group + 4 + i]);
+            }
+        }
+        dotted += key_scales[group] * sum;
+    }
+    return dotted;
+}
+
+// The largest of some numbers, and the sum of others.
+vec2 workgroup_max_add(vec2 value) {
+    value = vec2(subgroupMax(value.x), subgroupAdd(value.y));
+    if (gl_NumSubgroups > 1) {
+        if (subgroupElect()) {
+            reduced[gl_SubgroupID].xy = value;
+        }
+        barrier();
+        value = reduced[0].xy;
+        for (uint i = 1; i < gl_NumSubgroups; i++) {
+            value = vec2(max(value.x, reduced[i].x), value.y + reduced[i].y);
+        }
+        barrier();
+    }
+    return value;
+}
+
+// What the row has after some chunks: its largest score, the sum of its weights, each
+// `exp(score - top)`, and the sums of the weighted values, without its own position.
+float top;
+float weight_sum;
+vec4 sums[4];
+// The weight of its own position.
+float own_weight;
+
+// The weight of a row that is not its own, which comes last.
+float weight_of(uint slot, bool has_own, uint own_slot) {
+    return has_own && slot == own_slot ? 0.0 : weights[slot];
+}
+
+// Adds up the weighted values of the positions that are an invocation's share of an open
+// chunk, eight at a time. The loops over those have no hint, or glslc would write them out,
+// and the shader would be a third larger.
+void add_open(Quads chunk, bool kept, uint value_head, bool has_own, uint own_slot) {
+    uint column = gl_LocalInvocationIndex % UNITS;
+    uint share = gl_LocalInvocationIndex / UNITS;
+    [[unroll]] for (uint block = 0; block < SLOTS; block += 8) {
+        uvec4 values[8];
+        float value_scales[8];
+        for (uint i = 0; i < 8; i++) {
+            uint slot = min(share + (block + i) * SHARES, kept ? KEPT - 1 : 255);
+            values[i] = chunk.at[unit_at(kept, value_head, slot, column)];
+            value_scales[i] = unit_scale(chunk, kept, value_head, slot, column);
+        }
+        for (uint i = 0; i < 8; i++) {
+            uint slot = share + (block + i) * SHARES;
+            if (slot < 256) {
+                float weight = weight_of(slot, has_own, own_slot) * value_scales[i];
+                uvec4 words = values[i];
+                if (has(SMALL)) {
+                    sums[0] += weight * four_bytes(words.x);
+                    sums[1] += weight * four_bytes(words.y);
+                    sums[2] += weight * four_bytes(words.z);
+                    sums[3] += weight * four_bytes(words.w);
+                } else {
+                    sums[0] += weight * low_half(words);
+                    sums[1] += weight * high_half(words);
+                }
+            }
+        }
+    }
+}
+
+// The same for a packed chunk, which never has the row's own position. An RTX 4070 takes 25
+// percent longer where the outer loop is written out.
+void add_packed(Quads chunk, uint kv_head) {
+    uint column = gl_LocalInvocationIndex % UNITS;
+    uint share = gl_LocalInvocationIndex / UNITS;
+    uint value_head = value_part(kv_head);
+    // The weights of rows that lack what was taken out of them.
+    float lacking = 0.0;
+    [[dont_unroll]] for (uint block = 0; block < SLOTS; block += 8) {
+        uvec4 values[8];
+        float value_scales[8];
+        for (uint i = 0; i < 8; i++) {
+            uint slot = min(share + (block + i) * SHARES, 255);
+            uvec4 words = chunk.at[packed_at(value_head, slot, column / 2)];
+            values[i] = column % 2 == 0 ? lower_halves(words) : upper_halves(words);
+            value_scales[i] = packed_scale(chunk, value_head, slot, column / 2);
+        }
+        for (uint i = 0; i < 8; i++) {
+            uint slot = share + (block + i) * SHARES;
+            if (slot < 256) {
+                float weight = weights[slot] * value_scales[i];
+                uvec4 words = values[i];
+                sums[0] += weight * four_bytes(words.x);
+                sums[1] += weight * four_bytes(words.y);
+                sums[2] += weight * four_bytes(words.z);
+                sums[3] += weight * four_bytes(words.w);
+                if (has(VALUES_ARE_KEYS)) {
+                    lacking += weights[slot];
+                }
+            }
+        }
+    }
+    if (has(VALUES_ARE_KEYS)) {
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            sums[i] += lacking * center_four(chunk, kv_head, 4 * column + i);
+        }
+    }
+}
+
+// Takes the positions `low` to `high` of chunk `c`, which is packed or not. `kept` says
+// that they are those of a packed one that stay bytes.
+void take_chunk(const bool packs, Quads chunk, bool kept, uint c, uint low, uint high,
+                uint kv_head, uint position, float slope) {
+    uint invocation = gl_LocalInvocationIndex;
+    bool has_own = !packs && c == position / 256;
+    uint own_slot = position % 256;
+    // What was taken out of the keys adds this to all scores.
+    float shift = 0.0;
+    if (packs) {
+        [[unroll]] for (uint n = 0; n < (2 * ROW_QUADS + WIDTH - 1) / WIDTH; n++) {
+            uint four = invocation + n * WIDTH;
+            if (four < 2 * ROW_QUADS) {
+                shift += dot(center_four(chunk, kv_head, four), query[four]);
+            }
+        }
+        if (has(SOFTCAP)) {
+            shift = workgroup_add(shift);
+        }
+    }
+
+    // Scores of two positions each.
+    float score[2];
+    float best = -1e30;
+    [[unroll]] for (uint n = 0; n < 2; n++) {
+        uint slot = invocation + n * WIDTH;
+        if (packs) {
+            score[n] = packed_score(chunk, kv_head, slot);
+        } else {
+            score[n] = open_score(chunk, kept, kv_head, min(slot, kept ? KEPT - 1 : 255));
+        }
+    }
+    [[unroll]] for (uint n = 0; n < 2; n++) {
+        uint slot = invocation + n * WIDTH;
+        if (has_own && slot == own_slot) {
+            float dotted = 0.0;
+            for (uint i = 0; i < 2 * ROW_QUADS; i++) {
+                dotted += dot(own_key[i], query[i]);
+            }
+            score[n] = dotted;
+        }
+        if (has(SOFTCAP)) {
+            score[n] = soft_capped(score[n] + shift, rare.softcap);
+        }
+        if (has(ALIBI)) {
+            score[n] -= slope * abs(float(int(position) - int(c * 256 + slot)));
+        }
+        if (slot < low || slot >= high) {
+            score[n] = -1e30;
+        }
+        best = max(best, score[n]);
+    }
+    if (packs && !has(SOFTCAP)) {
+        vec2 whole = workgroup_max_add(vec2(best, shift));
+        shift = whole.y;
+        best = whole.x + shift;
+    } else {
+        shift = 0.0;
+        best = workgroup_max(best);
+    }
+    best = max(best, top);
+    float shrink = exp(top - best);
+    top = best;
+    [[unroll]] for (uint i = 0; i < PIECES; i++) {
+        sums[i] *= shrink;
+    }
+    weight_sum *= shrink;
+    own_weight *= shrink;
+
+    // Weights.
+    [[unroll]] for (uint n = 0; n < 2; n++) {
+        uint slot = invocation + n * WIDTH;
+        float weight = slot >= low && slot < high ? exp(score[n] + shift - best) : 0.0;
+        weights[slot] = weight;
+        weight_sum += weight;
+    }
+    barrier();
+    if (has_own) {
+        own_weight = weights[own_slot];
+    }
+
+    if (invocation / UNITS < SHARES) {
+        if (packs) {
+            add_packed(chunk, kv_head);
+        } else {
+            add_open(chunk, kept, value_part(kv_head), has_own, own_slot);
+        }
+    }
+    barrier();
 }
 
 // Leaves what this workgroup has for the last one of those that share a context.
 // That one gets what all of them have together. `place` is that of the row's head.
-void join(uint place, uint part, uint count, float top, inout float whole,
-          inout vec4 sums[4]) {
+void join(uint place, uint part, uint count, inout float whole) {
     // The largest score, the sum of the weights, and the sums of the values.
     const uint each = 2 + 8 * ROW_QUADS;
     uint start = place * most_parts * each;
@@ -236,7 +503,11 @@ void main() {
                     made *= norms.y * key[n].gain;
                 }
                 new_key[j] = made;
-                new_value[j] = has(VALUE_NORM) ? value[n] * norms.z : value[n];
+                made = has(VALUE_NORM) ? value[n] * norms.z : value[n];
+                new_value[j] = made;
+                if (has(PACKS)) {
+                    new_key[2 * DIM + j] = made;
+                }
             }
         } else if (j < 8 * ROW_QUADS) {
             query[j >> 2][j & 3] = 0.0;
@@ -244,7 +515,7 @@ void main() {
     }
     barrier();
     if (TURN > 1) {
-        turn_rows(has(FUSED) ? 0 : DIM, 2 * DIM);
+        turn_rows(has(FUSED) ? 0 : DIM, has(FUSED) && has(PACKS) ? 3 * DIM : 2 * DIM);
         [[unroll]] for (uint n = 0; n < ROUNDS; n++) {
             uint j = invocation + n * WIDTH;
             if (j < DIM) {
@@ -253,12 +524,14 @@ void main() {
         }
     }
     if (has(SMALL) && has(FUSED)) {
+        take_turned_value(2 * DIM);
         scale_rows();
     }
 
     // Its own key and value join the cache. Every head that reads them makes
     // them, and the first one writes them.
     bool keeps = has_own && head % sharing == 0;
+    // It is not packed yet.
     Quads chunk = row.table.at[layer * row.stride + own_chunk];
     if (has(SMALL) && invocation < ROW_QUADS) {
         uint quad = invocation;
@@ -313,129 +586,46 @@ void main() {
     }
     barrier();
 
-    // Which unit of the values an invocation adds up.
+    // Which unit of the values an invocation adds up, and which share of the positions.
     uint column = invocation % UNITS;
     uint share = invocation / UNITS;
-    uint value_head = value_part(kv_head);
-    vec4 sums[4];
     [[unroll]] for (uint i = 0; i < PIECES; i++) {
         sums[i] = vec4(0.0);
     }
-    float weight_sum = 0.0;
-    float own_weight = 0.0;
-    float top = -1e30;
+    weight_sum = 0.0;
+    own_weight = 0.0;
+    top = -1e30;
     if (has(SINKS) && part == 0) {
         top = rare.sinks.at[head];
         weight_sum = invocation == 0 ? 1.0 : 0.0;
     }
 
     float slope = has(ALIBI) ? alibi_slope(head) : 0.0;
-    for (uint c = from; c < to; c++) {
-        chunk = row.table.at[layer * row.stride + c];
-        uint start = c * 256;
-        uint low = max(first, start) - start;
-        uint high = min(end - start, 256);
-
-        // Scores of two positions each.
-        float score[2];
-        [[unroll]] for (uint n = 0; n < 2; n++) {
-            uint slot = invocation + n * WIDTH;
-            uvec4 keys[UNITS];
-            float key_scales[UNITS];
-            [[unroll]] for (uint unit = 0; unit < UNITS; unit++) {
-                keys[unit] = chunk.at[unit_at(kv_head, slot, unit)];
-                key_scales[unit] = unit_scale(chunk, kv_head, slot, unit);
+    // Chunks that are packed come before all that are open.
+    uint c = from;
+    if (has(PACKS)) {
+        for (; c < to; c++) {
+            Chunk there = chunk_of(row, c);
+            if (!is_packed(there)) {
+                break;
             }
-            float dotted = 0.0;
-            [[unroll]] for (uint unit = 0; unit < UNITS; unit++) {
-                uvec4 words = keys[unit];
-                uint at = PIECES * unit;
-                if (has(SMALL)) {
-                    float sum = dot(four_bytes(words.x), query[at]);
-                    sum += dot(four_bytes(words.y), query[at + 1]);
-                    sum += dot(four_bytes(words.z), query[at + 2]);
-                    sum += dot(four_bytes(words.w), query[at + 3]);
-                    dotted += key_scales[unit] * sum;
-                } else {
-                    dotted += dot(low_half(words), query[at]);
-                    dotted += dot(high_half(words), query[at + 1]);
-                }
-            }
-            score[n] = dotted;
+            uint low = max(first, c * 256 + (c == 0 ? KEPT : 0)) - c * 256;
+            take_chunk(true, there.at, false, c, low, min(end - c * 256, 256), kv_head, position,
+                       slope);
         }
-        float best = -1e30;
-        [[unroll]] for (uint n = 0; n < 2; n++) {
-            uint slot = invocation + n * WIDTH;
-            if (c == own_chunk && slot == own_slot) {
-                float dotted = 0.0;
-                for (uint i = 0; i < 2 * ROW_QUADS; i++) {
-                    dotted += dot(own_key[i], query[i]);
-                }
-                score[n] = dotted;
-            }
-            if (has(SOFTCAP)) {
-                score[n] = soft_capped(score[n], rare.softcap);
-            }
-            if (has(ALIBI)) {
-                score[n] -= slope * abs(float(int(position) - int(start + slot)));
-            }
-            if (slot < low || slot >= high) {
-                score[n] = -1e30;
-            }
-            best = max(best, score[n]);
+    }
+    // The first rows of a context are like a chunk of their own once theirs is packed.
+    bool kept = has(PACKS) && from == 0 && c > 0 && first < KEPT;
+    for (; kept || c < to; c++) {
+        uint index = kept ? 0 : c;
+        uint low = max(first, index * 256) - index * 256;
+        uint high = min(end - index * 256, kept ? KEPT : 256);
+        take_chunk(false, chunk_of(row, index).at, kept, index, low, high, kv_head, position,
+                   slope);
+        if (kept) {
+            kept = false;
+            c--;
         }
-        best = max(workgroup_max(best), top);
-        float shrink = exp(top - best);
-        top = best;
-        [[unroll]] for (uint i = 0; i < PIECES; i++) {
-            sums[i] *= shrink;
-        }
-        weight_sum *= shrink;
-        own_weight *= shrink;
-
-        // Weights.
-        [[unroll]] for (uint n = 0; n < 2; n++) {
-            uint slot = invocation + n * WIDTH;
-            float weight = slot >= low && slot < high ? exp(score[n] - best) : 0.0;
-            weights[slot] = weight;
-            weight_sum += weight;
-        }
-        barrier();
-        if (c == own_chunk) {
-            own_weight = weights[own_slot];
-        }
-
-        // Values, eight positions at a time. The loops over those have no hint,
-        // or glslc would write them out, and the shader would be a third larger.
-        if (share < SHARES) {
-            [[unroll]] for (uint block = 0; block < SLOTS; block += 8) {
-                uvec4 values[8];
-                float value_scales[8];
-                for (uint i = 0; i < 8; i++) {
-                    uint slot = min(share + (block + i) * SHARES, 255);
-                    values[i] = chunk.at[unit_at(value_head, slot, column)];
-                    value_scales[i] = unit_scale(chunk, value_head, slot, column);
-                }
-                for (uint i = 0; i < 8; i++) {
-                    uint slot = share + (block + i) * SHARES;
-                    if (slot < 256) {
-                        bool own = c == own_chunk && slot == own_slot;
-                        float weight = own ? 0.0 : weights[slot] * value_scales[i];
-                        uvec4 words = values[i];
-                        if (has(SMALL)) {
-                            sums[0] += weight * four_bytes(words.x);
-                            sums[1] += weight * four_bytes(words.y);
-                            sums[2] += weight * four_bytes(words.z);
-                            sums[3] += weight * four_bytes(words.w);
-                        } else {
-                            sums[0] += weight * low_half(words);
-                            sums[1] += weight * high_half(words);
-                        }
-                    }
-                }
-            }
-        }
-        barrier();
     }
 
     // The sums of all shares, which the first has then.
@@ -455,12 +645,31 @@ void main() {
         barrier();
     }
     if (count > 1) {
-        join(batch_row * heads + head, part, count, top, whole, sums);
+        join(batch_row * heads + head, part, count, whole);
         if (!is_last) {
             return;
         }
     }
 
+    if (has(PACKS) && TURN > 1) {
+        // The sums are of rotated values. So they are rotated back.
+        if (share == 0) {
+            [[unroll]] for (uint i = 0; i < 4 * PIECES; i++) {
+                uint j = 4 * PIECES * column + i;
+                if (j < DIM) {
+                    new_key[j] = sums[i / 4][i % 4];
+                }
+            }
+        }
+        barrier();
+        turn_rows(0, DIM);
+        [[unroll]] for (uint i = 0; i < 4 * PIECES; i++) {
+            uint j = 4 * PIECES * column + i;
+            if (j < DIM) {
+                sums[i / 4][i % 4] = new_key[j] / float(TURN);
+            }
+        }
+    }
     if (share == 0) {
         float factor = 1.0 / whole;
         if (has(HEAD_GATES)) {

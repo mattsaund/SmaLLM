@@ -249,7 +249,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts.
 - [x] An 8-bit key/value cache on graphics cards, in 56 percent of the memory of 16-bit floats, rounded as on the CPU.
       Through Vulkan only so far.
-- [ ] A 4-bit key/value cache on GPUs: a program that packs a page once it is full, as the CPU does.
+- [x] A 4-bit key/value cache on graphics cards: a program packs each page once it is full, as the CPU does. Through
+      Vulkan only so far.
 - [x] Attention of a single row at long contexts on GPUs: several workgroups share out the context. After 16,000 tokens
       an RTX 4070 generates 1.4 to 2 times as fast as before. Through Vulkan only so far.
 - [x] Prompts at long contexts on GPUs: more rows share what is loaded of the cache, and sums are half floats where

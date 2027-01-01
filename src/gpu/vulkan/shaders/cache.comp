@@ -64,12 +64,17 @@ void main() {
                 made *= norms.x * key[n].gain;
             }
             new_key[j] = made;
-            new_value[j] = has(VALUE_NORM) ? value[n] * norms.y : value[n];
+            made = has(VALUE_NORM) ? value[n] * norms.y : value[n];
+            new_value[j] = made;
+            if (has(PACKS)) {
+                new_key[DIM + j] = made;
+            }
         }
     }
     barrier();
     if (has(SMALL)) {
-        turn_rows(0, DIM);
+        turn_rows(0, has(PACKS) ? 2 * DIM : DIM);
+        take_turned_value(DIM);
         scale_rows();
         if (gl_LocalInvocationIndex < ROW_QUADS) {
             uint quad = gl_LocalInvocationIndex;

@@ -51,6 +51,12 @@ layout(local_size_x = 128) in;
 // Keys and values that are bytes are unpacked into shared memory, where the
 // matrix units load them as half floats. That is a slab at a time, some of the
 // elements of 64 positions, where there is no room for all.
+//
+// So are those of chunks that are packed (`chunks.glsl`). Their keys lack what those of
+// the head have in common. That adds the same number to all scores that a row has in
+// the chunk, and the matrix units work it out for eight chunks at once. Values are
+// rotated where chunks are packed, and what this leaves of them is rotated back by
+// `turn.comp`.
 
 // 64, 32 or 16, which `rows_of_attention` in `record.rs` finds room for.
 layout(constant_id = 4) const uint ROWS = 64;
@@ -77,6 +83,10 @@ const uint OWN_QUERIES = (LANES * TILES + SUBGROUPS - 1) / SUBGROUPS;
 const uint SCORE_ROW = BLOCK + 8;
 const uint FACTOR_ROW = 16 + 4;
 const uint QUERY_ROW = 4 * TILES + 2;
+// Packed chunks whose means are scored at once, and the lanes that a subgroup scores
+// them for.
+const uint MEANS = 8;
+const uint OWN_LANES = (LANES + SUBGROUPS - 1) / SUBGROUPS;
 // Scores up to which half floats are exact enough. They are wrong by up to 1/32
 // there, and thresholds from 32 to 512 gave equally good answers.
 const float EXACT_TO = 128.0;
@@ -148,16 +158,56 @@ uvec2 visible(Row row) {
     return uvec2(first, end);
 }
 
+// Unpacks 32 elements of a row of a packed chunk, which share a scale, to `place` on: of its
+// keys without what was taken out of them, or of its values.
+void unpack_packed(Quads chunk, uint part, uint slot, uint group, float factor, uint place) {
+    uint at = packed_scale_of(all_parts(), part, slot, group);
+    float scale = factor / 16.0 * half_word(Words(chunk).at[at / 2], at % 2);
+    uvec4 words = chunk.at[packed_at(part, slot, group)];
+    uvec4 lower = lower_halves(words);
+    uvec4 upper = upper_halves(words);
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        unpacked[place + i] = f16vec4(scale * vec4(unpack8(int(lower[i]))));
+        unpacked[place + 4 + i] = f16vec4(scale * vec4(unpack8(int(upper[i]))));
+    }
+}
+
+// The same for one of the first rows, which are bytes. That is rare, so its loop stays one.
+void unpack_kept(Quads chunk, uint part, uint slot, uint group, float factor, uint place) {
+    uint parts = all_parts();
+    float scale = factor * Floats(chunk).at[kept_scale_of(parts, kv_heads, part, slot, group)];
+    [[dont_unroll]] for (uint i = 0; i < 8; i++) {
+        uint four = 8 * group + i;
+        vec4 value = vec4(0.0);
+        if (four < 4 * TILES) {
+            uint word = Words(chunk).at[4 * kept_of(parts, kv_heads, part, slot, 0) + four];
+            value = scale * four_bytes(word);
+            if (part < kv_heads) {
+                value -= factor * Vecs(chunk).at[center_of(parts, part) / 4 + four];
+            }
+        }
+        unpacked[place + i] = f16vec4(value);
+    }
+}
+
 // Unpacks a slab of the keys of head `part`, or of the values of a head, for 64
 // positions from `first_slot` on, times `factor`. An invocation does elements that
 // share a scale.
-void unpack_slab(Eights chunk, uint part, uint first_slot, uint slab, float factor) {
+void unpack_slab(Chunk from, uint kept, uint part, uint first_slot, uint slab, float factor) {
+    Eights chunk = Eights(from.at);
     uint line = gl_LocalInvocationIndex % BLOCK;
     uint slot = first_slot + line;
     [[unroll]] for (uint n = 0; n < SLAB / 4; n++) {
         uint group = gl_LocalInvocationIndex / BLOCK + 2 * n;
         uint first = 4 * (slab * SLAB / 2 + group);
-        if (first < ROW_QUADS) {
+        if (first < ROW_QUADS && is_packed(from)) {
+            uint place = line * SLAB_ROW + 8 * group;
+            if (slot < kept) {
+                unpack_kept(from.at, part, slot, first / 4, factor, place);
+            } else {
+                unpack_packed(from.at, part, slot, first / 4, factor, place);
+            }
+        } else if (first < ROW_QUADS) {
             float scale = factor * Floats(chunk).at[scale_at(part, slot, first / 4)];
             uvec2 values[4];
             [[unroll]] for (uint i = 0; i < 4; i++) {
@@ -172,9 +222,15 @@ void unpack_slab(Eights chunk, uint part, uint first_slot, uint slab, float fact
     }
 }
 
-void unpack_keys(Eights chunk, uint kv_head, uint first_slot, uint slab) {
-    unpack_slab(chunk, kv_head, first_slot, slab, 1.0 / KEY_SHARE);
+void unpack_keys(Chunk chunk, uint kept, uint kv_head, uint first_slot, uint slab) {
+    unpack_slab(chunk, kept, kv_head, first_slot, slab, 1.0 / KEY_SHARE);
     barrier();
+}
+
+// The same for values. Those that are rotated are made as much smaller as keys are.
+void unpack_values(Chunk chunk, uint kept, uint kv_head, uint first_slot, uint slab) {
+    float factor = has(PACKS) ? 1.0 / KEY_SHARE : 1.0;
+    unpack_slab(chunk, kept, value_part(kv_head), first_slot, slab, factor);
 }
 
 // Tile `k` of the keys of 16 positions, `t` after `first_slot`.
@@ -198,16 +254,82 @@ MatrixA load_query(uint lane, uint k) {
     return query;
 }
 
+// Works out what the scores of all rows have for what was taken out of the keys of chunks
+// `first` to `last`, as far as they are packed, for `MEANS` chunks at most. The matrix units
+// score those means as if they were keys. Each is there as two half floats, of which the
+// second is what the first one leaves, and the sums are floats. Loading the means for each
+// row anew took a tenth of a long prompt's time. A member of a row's team gets the scores
+// of every `TEAM`th chunk.
+void score_means(Row row, uint kv_head, uint first, uint last, uint line, uint member,
+                 out float found[4]) {
+    MatrixF scored[OWN_LANES];
+    [[unroll]] for (uint i = 0; i < OWN_LANES; i++) {
+        scored[i] = MatrixF(0.0);
+    }
+    [[dont_unroll]] for (uint slab = 0; slab < SLABS; slab++) {
+        [[unroll]] for (uint n = 0; n < SLAB / 4; n++) {
+            uint i = gl_LocalInvocationIndex + n * WIDTH;
+            uint chunk = i % MEANS;
+            uint four = 4 * SLAB * slab + i / MEANS;
+            vec4 mean = vec4(0.0);
+            if (four < 4 * TILES && first + chunk <= last) {
+                Chunk place = chunk_of(row, first + chunk);
+                if (is_packed(place)) {
+                    uint at = center_of(all_parts(), kv_head) / 4 + four;
+                    mean = Vecs(place.at).at[at] / KEY_SHARE;
+                }
+            }
+            // The first has ten bits of it. It is made by hand for the reason that
+            // `matmul.comp` gives.
+            ivec4 power;
+            frexp(mean, power);
+            vec4 unit = ldexp(vec4(1.0), max(power, ivec4(-13)) - 10);
+            vec4 high = round(mean / unit) * unit;
+            unpacked[chunk * SLAB_ROW + i / MEANS] = f16vec4(high);
+            unpacked[(MEANS + chunk) * SLAB_ROW + i / MEANS] = f16vec4(mean - high);
+        }
+        barrier();
+        [[dont_unroll]] for (uint n = 0; n < SLAB_TILES; n++) {
+            uint k = slab * SLAB_TILES + n;
+            if (k >= TILES) {
+                break;
+            }
+            MatrixB means;
+            coopMatLoad(means, unpacked, 4 * n, SLAB_ROW, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0; i < OWN_LANES; i++) {
+                uint lane = gl_SubgroupID + i * SUBGROUPS;
+                if (lane < LANES) {
+                    scored[i] = coopMatMulAdd(load_query(lane, k), means, scored[i]);
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0; i < OWN_LANES; i++) {
+        uint lane = gl_SubgroupID + i * SUBGROUPS;
+        if (lane < LANES) {
+            coopMatStore(scored[i], factors, 16 * lane * FACTOR_ROW, FACTOR_ROW,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        uint at = line * FACTOR_ROW + i * TEAM + member;
+        found[i] = i * TEAM < MEANS ? HEADROOM * (factors[at] + factors[at + MEANS]) : 0.0;
+    }
+}
+
 // Scores 64 positions of a chunk, from `first_slot` on, for all rows. What is stored
 // is `HEADROOM` times smaller.
-void score(Halves chunk, uint kv_head, uint first_slot) {
+void score(Chunk from, uint kept, uint kv_head, uint first_slot) {
+    Halves chunk = Halves(from.at);
     MatrixC scored[OWN_BLOCKS * LANES];
     [[unroll]] for (uint i = 0; i < OWN_BLOCKS * LANES; i++) {
         scored[i] = MatrixC(0.0);
     }
     [[unroll]] for (uint slab = 0; slab < SLABS; slab++) {
         if (UNPACKS) {
-            unpack_keys(Eights(chunk), kv_head, first_slot, slab);
+            unpack_keys(from, kept, kv_head, first_slot, slab);
         }
         [[unroll]] for (uint own = 0; own < OWN_BLOCKS; own++) {
             uint t = 16 * (gl_SubgroupID + own * SUBGROUPS);
@@ -241,14 +363,15 @@ void score(Halves chunk, uint kv_head, uint first_slot) {
 // This is rare, and written to take few registers, which are reserved for it even so.
 // It does 16 rows at a time, and its loops stay loops. Unrolled, they would load all
 // tiles of the keys ahead.
-void score_again(Halves chunk, uint kv_head, uint first_slot) {
+void score_again(Chunk place, uint kept, uint kv_head, uint first_slot) {
+    Halves chunk = Halves(place.at);
     [[dont_unroll]] for (uint i = 0; i < OWN_BLOCKS * LANES; i++) {
         uint lane = i % LANES;
         uint t = 16 * (gl_SubgroupID + i / LANES * SUBGROUPS);
         MatrixF scored = MatrixF(0.0);
         [[dont_unroll]] for (uint k = 0; k < TILES; k++) {
             if (UNPACKS && k % SLAB == 0) {
-                unpack_keys(Eights(chunk), kv_head, first_slot, k / SLAB);
+                unpack_keys(place, kept, kv_head, first_slot, k / SLAB);
             }
             MatrixB keys = load_keys(chunk, kv_head, first_slot, t, k);
             scored = coopMatMulAdd(load_query(lane, k), keys, scored);
@@ -279,10 +402,10 @@ struct Found {
 };
 
 // Turns a row's scores of block `b` into weights, and says what its sums have to be
-// scaled by. The scores are `factor` times what is stored, and `from`. Returns whether
-// half floats are too coarse for them.
+// scaled by. The scores are `factor` times what is stored, and `from`. Of that, `shift` was
+// added up in floats. Returns whether half floats are too coarse for the rest.
 bool weigh(inout Found found, Row row, uvec2 range, uint b, uint line, uint member, float factor,
-           float from, float slope) {
+           float from, float shift, float slope) {
     float own_scores[EACH];
     float best = -1e30;
     [[unroll]] for (uint i = 0; i < EACH; i++) {
@@ -304,8 +427,8 @@ bool weigh(inout Found found, Row row, uvec2 range, uint b, uint line, uint memb
     // Scores that are smaller than the largest by 16 have no weight to speak of. Sums of
     // half floats may be wrong by about 1/128 of themselves in heads of 256. A row that
     // sees nothing of the block has nothing to do again.
-    bool coarse = best > -1e29 && abs(best) > EXACT_TO
-        && best > found.top - 16.0 - abs(best) / 128.0;
+    float rough = abs(has(SOFTCAP) ? best : best - shift);
+    bool coarse = best > -1e29 && rough > EXACT_TO && best > found.top - 16.0 - rough / 128.0;
     best = max(best, found.top);
     float shrink = exp(found.top - best);
     found.top = best;
@@ -366,30 +489,52 @@ void main() {
         found = Found(rare.sinks.at[head], member == 0 ? 1.0 : 0.0);
     }
 
+    Chunk place;
+    // What was taken out of the keys adds `shift` to the scores of a chunk. An invocation
+    // has those of some chunks ahead.
+    float shift = 0.0;
+    float means[4];
     for (uint b = first_block; b <= last_block; b++) {
-        Halves chunk = Halves(row.table.at[layer * row.stride + b / 4]);
         uint first_slot = b % 4 * BLOCK;
+        if (first_slot == 0 || b == first_block) {
+            place = chunk_of(row, b / 4);
+            if (has(PACKS)) {
+                uint c = b / 4;
+                if (c % MEANS == 0 || b == first_block) {
+                    score_means(row, kv_head, c / MEANS * MEANS, last_block / 4, line, member,
+                                means);
+                }
+                // The member that has it tells the others of its team.
+                shift = 0.0;
+                [[unroll]] for (uint i = 0; i < 4; i++) {
+                    shift += i * TEAM + member == c % MEANS ? means[i] : 0.0;
+                }
+                shift = team_add(shift);
+            }
+        }
+        Halves chunk = Halves(place.at);
+        uint kept = b == 0 ? KEPT : 0;
         // The scores are `factor` times what is stored, and `from`.
         Found before = found;
         float factor = HEADROOM;
-        float from = 0.0;
+        float from = shift;
         for (bool once_more = false;; once_more = true) {
             if (once_more) {
                 factor = 1.0;
                 from = found.top;
                 found = before;
-                set_factors(line, member, from);
+                set_factors(line, member, from - shift);
                 barrier();
-                score_again(chunk, kv_head, first_slot);
+                score_again(place, kept, kv_head, first_slot);
             } else {
-                score(chunk, kv_head, first_slot);
+                score(place, kept, kv_head, first_slot);
             }
             barrier();
-            if (weigh(found, row, range, b, line, member, factor, from, slope)) {
+            if (weigh(found, row, range, b, line, member, factor, from, shift, slope)) {
                 atomicMax(again, b + 1);
             }
             if (UNPACKS) {
-                unpack_slab(Eights(chunk), value_part(kv_head), first_slot, 0, 1.0);
+                unpack_values(place, kept, kv_head, first_slot, 0);
             }
             barrier();
             if (once_more || again != b + 1) {
@@ -404,7 +549,7 @@ void main() {
         }
         [[unroll]] for (uint slab = 0; slab < SLABS; slab++) {
             if (slab > 0) {
-                unpack_slab(Eights(chunk), value_part(kv_head), first_slot, slab, 1.0);
+                unpack_values(place, kept, kv_head, first_slot, slab);
                 barrier();
             }
             [[unroll]] for (uint t = 0; t < 4; t++) {
@@ -477,7 +622,8 @@ void main() {
                 uint from = line * SCORE_ROW + i;
                 vec2 value = vec2(scores[from], scores[from + 1]) * scale;
                 uint at = head * DIM + j;
-                if (has(GATES)) {
+                // Gates of elements wait for `turn.comp` where the values are rotated.
+                if (has(GATES) && !has(PACKS)) {
                     value *= vec2(element_gate(batch_row, at, 1.0),
                                   element_gate(batch_row, at + 1, 1.0));
                 }

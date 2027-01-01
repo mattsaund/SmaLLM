@@ -71,12 +71,16 @@ pub enum Kernel {
     Embed,
     /// Writes keys and values to the cache.
     Cache,
+    /// Packs 8-bit keys and values into 4 bits, or opens them again.
+    Pack,
     /// Makes the queries that [`AttendMany`](Self::AttendMany) reads.
     Query,
     /// Attention.
     Attend,
     /// Attention of many rows of one conversation, with cooperative matrices.
     AttendMany,
+    /// Rotates back what that adds up where the values of the cache are rotated.
+    Turn,
     /// Chooses the experts of each row from its router's scores.
     Choose,
     /// Sorts the pairs of a row and an expert by expert, for the matrix

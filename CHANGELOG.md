@@ -42,9 +42,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   `conversation.item.truncate` a client says how much of an answer was heard.
 - **Long contexts slow graphics cards down less.** With 16,000 tokens in the context, an
   RTX 4070 generates 175 tokens a second with Qwen3 0.6B in place of 116, and 286 with
-  Llama 3.2 1B in place of 211. With `--cache-type q8` it is 225 and 320. A prompt of
-  16,000 tokens is read at 21,700 tokens a second with Qwen3 in place of 15,600, and at
-  20,500 with Llama in place of 18,200. This is for Vulkan.
+  Llama 3.2 1B in place of 211. With `--cache-type q8` it is 225 and 320, and with `q4`
+  254 and 302. A prompt of 16,000 tokens is read at 21,700 tokens a second with Qwen3 in
+  place of 15,600, and at 20,500 with Llama in place of 18,200. This is for Vulkan.
 - **A prompt that fits into the context stays whole.** One that took more than three
   quarters of it lost its oldest tokens, so that a quarter was left for the answer. 256
   tokens are enough for that now, or as many as the request allows.
@@ -212,10 +212,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   card, and are only made where that is a small part of what is free. With `--batch`,
   `--repeatable` or `smallm batch` all batches have the same size as before.
 - **The key/value cache takes 44 percent less memory on graphics cards** with
-  `--cache-type q8`, which is also what a llama-server's `-ctk q8_0 -ctv q8_0` asks for.
-  Until now such a command was refused with a card named, and ran on the CPU without.
-  Keys and values are rounded as on the CPU, and a saved context goes on in either place.
-  This is for Vulkan.
+  `--cache-type q8`, and 70 percent less in a long context with `--cache-type q4`. 4,160
+  tokens of Qwen3 0.6B take 281 and 151 MB in place of 499. Those are also what a
+  llama-server's `-ctk q8_0 -ctv q8_0` and `-ctk q4_0 -ctv q4_0` ask for. Until now such a
+  command was refused with a card named, and ran on the CPU without. Keys and values are
+  rounded as on the CPU, and a saved context goes on in either place. This is for Vulkan.
 - **Less memory on a graphics card for the same batches.** What a network's activation
   makes takes the place of what it read.
 - **Qwen3-VL's encoder begins sooner.** The learned positions of its patches are

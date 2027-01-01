@@ -46,7 +46,7 @@ fn workgroups_share_out_long_contexts() {
         exact.eval(&tokens[..1530]).unwrap();
         let mut caches = vec![CacheType::F16];
         if gpu::has(&info, Feature::SmallCache) {
-            caches.push(CacheType::Q8);
+            caches.extend([CacheType::Q8, CacheType::Q4]);
         }
         let on_card = |cache| {
             let mut card = session_with(&model, 512, Some(info.clone()), cache);
@@ -77,7 +77,11 @@ fn workgroups_share_out_long_contexts() {
         }
         let errors: Vec<_> = cards.iter().map(|card| (card.0, card.3)).collect();
         println!("{name:12} {errors:.4?}");
-        let most = |cache: CacheType| if cache == CacheType::Q8 { 0.03 } else { 0.01 };
+        let most = |cache: CacheType| match cache {
+            CacheType::Q4 => 0.2,
+            CacheType::Q8 => 0.03,
+            _ => 0.01,
+        };
         if errors.iter().any(|&(cache, error)| error > most(cache)) {
             bad.push(name);
         }

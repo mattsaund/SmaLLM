@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::gpu::{self, DeviceInfo, DeviceKind, Feature};
 use crate::model::Model;
 use crate::model::config::Config;
-use crate::model::kv::{CHUNK_POSITIONS, CacheType};
+use crate::model::kv::CacheType;
 use crate::model::rope::RopeTables;
 use crate::model::weights::FeedForward;
 
@@ -91,9 +91,10 @@ pub fn plan(
     let has = |feature| devices.iter().all(|info| gpu::has(info, feature));
     match wanted.cache {
         CacheType::F16 => {}
-        CacheType::Q8 if has(Feature::SmallCache) => {}
-        CacheType::Q8 => return Err(unsupported("a cache of 8-bit integers, with Metal")),
-        CacheType::Q4 => return Err(unsupported("a cache of 4-bit integers")),
+        CacheType::Q8 | CacheType::Q4 if has(Feature::SmallCache) => {}
+        CacheType::Q8 | CacheType::Q4 => {
+            return Err(unsupported("a cache of integers, with Metal"));
+        }
         CacheType::F32 => return Err(unsupported("a cache of 32-bit floats")),
     }
     // The inputs that layers have of their own are made where the first layer
@@ -228,13 +229,14 @@ pub fn most_rows(model: &Model, shares: &[Share], wanted: Wanted, rope: &RopeTab
     }
     let has = |feature| shares.iter().all(|share| gpu::has(&share.info, feature));
     let needs = |batch: usize| needs(model, Wanted { batch, ..wanted }, rope, (false, &has));
-    let usual = needs(batch).buffers;
+    let usual = needs(batch);
     let small = |rows: &usize| {
         let needs = needs(*rows);
         shares.iter().all(|share| {
-            let info = &share.info;
-            needs.of(&share.layers) <= budget(info)
-                && needs.buffers - usual <= info.available / SMALL_PART
+            let (info, layers) = (&share.info, &share.layers);
+            // The buffers grow, and so does what a cache of 4-bit integers has in 8 bits.
+            let more = needs.of(layers).saturating_sub(usual.of(layers));
+            needs.of(layers) <= budget(info) && more <= info.available / SMALL_PART
         })
     };
     let more = [MORE_ROWS, MORE_ROWS / 2].map(|times| times * batch);
@@ -307,7 +309,6 @@ fn needs(
     (native, has): (bool, &dyn Fn(Feature) -> bool),
 ) -> Needs {
     let (config, weights) = (model.config(), model.weights());
-    let chunks = wanted.n_ctx.div_ceil(CHUNK_POSITIONS).max(1) as u64;
     let rows = wanted.batch.next_multiple_of(256);
     // What experts sort their rows into, at most.
     let mut experts = 0;
@@ -335,7 +336,7 @@ fn needs(
             ty: wanted.cache,
         };
         let cache = match spec.owns_kv() {
-            true => shape.bytes() * chunks,
+            true => shape.bytes_for(wanted.n_ctx.max(1), wanted.batch),
             false => 0,
         };
         // A conversation's states, with the copies that are saved of them.

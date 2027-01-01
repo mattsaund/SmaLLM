@@ -324,7 +324,7 @@ seconds (llama.cpp 1.3 and 2.3).
 | Reasoning kept separate | Yes, by marks learned from the model's template | Yes, the same | Yes |
 | Speculative decoding | Lookup and the multi-token prediction of Qwen3.5 and NemoChonk (on by default), grammar, draft model, EAGLE-3, DFlash and three kinds made from it, Gemma 4's assistant | Draft model, EAGLE-3, DFlash and three kinds made from it, multi-token prediction of 20 architectures, five kinds of lookup | Draft models |
 | LoRA, control vectors | Yes, with scales per request, and adapters that tokens turn on (aLoRA). On graphics cards through Vulkan | Yes, the same | No (0.40 refuses adapters) |
-| Key/value cache | 32- or 16-bit floats, 8- or 4-bit integers, allocated on demand. On graphics cards 16-bit floats, and through Vulkan 8-bit integers | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
+| Key/value cache | 32- or 16-bit floats, 8- or 4-bit integers, allocated on demand. On graphics cards 16-bit floats, and through Vulkan 8- or 4-bit integers | Down to 4-bit, reserved up front | 16, 8 or 4 bits |
 | Save and restore a session | Yes | Yes | No |
 | Full context | Keeps the start or slides, keys rotated | Context shift | Truncation or shift |
 | Token probabilities | Yes, and scoring a prompt (`echo`) | Yes | Yes |

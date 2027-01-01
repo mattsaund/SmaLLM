@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::*;
+use crate::gpu::{self, DeviceChoice, DeviceInfo, Feature};
 use crate::model::kept::{IsWhole, Keeping, Kept};
 
 /// A file of its own for each test, which goes away with it.
@@ -157,76 +158,123 @@ fn a_context_comes_back_from_its_parts() {
     }
 }
 
+/// Models with every kind of cache: with windows, latent rows, and states beside them.
+const CACHES: [&str; 10] = [
+    "llama",
+    "gemma3",
+    "gpt-oss",
+    "deepseek2",
+    "deepseek32",
+    "minimax-m3",
+    "qwen35",
+    "mimo2",
+    "lfm2",
+    "granitehybrid",
+];
+
 #[test]
 fn every_kind_of_cache_comes_back_from_its_parts() {
+    let archs: Vec<(usize, &str)> = (0..).zip(CACHES).collect();
+    let all = [CacheType::F16, CacheType::F32, CacheType::Q8, CacheType::Q4];
+    on_every_core(&archs, |&(number, arch)| {
+        comes_back_from_its_parts(number, arch, &all, None);
+    });
+}
+
+/// The same for what is kept on a graphics card.
+#[test]
+#[ignore = "needs a GPU"]
+fn caches_on_a_card_come_back_from_their_parts() {
+    let Some(info) = gpu::test_device(0) else {
+        return;
+    };
+    let mut caches = vec![CacheType::F16];
+    if gpu::has(&info, Feature::SmallCache) {
+        caches.extend([CacheType::Q8, CacheType::Q4]);
+    }
+    let mut ran = 0;
+    for (number, arch) in CACHES.into_iter().enumerate() {
+        let done = comes_back_from_its_parts(number, arch, &caches, Some(&info));
+        println!("{arch:14} {done} of {} caches on the card", caches.len());
+        ran += usize::from(done == caches.len());
+    }
+    assert!(ran >= 5, "{ran} models");
+}
+
+/// Has a small model of this kind grow a context that is saved in parts, and looks whether
+/// it comes back. Returns with how many of the types of cache it did that on the device, or
+/// on the CPU if there is none.
+fn comes_back_from_its_parts(
+    number: usize,
+    arch: &'static str,
+    caches: &[CacheType],
+    device: Option<&DeviceInfo>,
+) -> usize {
     // Chunks of the cache are full, packed and freed on the way.
     let tokens = tokens(1000);
-    let archs = [
-        "llama",
-        "gemma3",
-        "gpt-oss",
-        "deepseek2",
-        "deepseek32",
-        "minimax-m3",
-        "qwen35",
-        "mimo2",
-        "lfm2",
-        "granitehybrid",
-    ];
-    let archs: Vec<(usize, &str)> = (0..).zip(archs).collect();
-    on_every_core(&archs, |&(number, arch)| {
-        let place = Place::new(arch);
-        // Heads and latent rows that fill whole groups of 32, as real ones do.
-        let mut spec = TinyModel::new(arch, TensorType::Q8_0);
-        spec.n_embd = 32 * spec.n_head;
-        if spec.kv_rank > 0 {
-            spec.kv_rank = 64 - spec.rope_dims;
+    let place = Place::new(arch);
+    // Heads and latent rows that fill whole groups of 32, as real ones do.
+    let mut spec = TinyModel::new(arch, TensorType::Q8_0);
+    spec.n_embd = 32 * spec.n_head;
+    if spec.kv_rank > 0 {
+        spec.kv_rank = 64 - spec.rope_dims;
+    }
+    let model = load(&spec);
+    let mut done = 0;
+    for (index, &cache) in caches.iter().enumerate() {
+        let what = format!("{arch} {}", cache.name());
+        // Batches that end within chunks, too. Every model and every type
+        // of cache has both sizes, if not with each other.
+        let batch = [100, 128][(number + index) % 2];
+        let config = SessionConfig {
+            n_ctx: 2048,
+            threads: 1,
+            batch,
+            cache,
+            device: match device {
+                Some(info) => DeviceChoice::Devices(vec![info.clone()]),
+                None => DeviceChoice::Cpu,
+            },
+            ..Default::default()
+        };
+        let new = || Session::new(Arc::clone(&model), config.clone()).unwrap();
+        // What cards cannot run is refused there. The CPU has a test of its own.
+        if device.is_some() && Session::new(Arc::clone(&model), config.clone()).is_err() {
+            continue;
         }
-        let model = load(&spec);
-        let caches = [CacheType::F16, CacheType::F32, CacheType::Q8, CacheType::Q4];
-        for (index, cache) in caches.into_iter().enumerate() {
-            let what = format!("{arch} {}", cache.name());
-            // Batches that end within chunks, too. Every model and every type
-            // of cache has both sizes, if not with each other.
-            let batch = [100, 128][(number + index) % 2];
-            let config = SessionConfig {
-                n_ctx: 2048,
-                threads: 1,
-                batch,
-                cache,
-                ..Default::default()
-            };
-            let new = || Session::new(Arc::clone(&model), config.clone()).unwrap();
-            let (mut session, kept) = (new(), place.kept(u64::MAX, None));
-            let mut saves = 0u8;
-            grow(&mut session, &tokens, batch, |session| {
-                saves += 1;
-                if saves % 4 == 2 {
-                    return None;
-                }
-                kept.save(session, &[saves]);
-                assert_eq!(kept.take_trouble(), None, "{what}");
-                let mut other = new();
-                let other = place.kept(0, None).restore(&mut other).map(|_| other);
-                other.filter(|_| saves < 16)
-            });
+        let (mut session, kept) = (new(), place.kept(u64::MAX, None));
+        let mut saves = 0u8;
+        grow(&mut session, &tokens, batch, |session| {
+            saves += 1;
+            if saves % 4 == 2 {
+                return None;
+            }
+            kept.save(session, &[saves]);
+            assert_eq!(kept.take_trouble(), None, "{what}");
             let mut other = new();
-            assert!(place.kept(0, None).restore(&mut other).is_some(), "{what}");
-            go_on_alike(&mut session, &mut other, &what);
-            // It takes no more memory than the first one. Copies to go back to
-            // are the only thing that it lacks.
-            for session in [&mut session, &mut other] {
-                session.start_answer();
-                session.eval(&[5]).unwrap();
-            }
-            let (had, has) = (session.cache_bytes(), other.cache_bytes());
-            match ["qwen35", "lfm2", "granitehybrid"].contains(&arch) {
-                true => assert!(has <= had, "{what}: {has} of {had}"),
-                false => assert_eq!(has, had, "{what}"),
-            }
-            kept.clear();
+            let other = place.kept(0, None).restore(&mut other).map(|_| other);
+            other.filter(|_| saves < 16)
+        });
+        // The last of those may have been left out.
+        kept.save(&session, &[saves]);
+        let mut other = new();
+        assert!(place.kept(0, None).restore(&mut other).is_some(), "{what}");
+        go_on_alike(&mut session, &mut other, &what);
+        // It takes no more memory than the first one. Copies to go back to
+        // are the only thing that it lacks.
+        for session in [&mut session, &mut other] {
+            session.start_answer();
+            session.eval(&[5]).unwrap();
         }
-    });
+        let (had, has) = (session.cache_bytes(), other.cache_bytes());
+        match ["qwen35", "lfm2", "granitehybrid"].contains(&arch) {
+            true => assert!(has <= had, "{what}: {has} of {had}"),
+            false => assert_eq!(has, had, "{what}"),
+        }
+        kept.clear();
+        done += 1;
+    }
+    done
 }
 
 #[test]

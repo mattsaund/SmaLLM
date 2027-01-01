@@ -13,14 +13,14 @@ fn with_scores_near(score: f32, head_dim: usize) -> TinyModel {
 }
 
 /// Many rows at once give logits that are as near to those of an exact cache as the CPU's
-/// are with the same kind of cache. Bytes are coarse themselves for keys like these.
+/// are with the same kind of cache. Integers are coarse themselves for keys like these.
 #[test]
 #[ignore = "needs a GPU"]
 fn large_scores_are_as_exact_as_on_the_cpu() {
     let Some(info) = device() else { return };
     let mut caches = vec![CacheType::F16];
     if gpu::has(&info, Feature::SmallCache) {
-        caches.push(CacheType::Q8);
+        caches.extend([CacheType::Q8, CacheType::Q4]);
     }
     let mut bad = Vec::new();
     for head_dim in [32, 64, 128, 256] {
@@ -43,7 +43,9 @@ fn large_scores_are_as_exact_as_on_the_cpu() {
             };
             for &cache in &caches {
                 let cpu = error(logits(64, None, cache));
-                let card = error(logits(512, Some(info.clone()), cache));
+                // Pages are packed between batches, so those are short where it matters.
+                let batch = if cache == CacheType::Q4 { 64 } else { 512 };
+                let card = error(logits(batch, Some(info.clone()), cache));
                 println!("{head_dim:3} {score:6} {cache:?} {cpu:.4} {card:.4}");
                 if card > (1.5 * cpu).max(0.01) {
                     bad.push((head_dim, score, cache, cpu, card));
@@ -57,6 +59,9 @@ fn large_scores_are_as_exact_as_on_the_cpu() {
 /// The rows of a prompt are the same to the last bit in batches of any size, as long as half
 /// floats are exact enough for their scores. So no group of rows is computed a second time
 /// because it has room left, or because some of its rows see less than the others.
+///
+/// This cannot hold for a cache of 4-bit integers. It packs pages between batches, and a row
+/// sees more of them packed where batches are short.
 #[test]
 #[ignore = "needs a GPU"]
 fn the_size_of_a_batch_changes_no_digit() {

@@ -804,7 +804,8 @@ impl Runner {
             })
             .collect();
         let n_layer = self.model.config.n_layer;
-        DeviceCache::new(&self.device, n_layer, &shapes, &self.layout)
+        let rows = self.buffers.batch.max(self.buffers.shown);
+        DeviceCache::new(&self.device, n_layer, &shapes, &self.layout, rows)
     }
 
     /// Runs the layers on a batch of rows. `per_layer` has what the CPU gives
@@ -826,7 +827,7 @@ impl Runner {
         assert!(count <= most, "a batch that fits");
         for part in parts.iter_mut() {
             let end = part.first_position + part.tokens.len();
-            part.cache.reserve(part.first_position, end)?;
+            part.cache.begin_step(part.first_position, end)?;
         }
         let shape = Shape {
             rows: count,

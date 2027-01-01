@@ -1,0 +1,69 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+#include "heads.glsl"
+
+// Rotates back what `attend_many.comp` adds up where the values of the cache are rotated.
+// A workgroup does some rows of one head. Gates of single elements follow here, since they
+// could not come before.
+
+// Rows of a workgroup, as many as `turned_rows` in `record.rs` finds room for.
+layout(constant_id = 4) const uint ROWS = 16;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict buffer Pairs {
+    uint at[];
+};
+
+shared float values[ROWS * DIM];
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint first = gl_WorkGroupID.y * ROWS;
+    // Heads have an even width.
+    for (uint n = gl_LocalInvocationIndex; n < ROWS * DIM / 2; n += WIDTH) {
+        uint row = first + 2 * n / DIM;
+        vec2 pair = vec2(0.0);
+        if (row < rows_in_batch) {
+            pair = unpackHalf2x16(Pairs(result).at[result_pair(row, head * DIM + 2 * n % DIM)]);
+        }
+        values[2 * n] = pair.x;
+        values[2 * n + 1] = pair.y;
+    }
+    barrier();
+    // As in `turn_rows`, up to three bits at a time. An invocation does all elements that
+    // belong together, so they can take their own place.
+    [[unroll]] for (uint apart = 1; apart < TURN; apart *= 8) {
+        uint count = min(TURN / apart, 8);
+        for (uint n = gl_LocalInvocationIndex; n < ROWS * DIM / count; n += WIDTH) {
+            uint at = n / apart * apart * count + n % apart;
+            float had[8];
+            for (uint i = 0; i < count; i++) {
+                had[i] = values[at + i * apart];
+            }
+            for (uint i = 0; i < count; i++) {
+                float sum = 0.0;
+                for (uint j = 0; j < count; j++) {
+                    sum += (bitCount(i & j) & 1) == 0 ? had[j] : -had[j];
+                }
+                values[at + i * apart] = sum;
+            }
+        }
+        barrier();
+    }
+    for (uint n = gl_LocalInvocationIndex; n < ROWS * DIM / 2; n += WIDTH) {
+        uint row = first + 2 * n / DIM;
+        uint column = head * DIM + 2 * n % DIM;
+        if (row < rows_in_batch) {
+            // They were `KEY_SHARE` times smaller, and one rotation after the other makes
+            // them `TURN` times as large.
+            vec2 pair = vec2(values[2 * n], values[2 * n + 1]) * (KEY_SHARE / float(TURN));
+            if (has(GATES)) {
+                pair *= vec2(element_gate(row, column, 1.0), element_gate(row, column + 1, 1.0));
+            }
+            Pairs(result).at[result_pair(row, column)] = packHalf2x16(pair);
+        }
+    }
+}

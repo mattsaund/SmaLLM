@@ -1,0 +1,255 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+#include "chunks.glsl"
+
+// Packs a full chunk of bytes into 4-bit integers, or opens a packed one that is to be
+// written to again. A workgroup does one part: the keys of a head, or its values.
+//
+// It rounds as the CPU does (`Chunk::pack` in `kv.rs` and `Kernels::to_q4`). What the keys
+// of a head have in common is taken out of them: it adds the same to the scores of all of
+// them, so attention adds it once. Each group of 32 elements takes the best of eight
+// scales. Rows that were packed before, and have not changed since, get the bits that
+// they had then.
+
+// Whether to open the chunk.
+layout(constant_id = 3) const uint OPENS = 0;
+
+const uint WIDTH = 128;
+// Groups of four elements in a row.
+const uint FOURS = 4 * TILES;
+// Invocations that share out the rows to find the mean of four elements.
+const uint SHARES = FOURS < WIDTH ? WIDTH / FOURS : 1;
+
+// Words, and not floats, whose bits drivers may change.
+layout(buffer_reference, scalar, buffer_reference_align = 4) restrict buffer Bits {
+    uint at[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    // The chunk in bytes, and in 4-bit integers.
+    Bits open;
+    Bits packed;
+    // What it was packed as before, if `same` is not zero.
+    Words was;
+    // Rows from the first on that are as they were then.
+    uint same;
+    // Keys and values of all heads, and how many of those are keys.
+    uint parts;
+    uint keys;
+    // The first rows, which stay bytes: `KEPT` or none.
+    uint kept;
+};
+
+// How much of the way to the element furthest from zero the 8 steps on its side cover, in
+// each attempt.
+const float REACHES[8] = float[](1.06, 0.985, 0.91, 0.835, 0.76, 0.685, 0.61, 0.535);
+
+// Each invocation's share of the sums, and then the mean.
+shared vec4 center[FOURS > WIDTH ? FOURS : WIDTH];
+
+// Four elements of a row of bytes.
+vec4 load_four(uint part, uint slot, uint four) {
+    float scale = uintBitsToFloat(open.at[scale_of(parts, part, slot, four / 8)]);
+    return scale * four_bytes(open.at[2 * key_at(part, slot, four / 2) + four % 2]);
+}
+
+// The element of a group that is furthest from zero. One above zero counts where two are
+// as far.
+float furthest_of(vec4 values[8]) {
+    vec4 above = vec4(0.0);
+    vec4 below = vec4(0.0);
+    for (uint i = 0; i < 8; i++) {
+        above = max(above, values[i]);
+        below = max(below, -values[i]);
+    }
+    float most = max(max(above.x, above.y), max(above.z, above.w));
+    float least = max(max(below.x, below.y), max(below.z, below.w));
+    return least > most ? -least : most;
+}
+
+// Rounds a group to integers from 0 to 15, which stand for -8 to 7. Returns the bits of
+// their scale in the lower half of a word.
+uint pack_group(vec4 values[8], out uvec4 words) {
+    words = uvec4(0x88888888u);
+    // The end that reaches further is below zero, where there is one more integer.
+    float furthest = furthest_of(values);
+    if (furthest == 0.0) {
+        return 0;
+    }
+    // With the best scale for the integers of an attempt, the squared error is that of the
+    // values less `taken`.
+    float most = 0.0;
+    float inverse = -8.0 / (furthest * REACHES[0]);
+    float scale = 0.0;
+    for (uint i = 0; i < 8; i++) {
+        float attempt = -8.0 / (furthest * REACHES[i]);
+        float products = 0.0;
+        float squares = 0.0;
+        for (uint n = 0; n < 8; n++) {
+            vec4 codes = clamp(roundEven(values[n] * attempt), -8.0, 7.0);
+            products += dot(values[n], codes);
+            squares += dot(codes, codes);
+        }
+        float taken = products * products / squares;
+        if (taken > most) {
+            most = taken;
+            inverse = attempt;
+            scale = products / squares;
+        }
+    }
+    words = uvec4(0);
+    for (uint n = 0; n < 8; n++) {
+        uvec4 codes = uvec4(clamp(roundEven(values[n] * inverse), -8.0, 7.0) + 8.0);
+        uint four = codes.x | codes.y << 8 | codes.z << 16 | codes.w << 24;
+        words[n % 4] |= four << (n < 4 ? 0 : 4);
+    }
+    return (floatBitsToUint(scale) + 0x8000u) >> 16;
+}
+
+// Four numbers up to 127 in size as bytes.
+uint in_bytes(vec4 values) {
+    uvec4 codes = uvec4(ivec4(roundEven(values))) & 255u;
+    return codes.x | codes.y << 8 | codes.z << 16 | codes.w << 24;
+}
+
+// Finds the mean of the keys of a head, or what it was when they were packed before.
+void find_center(uint part) {
+    uint own = gl_LocalInvocationIndex;
+    for (uint first = 0; first < FOURS; first += WIDTH) {
+        uint four = first + own % FOURS;
+        uint share = own / FOURS;
+        vec4 sum = vec4(0.0);
+        if (part < keys && same == 0 && four < FOURS && share < SHARES) {
+            for (uint slot = share; slot < 256; slot += SHARES) {
+                if (slot >= kept) {
+                    sum += load_four(part, slot, four);
+                }
+            }
+        }
+        if (first + own < max(FOURS, WIDTH)) {
+            center[first + own] = sum;
+        }
+    }
+    barrier();
+    for (uint four = own; four < FOURS; four += WIDTH) {
+        vec4 sum = vec4(0.0);
+        uint at = center_of(parts, part) + 4 * four;
+        if (part < keys) {
+            if (same > 0) {
+                sum = uintBitsToFloat(uvec4(was.at[at], was.at[at + 1], was.at[at + 2], was.at[at + 3]));
+            } else {
+                for (uint share = 0; share < SHARES; share++) {
+                    sum += center[four + share * FOURS];
+                }
+                sum /= float(256 - kept);
+            }
+            uvec4 bits = floatBitsToUint(sum);
+            for (uint i = 0; i < 4; i++) {
+                packed.at[at + i] = bits[i];
+            }
+        }
+        // Nobody else reads this place. Each invocation adds up the shares of other
+        // elements.
+        center[four] = sum;
+    }
+    barrier();
+}
+
+void pack_part(uint part) {
+    find_center(part);
+    // Two groups at a time, whose scales share a word.
+    for (uint pair = gl_LocalInvocationIndex; pair < 128 * GROUPS; pair += WIDTH) {
+        uint scales = 0;
+        for (uint i = 0; i < 2; i++) {
+            uint slot = (2 * pair + i) / GROUPS;
+            uint group = (2 * pair + i) % GROUPS;
+            uint at = 4 * packed_at(part, slot, group);
+            uvec4 words = uvec4(0);
+            uint bits = 0;
+            if (slot < same) {
+                words = uvec4(was.at[at], was.at[at + 1], was.at[at + 2], was.at[at + 3]);
+                bits = was.at[packed_scale_of(parts, part, slot, group) / 2] >> (16 * i) & 0xffffu;
+            } else if (slot >= kept) {
+                vec4 values[8];
+                for (uint n = 0; n < 8; n++) {
+                    uint four = 8 * group + n;
+                    values[n] = vec4(0.0);
+                    if (four < FOURS) {
+                        values[n] = load_four(part, slot, four) - center[four];
+                    }
+                }
+                bits = pack_group(values, words);
+            }
+            for (uint n = 0; n < 4; n++) {
+                packed.at[at + n] = words[n];
+            }
+            scales |= bits << (16 * i);
+        }
+        packed.at[packed_scale_of(parts, part, 0, 0) / 2 + pair] = scales;
+    }
+    // The rows that stay bytes.
+    for (uint n = gl_LocalInvocationIndex; n < kept * FOURS; n += WIDTH) {
+        uint slot = n / FOURS;
+        uint four = n % FOURS;
+        packed.at[4 * kept_of(parts, keys, part, slot, 0) + four]
+            = open.at[2 * key_at(part, slot, four / 2) + four % 2];
+        if (four % 8 == 0) {
+            packed.at[kept_scale_of(parts, keys, part, slot, four / 8)]
+                = open.at[scale_of(parts, part, slot, four / 8)];
+        }
+    }
+}
+
+// Makes bytes of a part again. They are rotated already.
+void open_part(uint part) {
+    for (uint n = gl_LocalInvocationIndex; n < 256 * GROUPS; n += WIDTH) {
+        uint slot = n / GROUPS;
+        uint group = n % GROUPS;
+        uint at = 4 * packed_at(part, slot, group);
+        uint scale_at = packed_scale_of(parts, part, slot, group);
+        float scale = half_word(packed.at[scale_at / 2], scale_at % 2) / 16.0;
+        uvec4 words = uvec4(packed.at[at], packed.at[at + 1], packed.at[at + 2], packed.at[at + 3]);
+        uvec4 lower = lower_halves(words);
+        uvec4 upper = upper_halves(words);
+        vec4 values[8];
+        for (uint i = 0; i < 8; i++) {
+            uint four = 8 * group + i;
+            values[i] = vec4(0.0);
+            if (four < FOURS) {
+                values[i] = scale * four_bytes(i < 4 ? lower[i] : upper[i % 4]);
+                if (part < keys) {
+                    uint from = center_of(parts, part) + 4 * four;
+                    values[i] += uintBitsToFloat(uvec4(packed.at[from], packed.at[from + 1],
+                                                       packed.at[from + 2], packed.at[from + 3]));
+                }
+                if (slot < kept) {
+                    float kept_scale = uintBitsToFloat(
+                        packed.at[kept_scale_of(parts, keys, part, slot, group)]);
+                    values[i] = kept_scale
+                        * four_bytes(packed.at[4 * kept_of(parts, keys, part, slot, 0) + four]);
+                }
+            }
+        }
+        float wide = abs(furthest_of(values)) / 127.0;
+        float inverse = wide > 0.0 ? 1.0 / wide : 0.0;
+        open.at[scale_of(parts, part, slot, group)] = floatBitsToUint(wide);
+        for (uint i = 0; i < 8; i++) {
+            uint four = 8 * group + i;
+            if (four < FOURS) {
+                open.at[2 * key_at(part, slot, four / 2) + four % 2] = in_bytes(values[i] * inverse);
+            }
+        }
+    }
+}
+
+void main() {
+    if (OPENS > 0) {
+        open_part(gl_WorkGroupID.x);
+    } else {
+        pack_part(gl_WorkGroupID.x);
+    }
+}

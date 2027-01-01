@@ -1251,6 +1251,19 @@ where the rows stand, the rotary tables and the tokens.
   would, and the scales of a layer follow them. A prompt's shader unpacks 64 positions
   of a head at a time into shared memory, where the matrix units take them as half
   floats. Queries are not rounded there.
+- **Pages are packed into 4 bits** with `--cache-type q4`, by the rules of the CPU's
+  cache: once a page is full and 32 positions follow it, with the same attempts for
+  each scale, and with the mean taken out of its keys. `pack.comp` does that before the
+  step that needs it, a head at a time. The packed page has memory of its own, and the
+  open one serves the next page. So a conversation has two or three pages of 8 bits
+  while it answers, and as many as a batch is long while its prompt is read. The lowest
+  bit of a page's address in the table says whether it is packed. What was taken out of
+  the keys adds the same to all scores that a row has in a page. A single row works that
+  out once for each page, and for a prompt the matrix units do so for eight pages at a
+  time. Values are rotated in this cache. What attention makes of them is rotated back,
+  which `turn.comp` does after the matrix units. A page that is written to again is
+  opened first, and the packed one is kept until the rows that stayed are packed again,
+  so that they get the same bits.
 - **Rows of a prompt share what they read of the cache.** At a long context a prompt's
   time goes into loading keys and values, so a workgroup does 64 rows of a head at
   once. Their queries are in shared memory, since the registers have room for half as

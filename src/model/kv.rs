@@ -46,11 +46,11 @@ pub const HEAD_POSITIONS: usize = CHUNK_POSITIONS;
 /// Positions that follow a full chunk before a cache of 4-bit integers packs
 /// it. A step takes back fewer guesses than this, so a chunk that is packed
 /// is not written to again right after.
-const PACK_AFTER: usize = 32;
+pub const PACK_AFTER: usize = 32;
 
 /// Rows at the start of the context that stay in 8-bit integers when the rest
 /// of their chunk is packed.
-const KEPT_ROWS: usize = 4;
+pub const KEPT_ROWS: usize = 4;
 
 /// What the cache stores keys and values as.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -876,8 +876,11 @@ impl KvCache {
             let mut looked_at = last.into_iter().chain(begun);
             // The heads of a layer are packed at the same time.
             let head = self.heads[shape.heads()].first();
-            head.is_none_or(|head| {
-                looked_at.all(|chunk| !head.keys.get(chunk).is_some_and(|keys| keys.was_packed()))
+            looked_at.all(|chunk| {
+                let here = head.and_then(|head| head.keys.get(chunk));
+                let mut devices = self.devices.iter();
+                !here.is_some_and(|keys| keys.was_packed())
+                    && !devices.any(|device| device.was_packed(chunk))
             })
         };
         self.layers.iter().all(is_as_left)
@@ -1028,7 +1031,10 @@ impl KvCache {
             }
             let mut held = self.held(layer);
             if since > 0 {
-                let first = self.changed(shape, since);
+                let first = match device {
+                    Some(device) => device.changed(layer, since),
+                    None => self.changed(shape, since),
+                };
                 held.iter_mut()
                     .for_each(|range| range.start = range.start.max(first));
                 if self.windows[layer] > 0 {
