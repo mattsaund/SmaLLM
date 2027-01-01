@@ -120,22 +120,23 @@ vec4 stream(uint row, uint i, uint s) {
 // The router's scores of the hidden state of a row, through a tanh.
 void route(uint row, out float modes[N]) {
     uint count = width / 4;
-    float sums[N + 1];
+    vec4 added[N + 1];
     [[unroll]] for (uint k = 0; k <= N; k++) {
-        sums[k] = 0.0;
+        added[k] = vec4(0.0);
     }
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
         vec4 value = x.at[row * count + i];
-        sums[N] += dot(value, value);
+        added[N] = fma(value, value, added[N]);
         value *= router_gain.at[i];
         [[unroll]] for (uint k = 0; k < N; k++) {
             uint at = k * router_stride + 4 * i;
             vec4 weights = vec4(router.at[at], router.at[at + 1], router.at[at + 2], router.at[at + 3]);
-            sums[k] += dot(value, weights);
+            added[k] = fma(value, weights, added[k]);
         }
     }
+    float sums[N + 1];
     [[unroll]] for (uint k = 0; k <= N; k++) {
-        sums[k] = workgroup_add(sums[k]);
+        sums[k] = workgroup_add(sum_of(added[k]));
     }
     float scale = inversesqrt(sums[N] / float(width) + eps) * factor;
     [[unroll]] for (uint k = 0; k < N; k++) {
@@ -147,19 +148,19 @@ void route(uint row, out float modes[N]) {
 float coefficient(uint row, float modes[N]) {
     float sum = 0.0;
     [[unroll]] for (uint k = 0; k < N; k++) {
-        sum += coefs.at[row * 32 + k] * modes[k];
+        sum = fma(coefs.at[row * 32 + k], modes[k], sum);
     }
     return sum;
 }
 
 // What an RMS norm of a row of `first` scales it by.
 float first_norm(uint row) {
-    float sum = 0.0;
+    vec4 sum = vec4(0.0);
     for (uint i = gl_LocalInvocationIndex; i < width / 4; i += 128) {
         vec4 value = first_at(row, i, 0);
-        sum += dot(value, value);
+        sum = fma(value, value, sum);
     }
-    return inversesqrt(workgroup_add(sum) / float(width) + eps);
+    return inversesqrt(workgroup_add(sum_of(sum)) / float(width) + eps);
 }
 
 void main() {
@@ -169,20 +170,21 @@ void main() {
 
     if (MODE == 0 || MODE == 5) {
         // Lengths: of the active stream, and of each projection.
-        float lengths[N];
+        vec4 squares[N];
         [[unroll]] for (uint s = 0; s < N; s++) {
-            lengths[s] = 0.0;
+            squares[s] = vec4(0.0);
         }
         for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
             vec4 value = x.at[at + i];
-            lengths[0] += dot(value, value);
+            squares[0] = fma(value, value, squares[0]);
             [[unroll]] for (uint s = 1; s < N; s++) {
                 value = first_at(row, i, s - 1);
-                lengths[s] += dot(value, value);
+                squares[s] = fma(value, value, squares[s]);
             }
         }
+        float lengths[N];
         [[unroll]] for (uint s = 0; s < N; s++) {
-            lengths[s] = sqrt(workgroup_add(lengths[s]));
+            lengths[s] = sqrt(workgroup_add(sum_of(squares[s])));
         }
         for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
             vec4 sum = x.at[at + i];
@@ -216,7 +218,7 @@ void main() {
             [[unroll]] for (uint s = 0; s < N; s++) {
                 vec4 made = values[s];
                 [[unroll]] for (uint o = 0; o < N; o++) {
-                    made += coefficients[s * N + o] * values[o];
+                    made = fma(vec4(coefficients[s * N + o]), values[o], made);
                 }
                 predicted.at[s * stream_quads + at + i] = made;
                 if (s == 0) {
@@ -237,7 +239,8 @@ void main() {
         for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
             vec4 innovation = x.at[at + i] - predicted.at[at + i];
             [[unroll]] for (uint s = 0; s < N; s++) {
-                vec4 made = predicted.at[s * stream_quads + at + i] + coefficients[s] * innovation;
+                vec4 made = predicted.at[s * stream_quads + at + i];
+                made = fma(vec4(coefficients[s]), innovation, made);
                 if (s == 0) {
                     x.at[at + i] = made;
                     vec4 gated = made * first.at[i];
@@ -269,7 +272,7 @@ void main() {
     // 4: LAuReL.
     float scale = first_norm(row);
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
-        vec4 laurel = first_at(row, i, 0) * scale * second.at[i] + third_at(row, i);
+        vec4 laurel = fma(first_at(row, i, 0) * scale, second.at[i], third_at(row, i));
         x.at[at + i] = (x.at[at + i] + laurel) * 0.70710678;
     }
 }

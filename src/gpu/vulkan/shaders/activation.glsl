@@ -19,10 +19,12 @@ vec4 tanh4(vec4 x) {
 }
 
 vec4 erf4(vec4 z) {
-    vec4 t = 1.0 / (1.0 + 0.3275911 * abs(z));
-    vec4 poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741
-              + t * (-1.453152027 + t * 1.061405429))));
-    return sign(z) * (1.0 - poly * exp(-z * z));
+    vec4 t = 1.0 / fma(vec4(0.3275911), abs(z), vec4(1.0));
+    vec4 poly = fma(t, vec4(1.061405429), vec4(-1.453152027));
+    poly = fma(t, poly, vec4(1.421413741));
+    poly = fma(t, poly, vec4(-0.284496736));
+    poly = t * fma(t, poly, vec4(0.254829592));
+    return sign(z) * fma(-poly, exp(-z * z), vec4(1.0));
 }
 
 vec4 activate(uint kind, vec4 g, vec4 u, vec4 p) {
@@ -30,7 +32,7 @@ vec4 activate(uint kind, vec4 g, vec4 u, vec4 p) {
         return g / (1.0 + exp(-g)) * u;
     }
     if (kind == GELU) {
-        vec4 z = 0.7978846 * g * (1.0 + 0.044715 * g * g);
+        vec4 z = 0.7978846 * g * fma(0.044715 * g, g, vec4(1.0));
         return g / (1.0 + exp(-2.0 * z)) * u;
     }
     if (kind == GELU_QUICK) {
@@ -62,7 +64,7 @@ vec4 activate(uint kind, vec4 g, vec4 u, vec4 p) {
         // p: the factors below and above zero, the slope, and the knee.
         vec4 above = p.y * g * g;
         vec4 below = (exp(min(g, p.w)) - 1.0 - g) * p.x;
-        return (mix(below, above, greaterThan(g, vec4(0.0))) + p.z * g) * u;
+        return fma(vec4(p.z), g, mix(below, above, greaterThan(g, vec4(0.0)))) * u;
     }
     return g * u;
 }

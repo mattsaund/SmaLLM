@@ -82,7 +82,7 @@ vec4 mixed(uint row, float gate, uint i) {
     for (uint j = 0; j < used; j++) {
         uint p = row * used + j;
         float weight = (PARTS & 64) != 0 ? 1.0 : weights.at[p];
-        sum += weight * put_out(p, i);
+        sum = fma(vec4(weight), put_out(p, i), sum);
     }
     if ((PARTS & 2) != 0) {
         sum *= shared_scale;
@@ -99,12 +99,12 @@ void main() {
     }
     float scale = 1.0;
     if ((PARTS & 16) != 0) {
-        float sum = 0.0;
+        vec4 sum = vec4(0.0);
         for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
             vec4 value = mixed(row, gate, i);
-            sum += dot(value, value);
+            sum = fma(value, value, sum);
         }
-        scale = inversesqrt(workgroup_add(sum) / float(width) + eps);
+        scale = inversesqrt(workgroup_add(sum_of(sum)) / float(width) + eps);
     }
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
         vec4 value = mixed(row, gate, i);
@@ -112,7 +112,7 @@ void main() {
             value *= scale * post.at[i];
         }
         uint at = row * stride + i;
-        vec4 sum = x.at[at] + factor * value;
+        vec4 sum = fma(vec4(factor), value, x.at[at]);
         x.at[at] = sum;
         if ((PARTS & 32) != 0) {
             gained.at[at] = sum * next.at[i];

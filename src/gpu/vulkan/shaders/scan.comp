@@ -123,8 +123,8 @@ void main() {
                 float factor = PER_ELEMENT ? exp(delta * rates[j]) : decay;
                 float b = projected(bc, TILED_BC, row, b_at + n, bc_stride);
                 float c = projected(bc, TILED_BC, row, c_at + n, bc_stride);
-                s[j] = s[j] * factor + gain * b;
-                sum += s[j] * c;
+                s[j] = fma(s[j], factor, gain * b);
+                sum = fma(s[j], c, sum);
             }
         }
         sum = subgroupAdd(sum);

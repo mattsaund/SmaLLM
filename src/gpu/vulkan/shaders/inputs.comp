@@ -63,12 +63,12 @@ void main() {
     uint to = layer * layer_quads + row * count;
     float norm = 1.0;
     if ((PARTS & 1) != 0) {
-        float sum = 0.0;
+        vec4 sum = vec4(0.0);
         for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
             vec4 value = projection(row, from + i);
-            sum += dot(value, value);
+            sum = fma(value, value, sum);
         }
-        norm = inversesqrt(workgroup_add(sum) / float(width) + eps);
+        norm = inversesqrt(workgroup_add(sum_of(sum)) / float(width) + eps);
     }
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
         vec4 value = vec4(0.0);

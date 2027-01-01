@@ -40,17 +40,17 @@ vec4 load(uint row, uint i) {
 void main() {
     uint row = gl_WorkGroupID.x;
     uint count = width / 4;
-    float sum = 0.0;
+    vec4 sum = vec4(0.0);
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
-        sum += dot(load(row, i), vec4(1.0));
+        sum += load(row, i);
     }
-    float mean = workgroup_add(sum) / float(width);
-    float squares = 0.0;
+    float mean = workgroup_add(sum_of(sum)) / float(width);
+    vec4 squares = vec4(0.0);
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
         vec4 off = load(row, i) - mean;
-        squares += dot(off, off);
+        squares = fma(off, off, squares);
     }
-    float bar = mean + sqrt(workgroup_add(squares) / float(width - 1)) * spread;
+    float bar = mean + sqrt(workgroup_add(sum_of(squares)) / float(width - 1)) * spread;
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
         vec4 kept = max(load(row, i) - bar, 0.0);
         uint at = place(row, i);

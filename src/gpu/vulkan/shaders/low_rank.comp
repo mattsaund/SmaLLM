@@ -80,12 +80,12 @@ void main() {
     }
     float scale = 1.0;
     if (NORMS != 0) {
-        float sum = 0.0;
+        vec4 sum = vec4(0.0);
         for (uint i = gl_LocalInvocationIndex; 4 * i < width; i += 128) {
             vec4 value = read4(to, row, first, i, width, stride);
-            sum += dot(value, value);
+            sum = fma(value, value, sum);
         }
-        scale = inversesqrt(workgroup_add(sum) / float(width) + eps);
+        scale = inversesqrt(workgroup_add(sum_of(sum)) / float(width) + eps);
     }
     for (uint i = gl_LocalInvocationIndex; i < quads; i += 128) {
         vec4 value = read4(to, row, first, i, width, stride) * scale;

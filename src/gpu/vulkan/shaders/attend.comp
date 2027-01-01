@@ -94,22 +94,22 @@ float open_score(Quads chunk, bool kept, uint kv_head, uint slot) {
         keys[unit] = chunk.at[unit_at(kept, kv_head, slot, unit)];
         key_scales[unit] = unit_scale(chunk, kept, kv_head, slot, unit);
     }
-    float dotted = 0.0;
+    vec4 dotted = vec4(0.0);
     [[unroll]] for (uint unit = 0; unit < UNITS; unit++) {
         uvec4 words = keys[unit];
         uint at = PIECES * unit;
         if (has(SMALL)) {
-            float sum = dot(four_bytes(words.x), query[at]);
-            sum += dot(four_bytes(words.y), query[at + 1]);
-            sum += dot(four_bytes(words.z), query[at + 2]);
-            sum += dot(four_bytes(words.w), query[at + 3]);
-            dotted += key_scales[unit] * sum;
+            vec4 sum = four_bytes(words.x) * query[at];
+            sum = fma(four_bytes(words.y), query[at + 1], sum);
+            sum = fma(four_bytes(words.z), query[at + 2], sum);
+            sum = fma(four_bytes(words.w), query[at + 3], sum);
+            dotted = fma(vec4(key_scales[unit]), sum, dotted);
         } else {
-            dotted += dot(low_half(words), query[at]);
-            dotted += dot(high_half(words), query[at + 1]);
+            dotted = fma(low_half(words), query[at], dotted);
+            dotted = fma(high_half(words), query[at + 1], dotted);
         }
     }
-    return dotted;
+    return sum_of(dotted);
 }
 
 // The same for a packed chunk, without what was taken out of it.
@@ -120,22 +120,22 @@ float packed_score(Quads chunk, uint kv_head, uint slot) {
         keys[group] = chunk.at[packed_at(kv_head, slot, group)];
         key_scales[group] = packed_scale(chunk, kv_head, slot, group);
     }
-    float dotted = 0.0;
+    vec4 dotted = vec4(0.0);
     [[unroll]] for (uint group = 0; group < GROUPS; group++) {
         uvec4 lower = lower_halves(keys[group]);
         uvec4 upper = upper_halves(keys[group]);
-        float sum = 0.0;
+        vec4 sum = vec4(0.0);
         [[unroll]] for (uint i = 0; i < 4; i++) {
-            sum += dot(four_bytes(lower[i]), query[8 * group + i]);
+            sum = fma(four_bytes(lower[i]), query[8 * group + i], sum);
         }
         if (2 * group + 1 < TILES) {
             [[unroll]] for (uint i = 0; i < 4; i++) {
-                sum += dot(four_bytes(upper[i]), query[8 * group + 4 + i]);
+                sum = fma(four_bytes(upper[i]), query[8 * group + 4 + i], sum);
             }
         }
-        dotted += key_scales[group] * sum;
+        dotted = fma(vec4(key_scales[group]), sum, dotted);
     }
-    return dotted;
+    return sum_of(dotted);
 }
 
 // The largest of some numbers, and the sum of others.
@@ -188,13 +188,13 @@ void add_open(Quads chunk, bool kept, uint value_head, bool has_own, uint own_sl
                 float weight = weight_of(slot, has_own, own_slot) * value_scales[i];
                 uvec4 words = values[i];
                 if (has(SMALL)) {
-                    sums[0] += weight * four_bytes(words.x);
-                    sums[1] += weight * four_bytes(words.y);
-                    sums[2] += weight * four_bytes(words.z);
-                    sums[3] += weight * four_bytes(words.w);
+                    sums[0] = fma(vec4(weight), four_bytes(words.x), sums[0]);
+                    sums[1] = fma(vec4(weight), four_bytes(words.y), sums[1]);
+                    sums[2] = fma(vec4(weight), four_bytes(words.z), sums[2]);
+                    sums[3] = fma(vec4(weight), four_bytes(words.w), sums[3]);
                 } else {
-                    sums[0] += weight * low_half(words);
-                    sums[1] += weight * high_half(words);
+                    sums[0] = fma(vec4(weight), low_half(words), sums[0]);
+                    sums[1] = fma(vec4(weight), high_half(words), sums[1]);
                 }
             }
         }
@@ -223,10 +223,10 @@ void add_packed(Quads chunk, uint kv_head) {
             if (slot < 256) {
                 float weight = weights[slot] * value_scales[i];
                 uvec4 words = values[i];
-                sums[0] += weight * four_bytes(words.x);
-                sums[1] += weight * four_bytes(words.y);
-                sums[2] += weight * four_bytes(words.z);
-                sums[3] += weight * four_bytes(words.w);
+                sums[0] = fma(vec4(weight), four_bytes(words.x), sums[0]);
+                sums[1] = fma(vec4(weight), four_bytes(words.y), sums[1]);
+                sums[2] = fma(vec4(weight), four_bytes(words.z), sums[2]);
+                sums[3] = fma(vec4(weight), four_bytes(words.w), sums[3]);
                 if (has(VALUES_ARE_KEYS)) {
                     lacking += weights[slot];
                 }
@@ -235,7 +235,8 @@ void add_packed(Quads chunk, uint kv_head) {
     }
     if (has(VALUES_ARE_KEYS)) {
         [[unroll]] for (uint i = 0; i < 4; i++) {
-            sums[i] += lacking * center_four(chunk, kv_head, 4 * column + i);
+            vec4 center = center_four(chunk, kv_head, 4 * column + i);
+            sums[i] = fma(vec4(lacking), center, sums[i]);
         }
     }
 }
@@ -275,11 +276,11 @@ void take_chunk(const bool packs, Quads chunk, bool kept, uint c, uint low, uint
     [[unroll]] for (uint n = 0; n < 2; n++) {
         uint slot = invocation + n * WIDTH;
         if (has_own && slot == own_slot) {
-            float dotted = 0.0;
+            vec4 dotted = vec4(0.0);
             for (uint i = 0; i < 2 * ROW_QUADS; i++) {
-                dotted += dot(own_key[i], query[i]);
+                dotted = fma(own_key[i], query[i], dotted);
             }
-            score[n] = dotted;
+            score[n] = sum_of(dotted);
         }
         if (has(SOFTCAP)) {
             score[n] = soft_capped(score[n] + shift, rare.softcap);
@@ -360,6 +361,9 @@ void join(uint place, uint part, uint count, inout float whole) {
     }
     memoryBarrierBuffer();
     barrier();
+    // What the others left is read by each invocation, not only by the one that
+    // counted.
+    memoryBarrierBuffer();
     if (!is_last) {
         return;
     }

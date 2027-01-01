@@ -924,7 +924,10 @@ again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
 - **Vulkan on NVIDIA's driver 620.85** generates slower than on 620.73 with
   every program: 0.7.0's makes 778 tokens per second of SmolLM2 on the RTX
   5060 Ti where it made 902, and llama.cpp's Vulkan build lost 3 to 8 percent.
-  CUDA lost 2 to 6.
+  CUDA lost 2 to 6. Two things about it need care. It compiles shaders again while
+  they run, so their calculations are marked (`src/gpu/vulkan/exact.rs`). And it may
+  crash where several threads make the first shaders of a process, so one is made alone
+  before (`FIRST` in `src/gpu/vulkan/mod.rs`).
 - **gpt-oss's prompts on GPUs** run at about 68 percent of llama.cpp's CUDA
   build. The experts' tiles of 64 rows are about 70 percent full, and the
   matrix units multiply half floats where llama.cpp's multiply 8-bit integers.

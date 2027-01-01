@@ -45,8 +45,8 @@ void main() {
             if (has(NORM_AFTER)) {
                 counted = rotated(j, key[n].value, key[n].other, turn[n]);
             }
-            squares.x += counted * counted;
-            squares.y += value[n] * value[n];
+            vec2 two = vec2(counted, value[n]);
+            squares.xy = fma(two, two, squares.xy);
         }
     }
     vec2 norms = vec2(1.0);

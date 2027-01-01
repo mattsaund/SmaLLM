@@ -152,7 +152,8 @@ void main() {
                 uint padded = (rows + 31) / 32 * 32;
                 [[unroll]] for (uint r = 0; r < ROWS; r++) {
                     if (row0 + r < rows) {
-                        sums[r * VECTORS] += weight * bias.at[expert_of * padded + row0 + r];
+                        float added = bias.at[expert_of * padded + row0 + r];
+                        sums[r * VECTORS] = fma(weight, added, sums[r * VECTORS]);
                     }
                 }
             }
@@ -163,7 +164,8 @@ void main() {
             float sum = total(values);
             [[unroll]] for (uint r = 0; r < ROWS; r++) {
                 uint row = (first + row0 + r) * row_quads;
-                sums[r * VECTORS + v] += weight * group(weights, row, groups, g, values, sum);
+                float added = group(weights, row, groups, g, values, sum);
+                sums[r * VECTORS + v] = fma(weight, added, sums[r * VECTORS + v]);
             }
         }
     }
@@ -197,7 +199,7 @@ void main() {
                 }
                 uint at = (EXPERTS ? pair : input0 + v) * y_stride + row0 + r;
                 if ((OUTPUT & 2) != 0) {
-                    result = y.at[at] + factor * result;
+                    result = fma(factor, result, y.at[at]);
                 }
                 if ((OUTPUT & 4) != 0) {
                     result *= factor;

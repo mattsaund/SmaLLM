@@ -412,7 +412,7 @@ bool weigh(inout Found found, Row row, uvec2 range, uint b, uint line, uint memb
         uint slot = member + i * TEAM;
         // Should one not fit into a half float, it counts as the largest that does.
         float stored = clamp(float(scores[line * SCORE_ROW + slot]), -65504.0, 65504.0);
-        float value = factor * stored + from;
+        float value = fma(factor, stored, from);
         if (has(SOFTCAP)) {
             value = soft_capped(value, rare.softcap);
         }

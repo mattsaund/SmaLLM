@@ -331,6 +331,11 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 - **Nor do they on graphics cards**, where the last digits of a token's scores depended on
   whether others were computed in the same step, guesses or the tokens of other
   conversations. That was so for models whose feed-forward networks are 2,048 or more wide.
+- **Nor does NVIDIA's driver.** Recent versions compile a shader again while it runs and
+  go back and forth between the two, whose last digits differ. With Gemma 4 E2B and
+  the 4-bit cache, that gave another answer to the same question now and then, in bad
+  times to every second one. Calculations are marked now as having to be done as
+  written, so both versions compute the same.
 - **Guesses come back after a slow first token.** On a graphics card it waits for shaders,
   for seconds where the driver has not compiled them before. What a guess adds was taken to
   be a part of that time. So none seemed worth it for as long as the program ran.

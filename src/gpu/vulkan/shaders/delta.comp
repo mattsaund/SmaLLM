@@ -108,7 +108,7 @@ float convolve(Part part, uint row, uint c) {
     float sum = 0.0;
     [[unroll]] for (uint k = 0; k < TAPS; k++) {
         float value = k + 1 < TAPS ? part.state.at[kept + k * channels + c] : newest;
-        sum += kernel.at[k * channels + c] * value;
+        sum = fma(kernel.at[k * channels + c], value, sum);
     }
     return silu(sum + conv_bias.at[c]);
 }
@@ -187,7 +187,8 @@ void main() {
                 q[j] = inside ? signal_at(row, query_at + column) : 0.0;
                 k[j] = inside ? signal_at(row, key_column + query_at + column) : 0.0;
             }
-            squares += vec2(q[j] * q[j], k[j] * k[j]);
+            vec2 two = vec2(q[j], k[j]);
+            squares = fma(two, two, squares);
         }
         // Queries and keys of unit length.
         vec2 norms = vec2(1.0);
@@ -198,7 +199,7 @@ void main() {
         [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
             q[j] *= norms.x;
             k[j] *= norms.y;
-            both += k[j] * q[j];
+            both = fma(k[j], q[j], both);
         }
         both = subgroupAdd(both);
         float beta = 1.0;
@@ -212,7 +213,7 @@ void main() {
         [[unroll]] for (uint r = 0; r < ROWS; r++) {
             vec2 products = vec2(0.0);
             [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
-                products += s[r][j] * vec2(k[j], q[j]);
+                products = fma(vec2(s[r][j]), vec2(k[j], q[j]), products);
             }
             products = subgroupAdd(products);
             if (first_row + r >= WIDTH) {
@@ -222,7 +223,7 @@ void main() {
             float v = TAPS > 0 ? convolve(part, row, value) : signal_at(row, value);
             float gain = LIGHTNING != 0 ? v : beta * (v - decay * products.x);
             [[unroll]] for (uint j = 0; j < PER_LANE; j++) {
-                s[r][j] = s[r][j] * decay + gain * k[j];
+                s[r][j] = fma(s[r][j], decay, gain * k[j]);
             }
             if (subgroupElect()) {
                 float read = decay * products.y + gain * both;

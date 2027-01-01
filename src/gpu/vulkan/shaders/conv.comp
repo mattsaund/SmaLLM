@@ -124,7 +124,7 @@ float convolved(Part part, uint row, uint t, uint c) {
         int s = int(t) - int(TAPS - 1) + int(k);
         float value = s >= 0 ? input_at(part.first + uint(s), c)
                              : kept(part, first_position, -s, c);
-        sum += kernel.at[k * channels + c] * value;
+        sum = fma(kernel.at[k * channels + c], value, sum);
     }
     if (KIND == GATED) {
         float gate = projected(projections, TILED_IN, row, first_column + channels + c, stride);

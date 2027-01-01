@@ -62,6 +62,7 @@ pub mod kind {
     pub const PROPERTIES_2: u32 = 1_000_059_001;
     pub const MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
     pub const MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
+    pub const DRIVER_PROPERTIES: u32 = 1_000_196_000;
     pub const SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1_000_225_000;
     pub const REQUIRED_SUBGROUP_SIZE: u32 = 1_000_225_001;
     pub const MEMORY_BUDGET_PROPERTIES: u32 = 1_000_237_000;
@@ -286,6 +287,17 @@ pub struct Properties11 {
     pub subgroup_operations: u32,
     pub rest: [u32; 6],
     pub max_allocation: u64,
+}
+
+/// Which driver runs a device.
+#[repr(C)]
+pub struct DriverProperties {
+    pub kind: u32,
+    pub next: *mut c_void,
+    pub id: u32,
+    pub name: [c_char; 256],
+    pub info: [c_char; 256],
+    pub conformance: [u8; 4],
 }
 
 #[repr(C)]

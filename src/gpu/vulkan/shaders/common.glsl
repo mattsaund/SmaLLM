@@ -26,3 +26,13 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) restrict readonly b
 layout(buffer_reference, scalar, buffer_reference_align = 4) restrict buffer Output {
     float at[];
 };
+
+// The sum of four numbers.
+//
+// A loop that adds up products keeps its sums as vectors, to which `fma` adds the products
+// of two others, and brings them together at the end. `dot`, or a product and a sum, would
+// leave it to the compiler to fuse the two. Where calculations are marked as having to be
+// done as written (`exact.rs`), it may not.
+float sum_of(vec4 x) {
+    return (x.x + x.y) + (x.z + x.w);
+}

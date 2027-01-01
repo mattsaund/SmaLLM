@@ -74,12 +74,12 @@ vec4 load(uint row, uint i) {
 // What an RMS norm of `count` groups of four of a row, from group `from`,
 // scales them by.
 float norm_scale(uint row, uint from, uint count) {
-    float sum = 0.0;
+    vec4 sum = vec4(0.0);
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
         vec4 value = load(row, from + i);
-        sum += dot(value, value);
+        sum = fma(value, value, sum);
     }
-    return inversesqrt(workgroup_add(sum) / float(4 * count) + eps);
+    return inversesqrt(workgroup_add(sum_of(sum)) / float(4 * count) + eps);
 }
 
 void main() {

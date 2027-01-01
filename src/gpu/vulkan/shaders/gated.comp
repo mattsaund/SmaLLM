@@ -108,7 +108,8 @@ float square4(uint row, uint quad) {
     if (ORDER == 1) {
         value *= gates(row, quad);
     }
-    return dot(value, value);
+    value *= value;
+    return sum_of(value);
 }
 
 void main() {

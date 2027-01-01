@@ -5,6 +5,7 @@
 //! and specialized when a model needs them. Memory is passed to them by
 //! address, so there are no descriptors to keep.
 
+mod exact;
 mod ffi;
 mod memory;
 
@@ -30,6 +31,10 @@ use memory::Memory;
 /// one of those blocks was freed, the kernel refuses the unknown block and the
 /// device is lost.
 const BROADCOM: u32 = 0x14E4;
+
+/// The number of NVIDIA's own driver, which compiles shaders again while they
+/// run (see [`exact`]).
+const NVIDIA_DRIVER: u32 = 4;
 
 /// Turns what a call returned into a result.
 fn check(what: &str, status: ffi::Status) -> Result<()> {
@@ -148,17 +153,20 @@ impl Instance {
     fn describe(&self, device: ffi::PhysicalDevice) -> Description {
         // SAFETY: these structures are plain numbers, for which zeros are
         // valid, and each one says what it is. The calls below fill them.
-        let (mut properties, mut sizes, mut properties11) = unsafe {
+        let (mut properties, mut sizes, mut properties11, mut driver) = unsafe {
             (
                 std::mem::zeroed::<ffi::Properties2>(),
                 std::mem::zeroed::<ffi::SubgroupSizes>(),
                 std::mem::zeroed::<ffi::Properties11>(),
+                std::mem::zeroed::<ffi::DriverProperties>(),
             )
         };
         properties.kind = kind::PROPERTIES_2;
         sizes.kind = kind::SUBGROUP_SIZE_CONTROL_PROPERTIES;
         properties11.kind = kind::VULKAN_1_1_PROPERTIES;
-        properties11.next = (&raw mut sizes).cast();
+        driver.kind = kind::DRIVER_PROPERTIES;
+        driver.next = (&raw mut sizes).cast();
+        properties11.next = (&raw mut driver).cast();
         properties.next = (&raw mut properties11).cast();
         let mut end: *mut *mut c_void = &raw mut sizes.next;
         // SAFETY: plain numbers, for which zeros are valid.
@@ -239,6 +247,7 @@ impl Instance {
                 && properties11.subgroup_operations & bits::SUBGROUP_CLUSTERED != 0
                 && self.multiplies_matrices(device),
             keeps_freed: properties.properties.vendor == BROADCOM,
+            compiles_again: driver.id == NVIDIA_DRIVER,
         }
     }
 
@@ -316,6 +325,9 @@ struct Description {
     /// A recorded program goes on naming memory that was freed after it ran,
     /// so it is recorded again before it runs after a free (see `BROADCOM`).
     keeps_freed: bool,
+    /// The driver may compile a shader again while it runs, so calculations
+    /// are marked (see [`exact`]).
+    compiles_again: bool,
 }
 
 impl Description {
@@ -898,7 +910,10 @@ impl Vulkan {
             Kernel::Sparse => include_bytes!("spirv/sparse.bin"),
             Kernel::Latent => include_bytes!("spirv/latent.bin"),
         };
-        let words = words(bytes);
+        let mut words = words(bytes);
+        if self.description.compiles_again {
+            words = exact::mark(&words);
+        }
         let info = ffi::ShaderModuleCreateInfo {
             kind: kind::SHADER_MODULE_CREATE_INFO,
             next: ptr::null(),

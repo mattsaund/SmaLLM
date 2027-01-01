@@ -92,8 +92,8 @@ f16vec4 byte_halves(uint word) {
 void scaled(uvec4 low, uvec4 high, vec2 scale, vec2 offset, out f16vec4 weights[8]) {
     [[unroll]] for (uint k = 0; k < 4; k++) {
         if (PRECISE) {
-            weights[k] = f16vec4(scale.x * vec4(unpack8(low[k])) + offset.x);
-            weights[4 + k] = f16vec4(scale.y * vec4(unpack8(high[k])) + offset.y);
+            weights[k] = f16vec4(fma(vec4(scale.x), vec4(unpack8(low[k])), vec4(offset.x)));
+            weights[4 + k] = f16vec4(fma(vec4(scale.y), vec4(unpack8(high[k])), vec4(offset.y)));
         } else {
             weights[k] = fma(f16vec4(scale.x), byte_halves(low[k]), f16vec4(offset.x));
             weights[4 + k] = fma(f16vec4(scale.y), byte_halves(high[k]), f16vec4(offset.y));
@@ -178,8 +178,8 @@ void unpack32(uvec4 raw[8], uint g, out f16vec4 weights[8]) {
     } else if (FORMAT == WIDE) {
         vec4 d = uintBitsToFloat(raw[2]);
         [[unroll]] for (uint k = 0; k < 4; k++) {
-            weights[k] = f16vec4(d.x * signed_bytes(raw[0][k]) + d.z);
-            weights[4 + k] = f16vec4(d.y * signed_bytes(raw[1][k]) + d.w);
+            weights[k] = f16vec4(fma(vec4(d.x), signed_bytes(raw[0][k]), vec4(d.z)));
+            weights[4 + k] = f16vec4(fma(vec4(d.y), signed_bytes(raw[1][k]), vec4(d.w)));
         }
     } else if (FORMAT == MXFP4) {
         float scale = e8m0_half(bitfieldExtract(raw[1].x, int(8 * (g & 3)), 8));

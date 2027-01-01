@@ -186,19 +186,22 @@ void main() {
         }
         barrier();
         for (uint t = 0; t < count; t++) {
-            vec2 products = vec2(0.0);
+            vec4 with_key = vec4(0.0);
+            vec4 with_query = vec4(0.0);
             vec4 k[QUADS];
             [[unroll]] for (uint j = 0; j < QUADS; j++) {
                 uint at = t * ROW_QUADS + own + (j + turn) % QUADS;
                 k[j] = keys[at];
-                products += vec2(dot(s[j], k[j]), dot(s[j], queries[at]));
+                with_key = fma(s[j], k[j], with_key);
+                with_query = fma(s[j], queries[at], with_query);
             }
+            vec2 products = vec2(sum_of(with_key), sum_of(with_query));
             products = subgroupClusteredAdd(products, QUARTERS);
             vec3 gate = gates[t];
             float value = values[t * ROWS + local];
             float gain = LIGHTNING != 0 ? value : gate.x * (value - gate.y * products.x);
             [[unroll]] for (uint j = 0; j < QUADS; j++) {
-                s[j] = s[j] * gate.y + gain * k[j];
+                s[j] = fma(s[j], vec4(gate.y), gain * k[j]);
             }
             if (quarter == 0 && works) {
                 uint row = first_batch_row + t;

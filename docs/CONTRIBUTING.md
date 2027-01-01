@@ -411,6 +411,7 @@ SmaLLM/
 │   │   ├── pack.rs          weights in the layouts that Vulkan's shaders read
 │   │   ├── vulkan/          NVIDIA, AMD, Intel and ARM GPUs
 │   │   │   ├── mod.rs       devices, pipelines, running programs
+│   │   │   ├── exact.rs     marks calculations that have to be done as written
 │   │   │   ├── ffi.rs       the part of Vulkan that is used
 │   │   │   ├── memory.rs    device memory
 │   │   │   ├── shaders/     the shaders, in GLSL

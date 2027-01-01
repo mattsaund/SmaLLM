@@ -767,13 +767,13 @@ impl Runner {
         first..first + layers.len()
     }
 
-    /// Whether the device makes embeddings of tokens.
     /// Whether this finds the most likely tokens of logits on the device,
     /// for [`Goal::Top`]: where the logits cross a slow bus.
     pub fn picks_top(&self) -> bool {
         self.buffers.picks_top
     }
 
+    /// Whether the device makes embeddings of tokens.
     pub fn embeds(&self) -> bool {
         self.model.embedding.is_some()
     }

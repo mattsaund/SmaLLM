@@ -91,14 +91,15 @@ void main() {
     uint to = row * result_stride;
     float update_scale = 1.0;
     if ((PARTS & 2) != 0) {
-        float sum = 0.0;
+        vec4 sum = vec4(0.0);
         for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
             vec4 value = updated(row, i);
-            sum += dot(value, value);
+            sum = fma(value, value, sum);
         }
-        update_scale = inversesqrt(workgroup_add(sum) / float(width) + update_eps);
+        update_scale = inversesqrt(workgroup_add(sum_of(sum)) / float(width) + update_eps);
     }
-    vec3 sums = vec3(0.0);
+    vec4 squares = vec4(0.0);
+    vec4 values = vec4(0.0);
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
         vec4 value = x.at[at + i];
         if ((PARTS & 1) != 0) {
@@ -106,7 +107,7 @@ void main() {
             if ((PARTS & (2 | 1024)) != 0) {
                 added *= update_scale * update_gain.at[i];
             }
-            value += factor * added;
+            value = fma(vec4(factor), added, value);
             if ((PARTS & 512) != 0) {
                 value *= block_scale;
             }
@@ -119,8 +120,8 @@ void main() {
             value /= float(AVERAGED);
             x.at[at + i] = value;
         }
-        sums.x += dot(value, value);
-        sums.y += dot(value, inside(i));
+        squares = fma(value, value, squares);
+        values = fma(value, inside(i), values);
     }
     if ((PARTS & 4) == 0) {
         return;
@@ -129,15 +130,15 @@ void main() {
     float mean = 0.0;
     float scale = 1.0;
     if ((PARTS & 8) != 0) {
-        mean = workgroup_add(sums).y / float(width);
-        float spread = 0.0;
+        mean = workgroup_add(sum_of(values)) / float(width);
+        vec4 spread = vec4(0.0);
         for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
             vec4 value = (x.at[at + i] - mean) * inside(i);
-            spread += dot(value, value);
+            spread = fma(value, value, spread);
         }
-        scale = inversesqrt(workgroup_add(spread) / float(width) + eps);
+        scale = inversesqrt(workgroup_add(sum_of(spread)) / float(width) + eps);
     } else if ((PARTS & 64) == 0) {
-        scale = inversesqrt(workgroup_add(sums).x / float(width) + eps);
+        scale = inversesqrt(workgroup_add(sum_of(squares)) / float(width) + eps);
     }
     for (uint i = gl_LocalInvocationIndex; i < count; i += 128) {
         vec4 value = (x.at[at + i] - mean) * scale;

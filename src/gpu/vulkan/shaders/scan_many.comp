@@ -168,10 +168,10 @@ void main() {
                 vec4 sum = vec4(0.0);
                 [[unroll]] for (uint v = 0; v < QUADS; v++) {
                     vec4 factor = PER_ELEMENT ? exp(rate.x * own_rates[m][v]) : vec4(rate.x);
-                    s[m][v] = s[m][v] * factor + rate.y * b[v];
-                    sum += s[m][v] * c[v];
+                    s[m][v] = fma(s[m][v], factor, rate.y * b[v]);
+                    sum = fma(s[m][v], c[v], sum);
                 }
-                sums[(t * CHANNELS + local + m) * SPLIT + part_of_row] = (sum.x + sum.y) + (sum.z + sum.w);
+                sums[(t * CHANNELS + local + m) * SPLIT + part_of_row] = sum_of(sum);
             }
         }
         barrier();

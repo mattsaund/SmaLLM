@@ -76,7 +76,7 @@ vec4 signed_bytes(uint word) {
 // The sum of 32 inputs.
 float total(vec4 x[8]) {
     vec4 sum = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
-    return (sum.x + sum.y) + (sum.z + sum.w);
+    return sum_of(sum);
 }
 
 // The low and the high halves of the bytes of `codes`, times the first and
@@ -84,24 +84,26 @@ float total(vec4 x[8]) {
 vec2 nibbles(uvec4 codes, vec4 x[8]) {
     uvec4 low = codes & 0x0F0F0F0Fu;
     uvec4 high = (codes >> 4) & 0x0F0F0F0Fu;
-    float first = dot(bytes(low.x), x[0]) + dot(bytes(low.y), x[1])
-                + dot(bytes(low.z), x[2]) + dot(bytes(low.w), x[3]);
-    float last = dot(bytes(high.x), x[4]) + dot(bytes(high.y), x[5])
-               + dot(bytes(high.z), x[6]) + dot(bytes(high.w), x[7]);
-    return vec2(first, last);
+    vec4 first = bytes(low.x) * x[0];
+    vec4 last = bytes(high.x) * x[4];
+    [[unroll]] for (uint m = 1; m < 4; m++) {
+        first = fma(bytes(low[m]), x[m], first);
+        last = fma(bytes(high[m]), x[4 + m], last);
+    }
+    return vec2(sum_of(first), sum_of(last));
 }
 
 // Codes whose low four bits are in `codes` and whose fifth bits are `bits`,
 // times the inputs.
 float five(uvec4 codes, uint bits, vec4 x[8]) {
-    float result = 0.0;
+    vec4 sum = vec4(0.0);
     [[unroll]] for (uint m = 0; m < 4; m++) {
-        result += dot(bytes((codes[m] & 0x0F0F0F0Fu)
-                          | (((bits >> m) & 0x01010101u) << 4)), x[m]);
-        result += dot(bytes(((codes[m] >> 4) & 0x0F0F0F0Fu)
-                          | (((bits >> (4 + m)) & 0x01010101u) << 4)), x[4 + m]);
+        sum = fma(bytes((codes[m] & 0x0F0F0F0Fu)
+                        | (((bits >> m) & 0x01010101u) << 4)), x[m], sum);
+        sum = fma(bytes(((codes[m] >> 4) & 0x0F0F0F0Fu)
+                        | (((bits >> (4 + m)) & 0x01010101u) << 4)), x[4 + m], sum);
     }
-    return result;
+    return sum_of(sum);
 }
 
 // A half float from the halves that start at quad `base`.
@@ -150,14 +152,15 @@ float group(Quads w, uint row, uint groups, uint g, vec4 x[8], float sum) {
         uvec4 high = (codes >> 4) & 0x0F0F0F0Fu;
         low |= (uvec4(two.x, two.x >> 2, two.x >> 4, two.x >> 6) & 0x03030303u) << 4;
         high |= (uvec4(two.y, two.y >> 2, two.y >> 4, two.y >> 6) & 0x03030303u) << 4;
-        vec4 first = x[0] + x[1] + x[2] + x[3];
-        float first_sum = (first.x + first.y) + (first.z + first.w);
-        float a = dot(bytes(low.x), x[0]) + dot(bytes(low.y), x[1])
-                + dot(bytes(low.z), x[2]) + dot(bytes(low.w), x[3]);
-        float b = dot(bytes(high.x), x[4]) + dot(bytes(high.y), x[5])
-                + dot(bytes(high.z), x[6]) + dot(bytes(high.w), x[7]);
-        a = fma(-32.0, first_sum, a);
-        b = fma(-32.0, sum - first_sum, b);
+        float first_sum = sum_of(x[0] + x[1] + x[2] + x[3]);
+        vec4 first = bytes(low.x) * x[0];
+        vec4 last = bytes(high.x) * x[4];
+        [[unroll]] for (uint m = 1; m < 4; m++) {
+            first = fma(bytes(low[m]), x[m], first);
+            last = fma(bytes(high[m]), x[4 + m], last);
+        }
+        float a = fma(-32.0, first_sum, sum_of(first));
+        float b = fma(-32.0, sum - first_sum, sum_of(last));
         return d * fma(scales.x, a, scales.y * b);
     }
     if (FORMAT == Q4_0) {
@@ -169,20 +172,22 @@ float group(Quads w, uint row, uint groups, uint g, vec4 x[8], float sum) {
         uvec4 a = w.at[row + 2 * g];
         uvec4 b = w.at[row + 2 * g + 1];
         float scale = half_at(w, row + 2 * groups, g);
-        float first = dot(signed_bytes(a.x), x[0]) + dot(signed_bytes(a.y), x[1])
-                    + dot(signed_bytes(a.z), x[2]) + dot(signed_bytes(a.w), x[3]);
-        float last = dot(signed_bytes(b.x), x[4]) + dot(signed_bytes(b.y), x[5])
-                   + dot(signed_bytes(b.z), x[6]) + dot(signed_bytes(b.w), x[7]);
-        return scale * (first + last);
+        vec4 products = vec4(0.0);
+        [[unroll]] for (uint m = 0; m < 4; m++) {
+            products = fma(signed_bytes(a[m]), x[m], products);
+            products = fma(signed_bytes(b[m]), x[4 + m], products);
+        }
+        return scale * sum_of(products);
     }
     if (FORMAT == F16) {
-        float result = 0;
+        vec4 products = vec4(0.0);
         [[unroll]] for (uint i = 0; i < 4; i++) {
             uvec4 words = w.at[row + 4 * g + i];
-            result += dot(vec4(unpackHalf2x16(words.x), unpackHalf2x16(words.y)), x[2 * i]);
-            result += dot(vec4(unpackHalf2x16(words.z), unpackHalf2x16(words.w)), x[2 * i + 1]);
+            vec4 first = vec4(unpackHalf2x16(words.x), unpackHalf2x16(words.y));
+            vec4 last = vec4(unpackHalf2x16(words.z), unpackHalf2x16(words.w));
+            products = fma(last, x[2 * i + 1], fma(first, x[2 * i], products));
         }
-        return result;
+        return sum_of(products);
     }
     if (FORMAT == Q5_K) {
         uint at = row + (g >> 3) * 11;
@@ -203,16 +208,17 @@ float group(Quads w, uint row, uint groups, uint g, vec4 x[8], float sum) {
         uint bits = w.at[at + 4 + (k >> 2)][k & 3];
         uvec4 head = w.at[at + 6];
         vec2 scales = vec2(six(head.xyz, 2 * k), six(head.xyz, 2 * k + 1)) - 32.0;
-        vec4 first = x[0] + x[1] + x[2] + x[3];
-        float first_sum = (first.x + first.y) + (first.z + first.w);
-        vec2 dots = vec2(0.0);
+        float first_sum = sum_of(x[0] + x[1] + x[2] + x[3]);
+        vec4 first = vec4(0.0);
+        vec4 last = vec4(0.0);
         [[unroll]] for (uint m = 0; m < 4; m++) {
-            dots.x += dot(bytes(((two.x >> (2 * m)) & 0x03030303u)
-                              | (((bits >> m) & 0x01010101u) << 2)), x[m]);
-            dots.y += dot(bytes(((two.y >> (2 * m)) & 0x03030303u)
-                              | (((bits >> (4 + m)) & 0x01010101u) << 2)), x[4 + m]);
+            first = fma(bytes(((two.x >> (2 * m)) & 0x03030303u)
+                              | (((bits >> m) & 0x01010101u) << 2)), x[m], first);
+            last = fma(bytes(((two.y >> (2 * m)) & 0x03030303u)
+                             | (((bits >> (4 + m)) & 0x01010101u) << 2)), x[4 + m], last);
         }
-        dots -= 4.0 * vec2(first_sum, sum - first_sum);
+        vec2 dots = vec2(sum_of(first), sum_of(last));
+        dots = fma(vec2(-4.0), vec2(first_sum, sum - first_sum), dots);
         return unpackHalf2x16(head.w).x * fma(scales.x, dots.x, scales.y * dots.y);
     }
     if (FORMAT == Q2_K) {
@@ -224,16 +230,18 @@ float group(Quads w, uint row, uint groups, uint g, vec4 x[8], float sum) {
         uint pair = w.at[at + 4][k >> 1] >> ((k & 1) * 16);
         uint tail = row + (groups >> 3) * 5;
         vec2 d = unpackHalf2x16(w.at[tail + block / 4][block & 3]);
-        vec4 first = x[0] + x[1] + x[2] + x[3];
-        float first_sum = (first.x + first.y) + (first.z + first.w);
-        vec2 dots = vec2(0.0);
+        float first_sum = sum_of(x[0] + x[1] + x[2] + x[3]);
+        vec4 first = vec4(0.0);
+        vec4 last = vec4(0.0);
         [[unroll]] for (uint m = 0; m < 4; m++) {
-            dots.x += dot(bytes((two.x >> (2 * m)) & 0x03030303u), x[m]);
-            dots.y += dot(bytes((two.y >> (2 * m)) & 0x03030303u), x[4 + m]);
+            first = fma(bytes((two.x >> (2 * m)) & 0x03030303u), x[m], first);
+            last = fma(bytes((two.y >> (2 * m)) & 0x03030303u), x[4 + m], last);
         }
         vec2 scales = vec2(pair & 15u, (pair >> 8) & 15u);
         vec2 lows = vec2((pair >> 4) & 15u, (pair >> 12) & 15u);
-        return d.x * dot(scales, dots) - d.y * dot(lows, vec2(first_sum, sum - first_sum));
+        float scaled = fma(scales.x, sum_of(first), scales.y * sum_of(last));
+        float lowered = fma(lows.x, first_sum, lows.y * (sum - first_sum));
+        return fma(d.x, scaled, -d.y * lowered);
     }
     if (FORMAT == Q4_1) {
         vec2 dots = nibbles(w.at[row + g], x);
@@ -251,43 +259,46 @@ float group(Quads w, uint row, uint groups, uint g, vec4 x[8], float sum) {
         return fma(d.x, five(w.at[row + g], bits, x), d.y * sum);
     }
     if (FORMAT == BF16) {
-        float result = 0;
+        vec4 products = vec4(0.0);
         [[unroll]] for (uint i = 0; i < 4; i++) {
             uvec4 words = w.at[row + 4 * g + i];
             vec4 low = uintBitsToFloat(words << 16);
             vec4 high = uintBitsToFloat(words & 0xFFFF0000u);
-            result += dot(vec4(low.x, high.x, low.y, high.y), x[2 * i]);
-            result += dot(vec4(low.z, high.z, low.w, high.w), x[2 * i + 1]);
+            products = fma(vec4(low.x, high.x, low.y, high.y), x[2 * i], products);
+            products = fma(vec4(low.z, high.z, low.w, high.w), x[2 * i + 1], products);
         }
-        return result;
+        return sum_of(products);
     }
     if (FORMAT == WIDE) {
         uvec4 a = w.at[row + 3 * g];
         uvec4 b = w.at[row + 3 * g + 1];
         vec4 d = uintBitsToFloat(w.at[row + 3 * g + 2]);
-        vec4 first = x[0] + x[1] + x[2] + x[3];
-        float first_sum = (first.x + first.y) + (first.z + first.w);
-        float low = dot(signed_bytes(a.x), x[0]) + dot(signed_bytes(a.y), x[1])
-                  + dot(signed_bytes(a.z), x[2]) + dot(signed_bytes(a.w), x[3]);
-        float high = dot(signed_bytes(b.x), x[4]) + dot(signed_bytes(b.y), x[5])
-                   + dot(signed_bytes(b.z), x[6]) + dot(signed_bytes(b.w), x[7]);
-        return dot(d.xy, vec2(low, high)) + dot(d.zw, vec2(first_sum, sum - first_sum));
+        float first_sum = sum_of(x[0] + x[1] + x[2] + x[3]);
+        vec4 first = vec4(0.0);
+        vec4 last = vec4(0.0);
+        [[unroll]] for (uint m = 0; m < 4; m++) {
+            first = fma(signed_bytes(a[m]), x[m], first);
+            last = fma(signed_bytes(b[m]), x[4 + m], last);
+        }
+        float offsets = fma(d.z, first_sum, d.w * (sum - first_sum));
+        return fma(d.x, sum_of(first), fma(d.y, sum_of(last), offsets));
     }
     if (FORMAT == MXFP4) {
         uvec4 codes = w.at[row + g];
         uint e = bitfieldExtract(w.at[row + groups + g / 16][(g / 4) & 3], int(8 * (g & 3)), 8);
-        float first = dot(levels(codes.x), x[0]) + dot(levels(codes.y), x[1])
-                    + dot(levels(codes.z), x[2]) + dot(levels(codes.w), x[3]);
-        float last = dot(levels(codes.x >> 4), x[4]) + dot(levels(codes.y >> 4), x[5])
-                   + dot(levels(codes.z >> 4), x[6]) + dot(levels(codes.w >> 4), x[7]);
-        return e8m0_half(e) * (first + last);
+        vec4 products = vec4(0.0);
+        [[unroll]] for (uint m = 0; m < 4; m++) {
+            products = fma(levels(codes[m]), x[m], products);
+            products = fma(levels(codes[m] >> 4), x[4 + m], products);
+        }
+        return e8m0_half(e) * sum_of(products);
     }
     if (FORMAT == F32) {
-        float result = 0;
+        vec4 products = vec4(0.0);
         [[unroll]] for (uint i = 0; i < 8; i++) {
-            result += dot(uintBitsToFloat(w.at[row + 8 * g + i]), x[i]);
+            products = fma(uintBitsToFloat(w.at[row + 8 * g + i]), x[i], products);
         }
-        return result;
+        return sum_of(products);
     }
     return 0.0;
 }

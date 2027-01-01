@@ -39,7 +39,7 @@ void main() {
             if (has(NORM_AFTER)) {
                 counted = rotated(j, query[n].value, query[n].other, turn[n]);
             }
-            squares += counted * counted;
+            squares = fma(counted, counted, squares);
         }
     }
     float norm = 1.0;
