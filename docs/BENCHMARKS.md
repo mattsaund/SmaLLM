@@ -11,10 +11,10 @@ Llama 3.2 1B, Q4_K_M, in tokens per second:
 
 | Threads | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|---|---|---|
-| 1 | **179** | 100 | 99.2 | 25.1 | 25.6 | **26.0** |
-| 2 | **353** | 194 | 192 | **41.1** | 37.6 | 37.3 |
-| 4 | **654** | 366 | 376 | **47.8** | 45.0 | 45.2 |
-| 8 | **1,210** | 672 | 692 | **51.9** | 46.5 | 49.2 |
+| 1 | **185** | 103 | 103 | **26.3** | **26.3** | 26.2 |
+| 2 | **358** | 200 | 204 | **42.7** | 40.0 | 40.8 |
+| 4 | **687** | 386 | 393 | **53.8** | 47.2 | 48.8 |
+| 8 | **1,241** | 730 | 734 | **56.0** | 51.2 | 53.3 |
 | 4, Raspberry Pi 5 | **131** | 77.2 | 98.2 | **14.9** | 13.7 | 13.7 |
 | 2, Allwinner A733 | **55.7** | 29.5 | 42.9 | **11.5** | 10.1 | 10.8 |
 
@@ -23,14 +23,14 @@ Intel Core i7-14700K under Linux, every engine on the fast cores, a Raspberry Pi
 2027-01-02, and release builds of llama.cpp b12870 and Ollama 0.40.18 on the CPU
 (b13642 and 0.40.26 on the boards). A 256-token prompt (128 on the boards) and 64
 tokens generated after it, the best of five runs (three), the engines taking
-turns. With its threads tuned, llama.cpp reaches 703 and 49.4 on 8 threads.
+turns. With its threads tuned, llama.cpp reaches 731 and 52.8 on 8 threads.
 [PARITY.md](PARITY.md) has 28 more models and formats.
 
 On GPUs, a 512-token prompt (about 500 for Ollama) and 128 tokens generated:
 
 | GPU | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|---|---|---|
-| RTX 4070 | **29,543** | 27,854 | 24,684 | **439** | 428 | 384 |
+| RTX 4070 | **30,612** | 27,692 | 26,412 | **461** | 453 | 422 |
 | RTX 5060 Ti | **27,316** | 19,346 | 18,816 | **372** | 338 | 324 |
 | RTX 3060 | **12,352** | 11,422 | 10,659 | **294** | 266 | 255 |
 | Apple M4 | **1,538** | 1,475 | 1,361 | **116** | 110 | 113 |
