@@ -839,6 +839,16 @@ conversation's cache was cut back or freed. SmaLLM records such programs
 again before they run after a free, on Broadcom's GPUs only (`keeps_freed` in
 `src/gpu/vulkan/mod.rs`).
 
+`tools/v3dv/stale.c` shows the fault without SmaLLM. It runs a small program,
+frees a block that the program never used, and runs it again. On the Raspberry
+Pi 5 the second run fails every time. It works when nothing is freed, when the
+program is recorded again, and when a new block takes the number of the freed
+one. That is why real programs fail only now and then. `tools/v3dv/watch.c`
+stands between the driver and the kernel and prints which block it is. It can
+also take that block out of the list, and then the same job works. Mesa's main
+branch had the same code on December 31, 2026. Once `stale` passes with a newer
+driver, the workaround can go.
+
 ## Questions the board can answer
 
 1. **Is the tile route a win on these cores, and from which batch size?**

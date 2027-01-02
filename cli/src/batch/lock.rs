@@ -5,15 +5,28 @@
 
 use std::fs::File;
 use std::ops::{Deref, DerefMut};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// A file that no other program works on for as long as this lives.
 pub struct Locked(File);
 
 impl Locked {
-    /// Takes the lock on `file`. None if another program has it. Where the system has no
-    /// such locks nobody has one.
-    pub fn new(file: File) -> Option<Locked> {
-        take(&file).then(|| Locked(file))
+    /// Takes the lock on `file`. None if another program still has it after `patience`.
+    /// Where the system has no such locks nobody has one.
+    ///
+    /// A program that was killed has its files until the system has taken all of it
+    /// apart. With a large model that is a moment after whoever killed it goes on, so
+    /// the same command, given at once, would find the job in use.
+    pub fn new(file: File, patience: Duration) -> Option<Locked> {
+        let begun = Instant::now();
+        while !take(&file) {
+            if begun.elapsed() >= patience {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Some(Locked(file))
     }
 }
 
@@ -132,13 +145,22 @@ mod tests {
     fn a_lock_ends_with_its_owner() {
         let path = std::env::temp_dir().join(format!("smallm-lock-{}", std::process::id()));
         let open = || File::create(&path).unwrap();
-        let first = Locked::new(open()).unwrap();
+        let at_once = |file| Locked::new(file, Duration::ZERO);
+        let first = at_once(open()).unwrap();
         // What a program that is being started has of it.
         let copy = first.try_clone().unwrap();
-        assert!(Locked::new(open()).is_none());
+        assert!(at_once(open()).is_none());
         drop(first);
-        assert!(Locked::new(open()).is_some());
+        assert!(at_once(open()).is_some());
         drop(copy);
+        // One that ends while another waits for it.
+        let first = at_once(open()).unwrap();
+        let ending = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(first);
+        });
+        assert!(Locked::new(open(), Duration::from_secs(60)).is_some());
+        ending.join().unwrap();
         std::fs::remove_file(&path).unwrap();
     }
 }

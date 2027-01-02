@@ -239,11 +239,11 @@ impl Instance {
             max_allocation: properties11.max_allocation,
             device_address: features12.flags[feature::DEVICE_ADDRESS] != 0,
             scalar_layout: features12.flags[feature::SCALAR_LAYOUT] != 0,
+            memory_model: features12.flags[feature::MEMORY_MODEL] != 0,
             cooperative: matrices.matrix != 0
                 && features11.flags[feature::STORAGE_16] != 0
                 && features12.flags[feature::FLOAT_16] != 0
                 && features12.flags[feature::INT_8] != 0
-                && features12.flags[feature::MEMORY_MODEL] != 0
                 && properties11.subgroup_operations & bits::SUBGROUP_CLUSTERED != 0
                 && self.multiplies_matrices(device),
             keeps_freed: properties.properties.vendor == BROADCOM,
@@ -318,6 +318,9 @@ struct Description {
     max_allocation: u64,
     device_address: bool,
     scalar_layout: bool,
+    /// Vulkan's own memory model. The shaders of attention need it, since workgroups
+    /// leave sums for each other, and those of the matrix units.
+    memory_model: bool,
     /// It has matrix units, and what else the shaders for them need.
     cooperative: bool,
     /// Shader cores.
@@ -345,6 +348,7 @@ impl Description {
             (self.properties.api_version >= ffi::API_1_2, "Vulkan 1.2"),
             (self.device_address, "buffer device addresses"),
             (self.scalar_layout, "scalar block layouts"),
+            (self.memory_model, "Vulkan's memory model"),
             (compute && arithmetic, "subgroup arithmetic"),
         ];
         needs.iter().find(|(has, _)| !has).map(|(_, what)| *what)
@@ -668,7 +672,7 @@ impl Vulkan {
         features12.flags[feature::SCALAR_LAYOUT] = 1;
         features12.flags[feature::FLOAT_16] = description.cooperative.into();
         features12.flags[feature::INT_8] = description.cooperative.into();
-        features12.flags[feature::MEMORY_MODEL] = description.cooperative.into();
+        features12.flags[feature::MEMORY_MODEL] = 1;
         features11.next = (&raw mut features12).cast();
         let mut end: *mut *mut c_void = &raw mut features12.next;
         let mut extensions: Vec<*const c_char> = Vec::new();
