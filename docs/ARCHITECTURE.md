@@ -1355,9 +1355,13 @@ where the rows stand, the rotary tables and the tokens.
   numbers in it, so the shader knows that formula alone. The rows for the distances are
   given, or a map makes them of sines, as a step of the program. The other convolves
   every channel over the rows with weights of its own, behind a gate (`convolve.comp`).
-  A batch norm after it is folded into those weights and a bias. The CPU makes the
-  spectrogram and the first convolutions over it, which are now most of what a sound
-  takes.
+  A batch norm after it is folded into those weights and a bias. The convolutions before
+  the blocks are the first steps of the same program (`device/front.rs`, `places.comp`).
+  What the first of them makes can be 64 times as large as the spectrogram, so none of it
+  crosses the bus. The shader gathers what the kernels read at each place into a row, and
+  the matrix units multiply the rows by the kernels of all channels. A band of lines at a
+  time goes through all of them, as on the CPU, so long sounds take no more memory for
+  it. The CPU makes the spectrogram alone.
 - **Text encoders** (BERT's relatives) run through the same programs
   (`encoder/card.rs`). Their blocks normalize what each half adds up to, where the
   others normalize before it. The sum of a half and the norm after it are the same as

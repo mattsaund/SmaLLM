@@ -60,7 +60,7 @@ impl FrontWeights<'_> {
         let mut channels = 1;
         let fit = self.halvings.iter().all(|w| {
             let reads = match w.own {
-                Some((taps, _)) => (channels, taps.len() == TAPS * channels),
+                Some((taps, _)) => (channels, taps.len() == TAPS * channels && channels % 4 == 0),
                 None => (TAPS * channels, true),
             };
             channels = w.map.rows;

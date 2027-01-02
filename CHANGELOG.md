@@ -200,8 +200,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   sounds. CogVLM, DeepSeek V4 and models on Apple's GPUs keep to the CPU for that.
 - **Encoders of images and sounds run on Vulkan GPUs as well**, on graphics cards with
   matrix units. Their blocks do, with the networks that follow them. That goes for
-  transformers and for Conformers, which most models hear with. Of encoders that are
-  built in other ways only the large products do. Every number is added up in whole
+  transformers and for Conformers, which most models hear with. Those also have the
+  convolutions before their blocks there. Of encoders that are built in other ways only
+  the large products run there. Every number is added up in whole
   floats, so the rows are as exact as the CPU's. They run where the model does if
   there is room. `--mmproj-device` names another card for them, and
   `--no-mmproj-offload` keeps them on the CPU. In the C API that is
