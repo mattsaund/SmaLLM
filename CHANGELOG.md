@@ -331,6 +331,9 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   schemas of the tools and read back like all others. It was told about tools in
   words. Tried on the templates of M3 and M3.1 Flash, not on the models, whose
   smallest files take 129 GB.
+- **A tool call of gpt-oss keeps its name.** The model sometimes leaves out the space before
+  the format of the arguments. The name came out as `write_filejson` then, which no
+  client has a tool for.
 - **Guesses no longer change an answer with `--cache-type q4`.** When part of that
   cache was packed into 4 bits, tokens that were computed in the same step saw it
   packed a little too early. The other caches were not affected.
