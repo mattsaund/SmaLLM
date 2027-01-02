@@ -10,13 +10,12 @@
 //! Ollama's for both kinds.
 
 use smallm::Session;
-use smallm::gpu::{self, DeviceChoice, DeviceKind};
 use smallm::memory;
 
 use super::api::Server;
 use super::hub::Hub;
 use crate::args::Args;
-use crate::commands::{Loaded, load_model, session_config};
+use crate::commands::{Loaded, load_to_run, may_use_cards, session_config};
 use crate::models;
 
 /// Megabytes that stay free for the contexts of the models, if no option says how many.
@@ -48,7 +47,7 @@ impl Server {
 pub fn load(path: &str, args: &Args, hub: &Hub) -> Result<Loaded, String> {
     let margin = args.number("models-memory-margin")?.unwrap_or(MARGIN);
     if margin == 0 {
-        return load_model(path, args);
+        return load_to_run(path, args);
     }
     let margin = margin.saturating_mul(1 << 20);
     let make_room_in_memory = || {
@@ -62,21 +61,13 @@ pub fn load(path: &str, args: &Args, hub: &Hub) -> Result<Loaded, String> {
         });
     };
     let config = session_config(args)?;
-    let may_use_cards = match &config.device {
-        DeviceChoice::Cpu => false,
-        DeviceChoice::Auto => {
-            let is_card = |kind: DeviceKind| matches!(kind, DeviceKind::Card | DeviceKind::Unified);
-            gpu::devices().iter().any(|device| is_card(device.kind))
-        }
-        DeviceChoice::Devices(_) => true,
-    };
-    if !may_use_cards {
+    if !may_use_cards(&config.device) {
         make_room_in_memory();
-        return load_model(path, args);
+        return load_to_run(path, args);
     }
     // Only a model that is open says what it takes on a card. Until then hardly anything of
     // it is read.
-    let loaded = load_model(path, args)?;
+    let loaded = load_to_run(path, args)?;
     let fits = || Session::fits_on_gpus(&loaded.model, &config, margin);
     match fits() {
         None => make_room_in_memory(),

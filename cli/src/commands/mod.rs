@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use smallm::chat::{Format, Template, Thinking};
 use smallm::generate::{Finish, Overflow, Stats};
 use smallm::gguf::Gguf;
-use smallm::gpu::DeviceChoice;
+use smallm::gpu::{self, DeviceChoice, DeviceKind};
 use smallm::grammar::Grammar;
 use smallm::json::Json;
 use smallm::model::CacheType;
@@ -469,6 +469,16 @@ pub struct Loaded {
     pub load_time: Duration,
 }
 
+/// Loads a model that is to run, where commands that only look at one have [`load_model`]. What
+/// belongs to a graphics card comes first, while there are no other threads.
+pub fn load_to_run(name: &str, args: &Args) -> Result<Loaded, String> {
+    share_memory_beside(&device_option(args)?);
+    if let Some(named) = args.get("mmproj-device") {
+        share_memory_beside(&devices_named("mmproj-device", named)?);
+    }
+    load_model(name, args)
+}
+
 /// Finds and opens the model the user named. `--cpus` applies before the
 /// model opens, so every thread started after it stays on those CPUs, and
 /// `--mlock` reads the weights in once the model is open.
@@ -603,7 +613,7 @@ fn devices_named(option: &str, value: &str) -> Result<DeviceChoice, String> {
         "cpu" | "none" => return Ok(DeviceChoice::Cpu),
         numbers => numbers,
     };
-    let devices = smallm::gpu::devices();
+    let devices = gpu::devices();
     let mut chosen = Vec::new();
     for number in numbers.split(',') {
         let index = number
@@ -617,6 +627,25 @@ fn devices_named(option: &str, value: &str) -> Result<DeviceChoice, String> {
         })?);
     }
     Ok(DeviceChoice::Devices(chosen))
+}
+
+/// Whether a model may come to run on a graphics card, as far as the options say.
+pub fn may_use_cards(device: &DeviceChoice) -> bool {
+    let is_card = |kind: DeviceKind| matches!(kind, DeviceKind::Card | DeviceKind::Unified);
+    match device {
+        DeviceChoice::Cpu => false,
+        DeviceChoice::Auto => gpu::devices().iter().any(|device| is_card(device.kind)),
+        DeviceChoice::Devices(_) => true,
+    }
+}
+
+/// Has all threads share one pool of memory if `device` may be a graphics card. Beside a card
+/// many pools cost up to 200 MB more, and without one they take less
+/// ([`smallm::memory::share_one_pool`]).
+pub fn share_memory_beside(device: &DeviceChoice) {
+    if may_use_cards(device) {
+        smallm::memory::share_one_pool();
+    }
 }
 
 /// The context window of `--ctx`, if there is one. Zero is as long a one as the

@@ -13,7 +13,7 @@ use smallm::gpu::DeviceChoice;
 use smallm::model::{Embedder, Pooling, Vocoder, normalize};
 use smallm::{Model, SessionConfig};
 
-use super::{LORA, device_option, load_model};
+use super::{LORA, device_option, load_model, share_memory_beside};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::models;
 
@@ -119,6 +119,7 @@ fn embedder(
         DeviceChoice::Auto if work < CARD_FROM => DeviceChoice::Cpu,
         device => device,
     };
+    share_memory_beside(&device);
     let config = SessionConfig {
         threads,
         batch_threads: threads,

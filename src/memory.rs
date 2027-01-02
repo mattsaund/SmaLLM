@@ -1,4 +1,4 @@
-//! How much memory is free for another model.
+//! How much memory is free for another model, and how the C library keeps what is freed.
 //!
 //! Weights are read in place, so nothing fails when there is too little memory for all models
 //! that are loaded. The system drops the pages of one model to read those of another from the
@@ -17,6 +17,49 @@ pub fn available() -> Option<u64> {
 pub fn free_beside(mapped: u64) -> Option<u64> {
     let counted = if system::COUNTS_FILES { mapped } else { 0 };
     Some(available()?.saturating_sub(counted))
+}
+
+/// Has all threads of this process take their memory from one pool, for a program that runs
+/// models on a graphics card.
+///
+/// glibc gives every thread a pool of its own. The shader compiler of a card's driver runs on
+/// several threads, at the start and later on, and leaves pieces behind in each pool. With
+/// NVIDIA's, a server came to hold 300 MB of its own that way, and 90 with one pool for all.
+/// On the CPU alone many pools take less.
+///
+/// It counts for the whole process, so the engine never calls this by itself. It has to come
+/// before the threads, as a pool that is there stays, and above eight glibc asks no more.
+pub fn share_one_pool() {
+    pools::share_one();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod pools {
+    use std::env;
+    use std::ffi::c_int;
+
+    /// `M_ARENA_MAX`: how many pools there may be.
+    const MOST: c_int = -8;
+
+    unsafe extern "C" {
+        fn mallopt(what: c_int, value: c_int) -> c_int;
+    }
+
+    pub fn share_one() {
+        // Whoever sets this in the environment has a reason.
+        if env::var_os("MALLOC_ARENA_MAX").is_some() {
+            return;
+        }
+        // SAFETY: this sets one number, which glibc reads when a thread without a pool wants
+        // one. The pools that are there stay.
+        unsafe { mallopt(MOST, 1) };
+    }
+}
+
+/// Other C libraries have one pool, or none that could be set.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+mod pools {
+    pub fn share_one() {}
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -228,5 +271,60 @@ mod tests {
         // counted anyway, it makes no difference.
         let beside = free_beside(u64::MAX).unwrap();
         assert_eq!(beside == 0, system::COUNTS_FILES);
+    }
+
+    /// The pools are those of a whole process, so this counts them in two children, one that
+    /// shares and one that does not.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn threads_share_the_pools_there_are() {
+        use std::collections::BTreeSet;
+        use std::process::Command;
+        use std::sync::Barrier;
+        use std::{env, thread};
+
+        const CHILD: &str = "SMALLM_TEST_POOLS";
+        const THREADS: usize = 8;
+        /// A pool is a part of the address space of 64 MiB, or of 1 on 32 bits.
+        const POOL: usize = if size_of::<usize>() == 8 {
+            64 << 20
+        } else {
+            1 << 20
+        };
+        if let Ok(share) = env::var(CHILD) {
+            if share == "yes" {
+                share_one_pool();
+            }
+            // All threads are there at once, since one takes over the pool of another that
+            // ended.
+            let all = Barrier::new(THREADS);
+            let place = || {
+                let some = vec![1u8; 1000];
+                all.wait();
+                some.as_ptr().addr() / POOL
+            };
+            let pools: BTreeSet<usize> = thread::scope(|scope| {
+                let threads: Vec<_> = (0..THREADS).map(|_| scope.spawn(place)).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            println!("\npools: {}.", pools.len());
+            return;
+        }
+        let pools = |share: &str| -> usize {
+            let name = "memory::tests::threads_share_the_pools_there_are";
+            let mut child = Command::new(env::current_exe().unwrap());
+            child.args([name, "--exact", "--nocapture"]);
+            child.env(CHILD, share).env_remove("MALLOC_ARENA_MAX");
+            let said = String::from_utf8(child.output().unwrap().stdout).unwrap();
+            let count = said
+                .split("pools: ")
+                .nth(1)
+                .and_then(|s| s.split('.').next());
+            count.and_then(|n| n.parse().ok()).expect(&said)
+        };
+        // The thread that runs the test has one already. The first pool of all may lie across
+        // the edge of two parts.
+        let (shared, apart) = (pools("yes"), pools("no"));
+        assert!(shared <= 3 && shared < apart, "{shared} and {apart}");
     }
 }

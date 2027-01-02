@@ -32,7 +32,7 @@ use smallm::model::Vocoder;
 use smallm::speech::{Listener, Options, Progress, Speaker, Speech, Spoken, Voice};
 use smallm::{Model, Session, SessionConfig};
 
-use super::{SESSION_SPECS, describe, encoders, load_model, session_config, sound};
+use super::{SESSION_SPECS, describe, encoders, load_to_run, session_config, sound};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::{models, term};
 
@@ -596,7 +596,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     if let Some(sound) = args.get("audio") {
         // Before standard input is waited for.
         std::fs::metadata(sound).map_err(|error| format!("{sound}: {error}"))?;
-        let model = load_model(name, &args)?.model;
+        let model = load_to_run(name, &args)?.model;
         if model.config().arch != "moshi" {
             return Err(
                 "--audio is for models that speak while they listen, Hibiki and Moshi. `smallm run \
@@ -616,7 +616,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
         }
         words => words.join(" "),
     };
-    let loaded = load_model(name, &args)?;
+    let loaded = load_to_run(name, &args)?;
     let model = &loaded.model;
     if model.config().arch == "moshi" {
         return answer(&args, model, &path);
