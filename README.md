@@ -19,7 +19,7 @@ Website: https://msaunders.dev/smallm/
 9.77 MB DragonFly BSD, 10.48 MB illumos
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
-7.9 MB beyond the mapped model file
+8.0 MB beyond the mapped model file
 
 **Speed, Llama 3.2 1B Q4_K_M, prompt and generation in tokens per second:**\
 1,241 and 56.0 on 8 cores of an Intel Core i7-14700K\

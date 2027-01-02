@@ -111,12 +111,12 @@ before it is used. Anonymous memory (RssAnon), Llama 3.2 1B Q4_K_M:
 
 | | Model loaded | Session, 4,096-token context | After 256 tokens |
 |---|---|---|---|
-| SmaLLM | **7.7 MB** | **7.9 MB** | **25 MB** |
+| SmaLLM | **7.7 MB** | **8.0 MB** | **26 MB** |
 | llama.cpp | 508 MB | 637 MB | 670 MB |
 
-As servers, after the same request, SmaLLM holds 29 MB, llama.cpp 695 MB and
+As servers, after the same request, SmaLLM holds 31 MB, llama.cpp 695 MB and
 Ollama 1,041 MB. The difference grows with the weights. On gpt-oss-20b (MXFP4)
-the servers hold 64 MB, 9,957 MB and 11,810 MB.
+the servers hold 65 MB, 9,957 MB and 11,810 MB.
 
 ### How it works
 
@@ -154,10 +154,17 @@ the servers hold 64 MB, 9,957 MB and 11,810 MB.
   the page cache, so every process uses the same copy of the weights.
 - **Millisecond loads.** Nothing is copied or repacked at load.
 
-On a graphics card the weights are in its memory. A server with Llama 3.2 1B
-then holds 35 MB of its own and 836 MiB of the card's, llama.cpp's CUDA build
-304 MB and 1,112 MiB. On an Apple GPU the weights stay in the mapped file: 126
-MB against 270.
+On a graphics card the weights are in its memory. On an RTX 4070, a server of
+0.8.5 with Llama 3.2 1B holds 106 MB of its own and 929 MiB of the card's after
+one answer, llama.cpp's CUDA build 282 MB and 1,144 MiB. On an Apple GPU the
+weights stay in the mapped file: 126 MB against 270.
+
+On Linux, 0.8.5 comes to hold about 300 MB there after many answers. NVIDIA's
+driver compiles shaders on several threads, and leaves pieces behind in the pool
+of memory that glibc gives each of them. Later versions have one pool for all
+threads beside a card: 79 MB after one answer and 90 after many.
+`MALLOC_ARENA_MAX=1` in the environment does the same for 0.8.5, and for other
+programs that use the library.
 
 ### Trade-offs
 
