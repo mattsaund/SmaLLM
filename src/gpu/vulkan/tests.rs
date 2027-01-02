@@ -869,6 +869,9 @@ fn top_finds_the_most_likely_tokens() {
 
 /// A shader declares what it needs of a device. `Vulkan::open` has to switch that on, or
 /// the driver may do as it likes. Most drivers do not say anything then.
+///
+/// With Vulkan's memory model, barriers and atomics for the whole device are a part that is
+/// switched on by itself. No shader needs them.
 #[test]
 fn shaders_need_what_is_switched_on() {
     // Shaders at all, subgroups with sums, addresses of memory, Vulkan's memory model.
@@ -887,18 +890,43 @@ fn shaders_need_what_is_switched_on() {
         // Programs only have these where the device has matrix units.
         let tiles = ["matmul", "attend_many", "delta_many"].contains(&name);
         let words = words(&std::fs::read(&path).unwrap());
+        // The constants that are 1, which is the number of that scope.
+        let mut ones = Vec::new();
         // After five words each instruction begins with its length and its number.
         let mut at = 5;
         while at < words.len() {
-            // OpCapability.
-            if words[at] & 0xffff == 17 {
-                let needs = words[at + 1];
-                assert!(
-                    ALL.contains(&needs) || (tiles && WITH_MATRIX_UNITS.contains(&needs)),
-                    "{name} needs capability {needs}"
-                );
-            }
-            at += (words[at] >> 16) as usize;
+            let instruction = &words[at..][..(words[at] >> 16) as usize];
+            at += instruction.len();
+            let scopes = match instruction[0] & 0xffff {
+                // OpCapability.
+                17 => {
+                    let needs = instruction[1];
+                    assert!(
+                        ALL.contains(&needs) || (tiles && WITH_MATRIX_UNITS.contains(&needs)),
+                        "{name} needs capability {needs}"
+                    );
+                    continue;
+                }
+                // OpConstant.
+                43 => {
+                    if instruction[3] == 1 {
+                        ones.push(instruction[2]);
+                    }
+                    continue;
+                }
+                // OpControlBarrier has one for who waits and one for what is seen then,
+                // OpMemoryBarrier the latter.
+                224 => 1..3,
+                225 => 1..2,
+                // OpAtomicStore, and the others, which return something.
+                228 => 2..3,
+                227 | 229..=242 => 4..5,
+                _ => continue,
+            };
+            assert!(
+                !instruction[scopes].iter().any(|scope| ones.contains(scope)),
+                "{name} names the whole device"
+            );
         }
     }
     assert!(shaders > 30, "{shaders} shaders");
