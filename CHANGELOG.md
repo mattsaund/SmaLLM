@@ -3,7 +3,7 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
-## Unreleased
+## 0.8.5 - 2027-01-02
 
 - **`smallm batch` answers a file of requests, and goes on after a break.** It takes
   OpenAI's batch files, or a request on each line. It may be stopped, killed or
