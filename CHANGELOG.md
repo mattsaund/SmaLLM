@@ -5,6 +5,12 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
 
 ## 0.8.5 - 2027-01-02
 
+Jobs answer files of requests and go on after a power cut. SmaLLM makes GGUF files
+itself, with `smallm convert`, `quantize` and `imatrix`. Images, sounds, embeddings and
+LoRA adapters run on graphics cards. Commands and requests that were written for
+llama.cpp and Ollama work as they are, and a Raspberry Pi 5 generates 4 to 10 percent
+faster. The program is a quarter larger for all that, 7.53 MB on Linux for x86-64.
+
 - **`smallm batch` answers a file of requests, and goes on after a break.** It takes
   OpenAI's batch files, or a request on each line. It may be stopped, killed or
   lose its power at any time. The same command goes on in the middle of an answer,

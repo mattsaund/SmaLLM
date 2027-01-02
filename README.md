@@ -4,28 +4,28 @@ SmaLLM is an inference engine for language models in GGUF format. Much of
 its design is for low-power hardware (single-board computers, mini PCs, old
 laptops), and it runs just as well on desktops and GPUs. It reads the same
 model files and serves the same APIs as llama.cpp's server and Ollama, so it
-works as a drop-in replacement for either. One binary of 3.80 to 7.94 MB, no
+works as a drop-in replacement for either. One binary of 4.87 to 10.48 MB, no
 dependencies, no required configuration.
 
 Website: https://msaunders.dev/smallm/
 
 **Binary size, release builds:**\
-6.06 MB Linux (x86_64), 4.56 MB Linux (arm64)\
-6.47 MB and 4.96 MB for the same with GPUs\
-4.65 MB Linux (armv7), 4.74 MB Linux (armv6), 3.80 MB Linux (riscv64)\
-6.11 MB macOS (Intel), 4.88 MB macOS (Apple silicon)\
-6.75 MB Windows (x86_64), 5.21 MB Windows (arm64)\
-6.18 to 6.37 MB FreeBSD, OpenBSD and NetBSD (x86_64), 4.79 to 4.84 MB (arm64)\
-7.46 MB DragonFly BSD, 7.94 MB illumos
+7.53 MB Linux (x86_64), 5.71 MB Linux (arm64)\
+8.13 MB and 6.28 MB for the same with GPUs\
+6.02 MB Linux (armv7), 6.12 MB Linux (armv6), 4.87 MB Linux (riscv64)\
+7.68 MB macOS (Intel), 6.06 MB macOS (Apple silicon)\
+8.43 MB Windows (x86_64), 6.66 MB Windows (arm64)\
+7.77 to 8.06 MB FreeBSD, OpenBSD and NetBSD (x86_64), 6.04 to 6.16 MB (arm64)\
+9.77 MB DragonFly BSD, 10.48 MB illumos
 
 **Anonymous memory, Llama 3.2 1B, 4,096-token context:**\
 7.9 MB beyond the mapped model file
 
 **Speed, Llama 3.2 1B Q4_K_M, prompt and generation in tokens per second:**\
-1,251 and 53.3 on 8 cores of an Intel Core i7-14700K\
-27,316 and 372 on an NVIDIA RTX 5060 Ti\
-129 and 14.2 on a Raspberry Pi 5\
-54.7 and 11.4 on the two Cortex-A76 cores of an Allwinner A733
+1,210 and 51.9 on 8 cores of an Intel Core i7-14700K\
+29,543 and 439 on an NVIDIA RTX 4070\
+131 and 14.9 on a Raspberry Pi 5\
+55.7 and 11.5 on the two Cortex-A76 cores of an Allwinner A733
 
 Comparisons with llama.cpp and Ollama on the same hardware, the details of
 each test and how the memory stays small are in
@@ -197,7 +197,7 @@ static, with the header and the Python binding.
 
 ## Status
 
-Version 0.8.4. [docs/TODO.md](docs/TODO.md) lists what is done and what is
+Version 0.8.5. [docs/TODO.md](docs/TODO.md) lists what is done and what is
 left, and [docs/PARITY.md](docs/PARITY.md) compares SmaLLM with llama.cpp
 and Ollama area by area, with measurements.
 

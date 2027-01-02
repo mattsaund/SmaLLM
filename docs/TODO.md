@@ -14,6 +14,10 @@ default binary stays small.
 
 The leads in speed, memory and size have to hold. These come first:
 
+- [ ] A smaller program. 0.8.5 is a quarter larger than 0.8.4, and its C library two thirds. `convert` and `quantize`
+      take 0.67 MB of 8.7 in a build for x86-64, since they are compiled for speed. In a crate of their own they can be
+      compiled for size, as the server is. The largest parts are the encoders of images and sounds (1.9 MB) and the
+      models (1.6 MB).
 - [x] Images as input through the encoders of Gemma 3, SmolVLM, Qwen2-VL, Qwen2.5-VL and Qwen3-VL, with PNG and JPEG read
       without a library: `smallm run --image`, the chat's `/image`, `image_url` parts and Ollama's `images`.
 - [x] LFM2-VL's encoder: SigLIP 2 at the image's own size, resized as torchvision resizes, with its learned positions
@@ -357,7 +361,7 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [x] CI on Linux, macOS and Windows, on x86-64 and ARM, with ARMv7 and RISC-V under emulation
 - [x] FreeBSD, OpenBSD, NetBSD, DragonFly BSD, illumos, Solaris and Haiku: `install.sh` installs it there, and CI runs
       the tests in virtual machines
-- [x] Tagged releases, the latest 0.8.4
+- [x] Tagged releases, the latest 0.8.5
 
 ## Fixes from board testing
 

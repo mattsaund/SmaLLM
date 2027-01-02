@@ -11,34 +11,36 @@ Llama 3.2 1B, Q4_K_M, in tokens per second:
 
 | Threads | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|---|---|---|
-| 1 | **181** | 103 | 104 | 27.1 | 27.2 | **27.6** |
-| 2 | **356** | 201 | 206 | **43.2** | 40.6 | 42.4 |
-| 4 | **688** | 392 | 402 | **50.4** | 47.3 | 48.6 |
-| 8 | **1,251** | 745 | 743 | **53.3** | 50.0 | 51.5 |
-| 4, Raspberry Pi 5 | **129** | 76.9 | 98.9 | **14.2** | 13.6 | 13.7 |
-| 2, Allwinner A733 | **54.7** | 29.5 | 42.6 | **11.4** | 10.1 | 10.6 |
+| 1 | **179** | 100 | 99.2 | 25.1 | 25.6 | **26.0** |
+| 2 | **353** | 194 | 192 | **41.1** | 37.6 | 37.3 |
+| 4 | **654** | 366 | 376 | **47.8** | 45.0 | 45.2 |
+| 8 | **1,210** | 672 | 692 | **51.9** | 46.5 | 49.2 |
+| 4, Raspberry Pi 5 | **131** | 77.2 | 98.2 | **14.9** | 13.7 | 13.7 |
+| 2, Allwinner A733 | **55.7** | 29.5 | 42.9 | **11.5** | 10.1 | 10.8 |
 
 Intel Core i7-14700K under Linux, every engine on the fast cores, a Raspberry Pi
-5's four Cortex-A76 cores and an Allwinner A733's two. Release builds of
-llama.cpp b12870 and Ollama 0.40.18 on the CPU (b13642 and 0.40.26 on the
-boards), a 256-token prompt (128 on the boards) and 64 tokens generated after it,
-the best of five runs (three), the engines taking turns. With its threads tuned,
-llama.cpp reaches 747 and 51.4 on 8 threads.
+5's four Cortex-A76 cores and an Allwinner A733's two. SmaLLM 0.8.5 on
+2027-01-02, and release builds of llama.cpp b12870 and Ollama 0.40.18 on the CPU
+(b13642 and 0.40.26 on the boards). A 256-token prompt (128 on the boards) and 64
+tokens generated after it, the best of five runs (three), the engines taking
+turns. With its threads tuned, llama.cpp reaches 703 and 49.4 on 8 threads.
 [PARITY.md](PARITY.md) has 28 more models and formats.
 
 On GPUs, a 512-token prompt (about 500 for Ollama) and 128 tokens generated:
 
 | GPU | Prompt: SmaLLM | llama.cpp | Ollama | Generation: SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|---|---|---|
+| RTX 4070 | **29,543** | 27,854 | 24,684 | **439** | 428 | 384 |
 | RTX 5060 Ti | **27,316** | 19,346 | 18,816 | **372** | 338 | 324 |
 | RTX 3060 | **12,352** | 11,422 | 10,659 | **294** | 266 | 255 |
 | Apple M4 | **1,538** | 1,475 | 1,361 | **116** | 110 | 113 |
 
 Vulkan and Metal, against llama.cpp b12870's CUDA build (its Vulkan build is
-slower) and Metal, and Ollama 0.40.18, the best of ten runs. The two cards are
-on PCIe 3.0 x1 links, which SmaLLM crosses with only the most likely tokens'
-logits when the sampler needs no more. The M4's Ollama numbers are from
-0.7.0.
+slower) and Metal, and Ollama 0.40.18, the best of ten runs. The RTX 4070 ran
+SmaLLM 0.8.5 and drew the desktop at the same time. The other GPUs ran 0.7.8. The
+RTX 5060 Ti and RTX 3060 are on PCIe 3.0 x1 links, which SmaLLM crosses with only
+the most likely tokens' logits when the sampler needs no more. The M4's Ollama
+numbers are from 0.7.0.
 
 **Guessing ahead.** Where an answer repeats its context, as in edits of code,
 summaries and lists, or where a grammar leaves one way to go on, the next
@@ -183,8 +185,8 @@ llama.cpp b12870 on an Intel Core i7-14700K with a 4,096-token context.
 
 ## Size
 
-The program (chat, server, downloader) is 3.80 to 7.94 MB depending on the
-platform. The engine as a shared library is 2.28 to 3.12 MB. llama.cpp
+The program (chat, server, downloader) is 4.87 to 10.48 MB depending on the
+platform. The engine as a shared library is 3.75 to 5.22 MB. llama.cpp
 b13642's CPU-only libraries total 8.9 MB on the same machine, and 29 MB with
 the ones its server and chat need. Ollama's program is 45 MB, next to 65 MB of
 CPU libraries. Both have features SmaLLM lacks, listed in
@@ -193,4 +195,4 @@ CPU libraries. Both have features SmaLLM lacks, listed in
 Release builds compile the standard library for size (`-Z build-std` with
 `optimize_for_size`), which saves about 20 percent. The program around the
 engine is always compiled for size. A source build with stable Rust is about
-7.7 MB.
+10 MB.

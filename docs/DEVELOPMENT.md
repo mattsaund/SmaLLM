@@ -34,9 +34,9 @@ engine matches llama.cpp on real models there.
 
 The desktop's numbers against llama.cpp are in the README.
 
-0.6.1 was measured on the A733 (see "0.6.1" below), and 0.8.4 on both boards. All
-tests passed on the A733 on 2026-12-31, and the tests against real models on the
-Raspberry Pi 5, but for the two largest models.
+0.6.1 was measured on the A733 (see "0.6.1" below), and 0.8.5 on both boards. All
+tests passed on both on 2027-01-02, the ones against real models too. Only the two
+largest models were left out on the Raspberry Pi 5.
 
 ## Measure first
 
@@ -397,11 +397,11 @@ generates 11.7, 0.8.0 52.9 and 11.6, 0.7.8 55.6 and 11.7. The encoders and
 speech that 0.8.0 and 0.8.1 add leave text where it was. 0.8.0 had not run on
 the board before.
 
-### 0.8.1 to 0.8.4, and what came after
+### 0.8.1 to 0.8.5
 
-The published ARM64 programs and the one of 2026-12-31, on the two A76 cores, a
-128-token prompt and 64 tokens generated, tokens a second, best of three rounds in
-which the programs took turns:
+The published ARM64 programs on the two A76 cores, a 128-token prompt and 64 tokens
+generated, tokens a second, best of three rounds in which the programs took turns. The
+first four rows were measured on 2026-12-31, the last two on 2027-01-02:
 
 | Program | Llama 3.2 1B, reads / generates | Qwen3 0.6B | Gemma 3 270M |
 |---|---|---|---|
@@ -409,11 +409,12 @@ which the programs took turns:
 | 0.8.2 | 54.3 / 11.2 | 103.1 / 20.1 | 433.0 / 31.0 |
 | 0.8.3 | 54.8 / 11.2 | 103.3 / 20.5 | 432.1 / 31.1 |
 | 0.8.4 | 54.6 / 11.2 | 107.0 / 20.1 | 435.9 / 31.2 |
-| 2026-12-31 | 54.8 / 11.2 | 106.5 / 20.3 | 439.8 / 31.9 |
+| 0.8.4, again | 54.0 / 11.4 | 106.4 / 20.5 | 435.1 / 31.8 |
+| 0.8.5 | 55.3 / 11.6 | 106.5 / 21.2 | 440.4 / 31.8 |
 
-All three models are Q4_K_M. No version got slower on this board. What came after
-0.8.4 helps other work: encoders, models in 16-bit floats and long contexts (see the
-parts on them under "Raspberry Pi 5" below).
+All three models are Q4_K_M. No version got slower on this board. 0.8.5 helps other
+work more: encoders, models in 16-bit floats and long contexts (see the parts on them
+under "Raspberry Pi 5" below).
 
 ### What instructions cost, and rows for several requests
 
@@ -488,7 +489,7 @@ Raspberry Pi 5 with 8 GB: four Cortex-A76 cores at 2.4 GHz with the dot
 product extension but no i8mm, 512 KB of L2 cache each and 2 MB of L3,
 LPDDR4X memory, an SD card that reads about 90 MB/s, and Debian 13 with
 Raspberry Pi's 6.18 kernel for every model, whose pages have 4 KB. Measured
-first on 2026-12-08 with SmaLLM 0.7.3, and again on 2026-12-30 with 0.8.4.
+first on 2026-12-08 with SmaLLM 0.7.3, and again on 2027-01-02 with 0.8.5.
 
 **It needs its 5 A supply.** On one that gives 3 A
 (`/proc/device-tree/chosen/power/max_current`), four threads pulled the 5 V input
@@ -505,8 +506,9 @@ gpt-oss-20b (12.1 GB) and Inkling 2 Mini (9.1 GB) are larger than the board's
 memory and pass too, reading their pages again from the SD card, in 300 seconds
 for both.
 
-The last full run was on 2026-12-31: 86 golden tests and 98 tests of the server with
-real models, none failed. The two models above were left out of that one.
+The last full run was on 2027-01-02: 1,103 tests of the library, 87 golden tests, and
+236 of the command line and the server, none failed. The two models above were left
+out of that one.
 
 **The kernel with 16 KB pages is as fast.** Raspberry Pi OS starts that one on a Pi 5
 unless `config.txt` says otherwise. All 1,048 unit tests and the 15 golden tests that
@@ -520,7 +522,7 @@ were tried pass with it. Prompt / generation in tokens per second:
 
 ### Against llama.cpp and Ollama
 
-SmaLLM 0.8.4's published static program, which the installer gives a Pi,
+SmaLLM 0.8.5's published static program, which the installer gives a Pi,
 against llama.cpp b13642's `ubuntu-arm64` release (its `armv8.2_2` CPU
 variant) and Ollama 0.40.26, with `tools/reference/speed.py`: a 128-token
 prompt and 64 tokens generated after it, the engines in turns, each run
@@ -529,40 +531,40 @@ all four cores:
 
 | Model | SmaLLM | llama.cpp | llama.cpp, tuned | Ollama |
 |---|---|---|---|---|
-| SmolLM2 135M | **916** / **97.8** | 283 / 92.1 | 283 / 92.2 | 307 / 92.0 |
-| Gemma 3 270M | **883** / 43.8 | 318 / 44.5 | 318 / **44.7** | 337 / 43.7 |
-| LFM2.5 350M | **413** / **49.7** | 259 / 48.7 | 259 / 48.4 | Not measured |
-| Granite 4.0 H 350M | **305** / **36.4** | 212 / 29.9 | 212 / 29.9 | 232 / 30.6 |
-| Falcon-H1 0.5B | **186** / **26.7** | 129 / 21.3 | 128 / 21.4 | 142 / 21.2 |
-| Qwen3 0.6B | **239** / **27.4** | 154 / 25.4 | 155 / 25.2 | 183 / 24.6 |
-| Qwen3.5 0.8B | **175** / **18.3** | 112 / 15.7 | 112 / 15.6 | 126 / 15.6 |
-| Llama 3.2 1B | **129** / **14.2** | 76.9 / 13.6 | 77.1 / 13.6 | 98.9 / 13.7 |
+| SmolLM2 135M | **931** / **99.8** | 284 / 91.1 | 283 / 91.0 | 306 / 92.0 |
+| Gemma 3 270M | **904** / **46.8** | 318 / 44.7 | 318 / 44.7 | 337 / 43.7 |
+| LFM2.5 350M | **414** / **52.1** | 258 / 48.4 | 258 / 48.4 | Not measured |
+| Granite 4.0 H 350M | **306** / **37.3** | 213 / 29.9 | 213 / 29.8 | 231 / 30.5 |
+| Falcon-H1 0.5B | **187** / **27.9** | 128 / 21.6 | 128 / 21.7 | 144 / 21.8 |
+| Qwen3 0.6B | **245** / **27.7** | 154 / 25.3 | 154 / 25.4 | 189 / 25.3 |
+| Qwen3.5 0.8B | **175** / **19.3** | 112 / 15.6 | 112 / 15.7 | 123 / 15.4 |
+| Llama 3.2 1B | **131** / **14.9** | 77.2 / 13.7 | 77.1 / 13.7 | 98.2 / 13.7 |
 
 And with two threads on two of the cores:
 
 | Model | SmaLLM | llama.cpp | llama.cpp, tuned | Ollama |
 |---|---|---|---|---|
-| SmolLM2 135M | **528** / **80.7** | 147 / 75.0 | 147 / 75.0 | 160 / 78.0 |
-| Gemma 3 270M | **545** / **43.3** | 170 / 43.2 | 170 / 43.2 | 183 / 42.8 |
-| LFM2.5 350M | **225** / **53.9** | 137 / 48.2 | 137 / 48.2 | Not measured |
-| Granite 4.0 H 350M | **176** / **40.1** | 117 / 36.7 | 118 / 36.4 | 138 / 32.2 |
-| Falcon-H1 0.5B | **107** / **29.8** | 70.5 / 26.6 | 70.3 / 26.6 | 84.6 / 23.5 |
-| Qwen3 0.6B | **132** / **28.9** | 82.1 / 24.4 | 82.1 / 24.2 | 105 / 25.2 |
-| Qwen3.5 0.8B | **100** / **20.1** | 63.5 / 17.1 | 63.5 / 17.2 | 72.4 / 18.5 |
-| Llama 3.2 1B | **68.9** / **15.6** | 41.2 / 14.0 | 41.3 / 14.0 | 54.4 / 14.6 |
+| SmolLM2 135M | **539** / **80.6** | 147 / 74.9 | 147 / 74.9 | 160 / 77.7 |
+| Gemma 3 270M | **555** / 43.2 | 170 / **43.3** | 170 / **43.3** | 183 / 42.7 |
+| LFM2.5 350M | **227** / **54.1** | 137 / 49.0 | 137 / 48.7 | Not measured |
+| Granite 4.0 H 350M | **176** / **40.7** | 117 / 37.0 | 118 / 36.8 | 138 / 32.5 |
+| Falcon-H1 0.5B | **108** / **30.1** | 70.5 / 26.8 | 70.5 / 26.8 | 84.6 / 23.8 |
+| Qwen3 0.6B | **135** / **29.2** | 82.2 / 24.3 | 82.1 / 24.3 | 105 / 25.1 |
+| Qwen3.5 0.8B | **100** / **20.6** | 63.4 / 17.5 | 63.4 / 17.3 | 72.5 / 18.7 |
+| Llama 3.2 1B | **69.4** / **15.5** | 41.4 / 14.0 | 41.4 / 14.1 | 54.4 / 14.7 |
 
-SmaLLM reads prompts 1.4 to 3.2 times as fast as llama.cpp on four threads, and
-1.5 to 3.6 times on two. It generates up to 25 percent faster, but for Gemma 3
-270M on four threads, where it is 2 percent behind. Ollama ended LFM2.5's answers
-before 64 tokens.
+SmaLLM reads prompts 1.4 to 3.3 times as fast as llama.cpp on four threads, and
+1.5 to 3.7 times on two. It generates 5 to 29 percent faster on four, where it takes
+fewer of them if that is faster (see below). On two it is level for Gemma 3 270M, and
+8 to 20 percent faster for the others. Ollama ended LFM2.5's answers before 64 tokens.
 
 ### How many threads generate the fastest
 
-Six of the eight models above generate faster on two threads than on four, with
-SmaLLM. The memory gives 13 to 14 GB/s, whatever asks for it, and two cores ask for
-as much. More of them read in more places at once, between which the memory has to
-switch. Tokens per second by the number of threads, 64 tokens after a prompt of
-32:
+With a fixed number of threads, six of the eight models above generate faster on two
+than on four. The memory gives 13 to 14 GB/s, whatever asks for it, and two cores
+ask for as much. More of them read in more places at once, between which the memory
+has to switch. Tokens per second by the number of threads, 64 tokens after a prompt
+of 32:
 
 | Model | 1 | 2 | 3 | 4 | 3, small pieces | 4, small pieces |
 |---|---|---|---|---|---|---|
@@ -581,7 +583,7 @@ threads read next to each other. Pieces of 8 KB are no faster and those of 4 KB
 slower, since handing them out costs time too. With two threads small pieces lose 3
 to 11 percent.
 
-So SmaLLM finds the way by itself since then (`src/model/pace.rs`). It times steps
+So SmaLLM finds the way by itself since 0.8.5 (`src/model/pace.rs`). It times steps
 in turns, since the memory slows down by 4 percent within the first seconds, as it
 gets warm. Tokens per second with that, for 128 tokens after a prompt of 128, best
 of two, and the threads it was on in the end:
