@@ -6,9 +6,10 @@ its gaps into a list. Update it when a gap closes, and when the competitors
 move.
 
 State as of SmaLLM 0.8.5 (2027-01-02), against llama.cpp b12870 and Ollama
-0.40.18. The tables of speed and memory were measured for 0.7.8 (2026-12-09) on a quiet
-machine. Those of the two ARM boards are 0.8.5's, against b13642 and Ollama
-0.40.26. The rows of files that were not kept (Llama 3.2 1B in the low-bit
+0.40.18. The speed on x86 and on the RTX 4070 was measured for 0.8.5 on a quiet
+machine, and that of the two ARM boards as well, against b13642 and Ollama
+0.40.26. The tables of memory, of the other two cards and of the M4 are 0.7.8's
+(2026-12-09). The rows of files that were not kept (Llama 3.2 1B in five low-bit
 formats, and LFM3 in Q4_0 and Nemotron on the A733) are 0.6.1's against b12858,
 and Ollama on the M4 is 0.7.0's. Features of llama.cpp are
 counted from its source (see "Keeping this page current" below). Ollama's were
@@ -23,16 +24,17 @@ Ollama is its release on the CPU. All numbers come from
 `tools/reference/speed.py`, which runs the engines in turns and keeps the best
 of five runs: a 256-token prompt, and 64 tokens generated after it. "Tuned" is
 llama.cpp with `OMP_WAIT_POLICY=active`, `OMP_PROC_BIND=true` and
-`OMP_PLACES=cores`, the fastest setting found for it. The six rows of Llama 3.2
-1B in low-bit formats are 0.6.1's, against b12858: their files were not kept.
+`OMP_PLACES=cores`, the fastest setting found for it. Five rows of Llama 3.2 1B
+in low-bit formats, all but IQ3_M, are 0.6.1's against b12858: their files were
+not kept. Ollama ended LFM2.5's answers early, so that row has no number for it.
 
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | Binary size | 4.87 to 10.48 MB (Linux x86-64 7.53, with GPUs 8.13, ARM64 5.71), no dependencies | 8.9 MB of CPU libraries, 29 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
 | A server's own memory, Llama 3.2 1B | 29 MB | 695 MB | 1,041 MB |
 | A server's own memory, gpt-oss-20b | 64 MB | 9,957 MB | 11,810 MB |
-| Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.55 times as fast on average, 1.53 times tuned | SmaLLM is 1.60 times as fast |
-| Generation speed | Ahead of llama.cpp on 28, of llama.cpp tuned on 21, of Ollama on 21 and level on 1 | SmaLLM is 1.18 times as fast on average, 1.04 times tuned | SmaLLM is 1.05 times as fast |
+| Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.57 times as fast on average, 1.55 times tuned | SmaLLM is 1.61 times as fast |
+| Generation speed | Ahead of llama.cpp on 27 and level on 1, of llama.cpp tuned on 22 and level on 1, of Ollama on 20 of 28 | SmaLLM is 1.17 times as fast on average, 1.04 times tuned | SmaLLM is 1.04 times as fast |
 | Four clients at once, Llama 3.2 1B | 174 tokens per second together | 169, 169 tuned | 155 |
 | Reading a photo or a sound, 16 encoders | [Ahead on all 16](BENCHMARKS.md#speed) (0.8.4) | SmaLLM is 1.46 times as fast on average | Not measured |
 
@@ -40,32 +42,32 @@ Tokens per second, the fastest in bold:
 
 | Model | Prompt: SmaLLM | llama.cpp | tuned | Ollama | Generation: SmaLLM | llama.cpp | tuned | Ollama |
 |---|---|---|---|---|---|---|---|---|
-| SmolLM2 135M | **6,843** | 2,784 | 2,825 | 2,821 | **424** | 266 | 386 | 395 |
-| Pythia 160M | **8,212** | 6,070 | 6,124 | 5,686 | **560** | 408 | 511 | 504 |
-| Gemma 3 270M | **7,011** | 2,993 | 3,050 | 2,840 | 174 | 156 | **179** | 167 |
-| ERNIE 4.5 0.3B | **3,951** | 2,404 | 2,428 | 2,316 | **190** | 150 | 165 | 162 |
-| LFM2.5 350M | **3,833** | 2,417 | 2,431 | 2,337 | **199** | 168 | 188 | 187 |
-| Granite 4.0 H 350M | **2,571** | 2,017 | 2,049 | 1,851 | **168** | 122 | 152 | 151 |
-| Hunyuan 0.5B | **2,307** | 1,500 | 1,509 | 1,363 | **119** | 96.5 | 105 | 104 |
-| Falcon-H1 0.5B | **1,580** | 1,255 | 1,265 | 1,143 | **118** | 84.4 | 106 | 108 |
-| Qwen3 0.6B | **2,077** | 1,375 | 1,383 | 1,369 | **101** | 85.1 | 91.3 | 92.2 |
-| Qwen3.5 0.8B | **1,525** | 1,113 | 1,123 | 1,029 | **73.5** | 63.9 | 70.0 | 64.0 |
-| Llama 3.2 1B | **1,251** | 745 | 747 | 743 | **53.3** | 50.0 | 51.4 | 51.5 |
-| OLMo 2 1B | **1,065** | 674 | 678 | 652 | **50.5** | 47.2 | 48.7 | 49.3 |
-| Granite 4.0 H 1B | **708** | 485 | 489 | 458 | **42.2** | 36.6 | 39.6 | 40.1 |
-| Granite 3.1 1B A400M (MoE) | **1,998** | 1,080 | 1,086 | 1,094 | **156** | 116 | 142 | 141 |
-| Mamba 2 130M (Q8_0) | **3,832** | 3,329 | 3,377 | 3,117 | **280** | 216 | 271 | 273 |
-| RWKV-7 0.1B (Q8_0) | **4,222** | 3,769 | 3,830 | 3,755 | **305** | 194 | 280 | 270 |
-| LFM3 1.7B | **822** | 487 | 489 | 471 | **39.2** | 36.1 | 37.6 | 37.8 |
-| Gemma 2 2B | **575** | 338 | 342 | 327 | **25.0** | 22.8 | 23.4 | 23.8 |
-| Gemma 3n E2B | **593** | 290 | 299 | 290 | **27.8** | 23.4 | 25.4 | 25.6 |
-| Gemma 4 E2B (Q4_0) | **1,272** | 950 | 960 | 917 | 27.5 | 26.7 | 27.8 | **28.1** |
-| Phi-4-mini 3.8B | **376** | 218 | 222 | 225 | **17.0** | 16.3 | 16.5 | **17.0** |
-| gpt-oss-20b (MXFP4) | **243** | 122 | 124 | 122 | 16.5 | 16.4 | 16.8 | **17.2** |
-| Inkling 2 Mini (UD-Q2_K_XL) | **103** | 67.2 | 67.6 | 62.5 | **13.8** | 11.3 | 12.9 | 12.8 |
+| SmolLM2 135M | **6,625** | 2,801 | 2,822 | 2,808 | **464** | 277 | 400 | 381 |
+| Pythia 160M | **8,067** | 6,030 | 6,102 | 5,677 | **568** | 420 | 515 | 494 |
+| Gemma 3 270M | **7,004** | 2,981 | 3,048 | 2,817 | **181** | 156 | 176 | 173 |
+| ERNIE 4.5 0.3B | **3,924** | 2,417 | 2,436 | 2,340 | **198** | 151 | 165 | 167 |
+| LFM2.5 350M | **3,810** | 2,410 | 2,416 | Not measured | **205** | 173 | 193 | Not measured |
+| Granite 4.0 H 350M | **2,582** | 2,005 | 2,041 | 1,846 | **165** | 124 | 154 | 156 |
+| Hunyuan 0.5B | **2,288** | 1,483 | 1,482 | 1,454 | **121** | 99.1 | 109 | 107 |
+| Falcon-H1 0.5B | **1,608** | 1,227 | 1,247 | 1,145 | **118** | 85.6 | 109 | 110 |
+| Qwen3 0.6B | **2,073** | 1,361 | 1,363 | 1,370 | **101** | 87.3 | 95.6 | 96.4 |
+| Qwen3.5 0.8B | **1,550** | 1,084 | 1,095 | 1,025 | **72.1** | 64.2 | 70.9 | 66.1 |
+| Llama 3.2 1B | **1,241** | 724 | 727 | 736 | **53.8** | 50.6 | 52.1 | 52.1 |
+| OLMo 2 1B | **1,069** | 658 | 661 | 670 | **51.0** | 46.9 | 48.5 | 49.3 |
+| Granite 4.0 H 1B | **699** | 472 | 475 | 447 | **42.4** | 36.5 | 39.5 | 39.8 |
+| Granite 3.1 1B A400M (MoE) | **1,945** | 1,052 | 1,054 | 1,052 | **155** | 114 | 139 | 140 |
+| Mamba 2 130M (Q8_0) | **3,818** | 3,269 | 3,301 | 3,008 | **272** | 212 | 270 | 269 |
+| RWKV-7 0.1B (Q8_0) | **5,414** | 3,583 | 3,800 | 3,669 | **303** | 192 | 278 | 259 |
+| LFM3 1.7B | **804** | 469 | 474 | 445 | **39.2** | 36.0 | 37.4 | 37.4 |
+| Gemma 2 2B | **582** | 330 | 334 | 326 | **25.2** | 23.2 | 23.8 | 24.1 |
+| Gemma 3n E2B | **651** | 283 | 292 | 284 | **27.6** | 23.6 | 25.5 | 26.2 |
+| Gemma 4 E2B (Q4_0) | **1,539** | 943 | 936 | 915 | 28.0 | 26.7 | 28.0 | **28.6** |
+| Phi-4-mini 3.8B | **364** | 210 | 216 | 219 | 17.0 | 16.4 | 16.7 | **17.1** |
+| gpt-oss-20b (MXFP4) | **245** | 120 | 122 | 120 | 16.5 | 16.5 | 17.0 | **17.4** |
+| Inkling 2 Mini (UD-Q2_K_XL) | **113** | 64.6 | 66.9 | 61.6 | **13.4** | 10.4 | 12.9 | 12.9 |
 | Llama 3.2 1B (Q2_K) | **975** | 693 | 703 | 712 | 69.7 | 68.9 | 73.0 | **74.7** |
 | Llama 3.2 1B (Q3_K_M) | **1,017** | 748 | 762 | 678 | 60.3 | 58.4 | 61.0 | **61.9** |
-| Llama 3.2 1B (IQ3_M) | **918** | 710 | 752 | 748 | **60.1** | 53.4 | 56.2 | 55.3 |
+| Llama 3.2 1B (IQ3_M) | **935** | 739 | 746 | 659 | **61.3** | 55.2 | 56.8 | 56.8 |
 | Llama 3.2 1B (IQ2_M) | **954** | 730 | 745 | 744 | 77.3 | 73.6 | **78.5** | 78.2 |
 | Llama 3.2 1B (IQ2_XXS) | **939** | 751 | 767 | 763 | 82.3 | 81.1 | 86.9 | **88.5** |
 | Llama 3.2 1B (IQ1_M) | **917** | 727 | 738 | 735 | 70.6 | 79.1 | 84.4 | **85.5** |
@@ -169,7 +171,7 @@ two rounds, the engines taking turns and each run started with the card below
 60°C. llama.cpp is b12870's `llama-bench`, CUDA and Vulkan, all layers on the
 GPU, flash attention on, generating after the prompt (`-d 512`). SmaLLM is its
 Vulkan program. Ollama 0.40.18 uses CUDA, with prompts of about 512 tokens, the
-best of three. The cards are on PCIe 3.0 x1 links, which slows loading and the
+best of three. These two cards are on PCIe 3.0 x1 links, which slows loading and the
 logits of every token: where the sampler needs no more, SmaLLM reads only the
 128 most likely tokens, and llama.cpp reads them all. NVIDIA's driver is 620.85.
 Since 620.73, every Vulkan program generates slower on these cards: 0.7.0's own
@@ -237,6 +239,38 @@ of 469. LFM2 8B A1B is the same. Prompts are the same within 3 percent, but
 for Qwen3.5's, 4 percent faster, and those of mixtures of experts, 4 to 8
 percent faster. On the RTX 3060, 0.7.8 generates the six plain models 9 to 17
 percent faster than 0.7.3: Llama 3.2 1B 294 instead of 252.
+
+The RTX 4070, measured the same way on 2027-01-02 with SmaLLM 0.8.5. This card is on
+a PCIe 4.0 x16 link and drew the desktop at the same time. Ollama's numbers are the
+best of five runs.
+
+| NVIDIA RTX 4070 | Prompt: SmaLLM | CUDA | Vulkan | Ollama | Generation: SmaLLM | CUDA | Vulkan | Ollama |
+|---|---|---|---|---|---|---|---|---|
+| SmolLM2 135M | **106,572** | 64,024 | 44,819 | 62,180 | **1,278** | 951 | 913 | 877 |
+| Qwen3 0.6B | **45,374** | 36,103 | 31,739 | 34,478 | **582** | 535 | 548 | 498 |
+| Llama 3.2 1B | **30,612** | 27,692 | 24,312 | 26,412 | **461** | 453 | 445 | 422 |
+| OLMo 2 1B | 26,552 | **27,094** | 22,460 | Not measured | 410 | **414** | 409 | Not measured |
+| Gemma 2 2B | **14,946** | 14,845 | 12,789 | 10,501 | 196 | **203** | 202 | 193 |
+| Phi-4-mini 3.8B | 9,526 | **9,710** | 8,961 | Not measured | 151 | **159** | 152 | Not measured |
+
+| NVIDIA RTX 4070 | Prompt: SmaLLM | CUDA | Vulkan | Generation: SmaLLM | CUDA | Vulkan |
+|---|---|---|---|---|---|---|
+| LFM2.5 350M | **82,839** | 64,726 | 52,485 | **1,141** | 1,024 | 951 |
+| LFM3 1.7B | **19,181** | 18,913 | 16,276 | 321 | **328** | 313 |
+| Granite 4.0 H 350M | **40,274** | 32,467 | 23,920 | **810** | 616 | 554 |
+| Granite 4.0 H 1B | **14,598** | 14,556 | 10,332 | **321** | 286 | 273 |
+| Falcon-H1 0.5B | **27,484** | 23,257 | 18,108 | **606** | 418 | 418 |
+| Qwen3.5 0.8B | 29,209 | **29,625** | 23,787 | **519** | 477 | 434 |
+| Granite 3.1 1B A400M (MoE) | **37,098** | 33,634 | 28,064 | **745** | 638 | 592 |
+| LFM2 8B A1B (MoE) | 11,484 | **14,303** | 10,709 | 343 | **370** | 350 |
+| Mamba 2 130M (Q8_0) | **71,201** | 67,546 | 39,009 | **1,486** | 1,182 | 997 |
+| Gemma 4 E2B (Q4_0) | 26,769 | **28,562** | 23,354 | 201 | **211** | 204 |
+| Gemma 3n E2B | **15,352** | 7,553 | 7,839 | **187** | 176 | 157 |
+
+Generation is ahead of the better llama.cpp build on 11 of these 17 models, by up to
+45 percent (Falcon-H1). With OLMo 2 1B, Gemma 2 2B, Phi-4-mini, LFM3, LFM2 8B A1B and
+Gemma 4 it is 1 to 7 percent behind CUDA. Prompts are ahead on 12 of the 17, and
+furthest behind with LFM2 8B A1B (20 percent).
 
 Apple M4 (MacBook Air, 24 GB, macOS 26.6), Metal in both engines, every model
 and engine measured again for 0.7.8. SmaLLM is the best of six runs in two
@@ -362,25 +396,25 @@ seconds (llama.cpp 1.3 and 2.3).
 
 **Ahead:** memory (7 to 156 times less of a process's own on CPUs, 2 to 9
 times on GPUs), size (85 percent of llama.cpp's CPU libraries, about a quarter
-with its server), and prompts. Those are 1.5 to 1.6 times as fast on average on
+with its server), and prompts. Those are about 1.6 times as fast on average on
 x86, and 1.4 to 7 times on ARM's Q4_K_M and low-bit files. On GPUs they are ahead
-of the best llama.cpp build on 14 of 16 measurements of plain models, on 8 of
-11 mixtures of experts and hybrids on NVIDIA's cards and on all 6 on the M4,
-and of Ollama on all 12 it was measured on.
-Generation is ahead of llama.cpp's release on 28 of 29 models and formats on
-x86, on 13 of 14 on the A733 and level on one, on all 8 on the Raspberry Pi 5,
+of the best llama.cpp build on 18 of 22 measurements of plain models, on 15 of
+20 of mixtures of experts and hybrids on NVIDIA's cards and on all 6 on the M4,
+and of Ollama on all 16 it was measured on.
+Generation is ahead of llama.cpp's release on 27 of 29 models and formats on
+x86 and level on one, on 13 of 14 on the A733 and level on one, on all 8 on the Raspberry Pi 5,
 and with four clients. Encoders of images and sounds are ahead on all 16 measured
 on x86, 1.46 times as fast on average, and on all 11 on the Raspberry Pi 5, 1.1 to
 5.1 times as fast. On NVIDIA's cards generation is ahead of the best
-llama.cpp build on all 12 measurements of plain models, by 3 to 29 percent, and
-of Ollama on all 8, and on 8 of 11 mixtures of experts and hybrids, by up to 38
-percent. Where a card is behind a slow bus, as these are, only the most likely
-tokens' logits cross it. On the M4 it is ahead on Llama 3.2 1B, SmolLM2 and all
+llama.cpp build on 15 of 18 measurements of plain models, by 2 to 34 percent, and
+of Ollama on all 12, and on 15 of 20 of mixtures of experts and hybrids, by up to 45
+percent. Where a card is behind a slow bus, as two of the three are, only the most
+likely tokens' logits cross it. On the M4 it is ahead on Llama 3.2 1B, SmolLM2 and all
 six hybrids and mixtures.
 
-**At parity:** generation against Ollama and a tuned llama.cpp on x86 (1.05 and
-1.04 times as fast on average, ahead of Ollama on 21 of 29 there and level on
-one, and on 14 of 15 on ARM and level on one). Architectures (all 191 names, and
+**At parity:** generation against Ollama and a tuned llama.cpp on x86 (1.04
+times as fast as either on average, ahead of Ollama on 20 of 28 there, and on 14
+of 15 on ARM and level on one). Architectures (all 191 names, and
 all 104 kinds of encoder files that one of them stands for), every common weight
 format, tokenizers, chat templates, tools, grammars and JSON schemas, samplers,
 speculative decoding, LoRA and control vectors, the OpenAI, Anthropic and Ollama
@@ -404,11 +438,13 @@ reranking, reasoning output, and full-context handling.
 5. Generation on GPUs with LFM3, the two smaller mixtures of experts and
    Gemma 4, 2 to 10 percent behind CUDA on an RTX 5060 Ti, and the prompts of
    gpt-oss (33 percent), Mamba 2 130M (12), LFM2 8B A1B (8) and Gemma 4 (4).
+   On an RTX 4070, generation also with OLMo 2 1B, Gemma 2 2B and Phi-4-mini, 1 to
+   6 percent, and LFM2 8B A1B's prompts (20).
    On the M4, generation with Gemma 2 2B (9 percent) and Qwen3 0.6B (1), and
    SmolLM2's prompts (1).
 6. Generation against the faster of Ollama and a tuned llama.cpp on x86, on
    one thread (2 percent) and on 8 with IQ1 (17 percent), IQ2_XXS and Q2_K
-   (7), gpt-oss (4), and Gemma 3 270M, Q3_K_M, Gemma 4 and IQ2_M (2 to 3).
+   (7), gpt-oss (5), and Q3_K_M, Gemma 4, IQ2_M and Phi-4-mini (1 to 3).
 7. Q4_0 prompts on ARM (7 percent on two cores).
 8. The first answer after a start on a GPU with Gemma 2 2B (3.5 seconds
    against CUDA's 3.0). Llama 3.2 1B's is level, at 1.7.

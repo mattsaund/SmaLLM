@@ -22,8 +22,8 @@ Website: https://msaunders.dev/smallm/
 7.9 MB beyond the mapped model file
 
 **Speed, Llama 3.2 1B Q4_K_M, prompt and generation in tokens per second:**\
-1,210 and 51.9 on 8 cores of an Intel Core i7-14700K\
-29,543 and 439 on an NVIDIA RTX 4070\
+1,241 and 56.0 on 8 cores of an Intel Core i7-14700K\
+30,612 and 461 on an NVIDIA RTX 4070\
 131 and 14.9 on a Raspberry Pi 5\
 55.7 and 11.5 on the two Cortex-A76 cores of an Allwinner A733
 

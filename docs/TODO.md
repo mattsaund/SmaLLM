@@ -253,6 +253,8 @@ Most of the list is from `src/model/device/support.rs`, which decides what a GPU
 - [ ] Generation with LFM3, the mixtures of experts (LFM2 8B A1B, Granite 3.1 1B A400M) and Gemma 4 on GPUs as fast
       as llama.cpp's CUDA build: fewer steps that wait for each other in their layers
       ([DEVELOPMENT.md](DEVELOPMENT.md)).
+- [ ] Generation with OLMo 2 1B, Gemma 2 2B and Phi-4-mini on an RTX 4070 as fast as llama.cpp's CUDA build, which is
+      1 to 6 percent ahead there. On an RTX 5060 Ti and an RTX 3060 they are ahead of it.
 - [ ] gpt-oss's prompts on GPUs as fast as llama.cpp's CUDA build: fuller tiles of experts.
 - [x] An 8-bit key/value cache on graphics cards, in 56 percent of the memory of 16-bit floats, rounded as on the CPU.
       Through Vulkan only so far.
