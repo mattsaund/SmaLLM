@@ -3,6 +3,16 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## 0.8.6 - 2027-01-02
+
+One fix, for servers on graphics cards.
+
+- **A server on an NVIDIA card no longer grows to 300 MB on Linux.** With 0.8.5 it came to
+  hold that much memory of its own after many answers, and now it holds 90 MB. NVIDIA's
+  driver compiles shaders on several threads, and glibc kept what it freed in a pool for
+  each of them. All threads share one pool now where a card is used. Answers and speed are
+  the same.
+
 ## 0.8.5 - 2027-01-02
 
 Jobs answer files of requests and go on after a power cut. SmaLLM makes GGUF files

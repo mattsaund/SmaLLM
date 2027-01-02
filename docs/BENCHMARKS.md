@@ -155,16 +155,15 @@ the servers hold 65 MB, 9,957 MB and 11,810 MB.
 - **Millisecond loads.** Nothing is copied or repacked at load.
 
 On a graphics card the weights are in its memory. On an RTX 4070, a server of
-0.8.5 with Llama 3.2 1B holds 106 MB of its own and 929 MiB of the card's after
+0.8.6 with Llama 3.2 1B holds 79 MB of its own and 929 MiB of the card's after
 one answer, llama.cpp's CUDA build 282 MB and 1,144 MiB. On an Apple GPU the
 weights stay in the mapped file: 126 MB against 270.
 
-On Linux, 0.8.5 comes to hold about 300 MB there after many answers. NVIDIA's
-driver compiles shaders on several threads, and leaves pieces behind in the pool
-of memory that glibc gives each of them. Later versions have one pool for all
-threads beside a card: 79 MB after one answer and 90 after many.
-`MALLOC_ARENA_MAX=1` in the environment does the same for 0.8.5, and for other
-programs that use the library.
+After many answers it holds 90 MB. With 0.8.5 that came to about 300 MB on Linux:
+NVIDIA's driver compiles shaders on several threads, and leaves pieces behind in
+the pool of memory that glibc gives each of them. Since 0.8.6 all threads of the
+program share one pool beside a card. Other programs that use the library get the
+same with `MALLOC_ARENA_MAX=1` in the environment.
 
 ### Trade-offs
 
