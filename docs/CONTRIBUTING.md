@@ -628,6 +628,8 @@ SmaLLM/
 │   ├── test_system.sh       what CI runs in a virtual machine: the installer, the program, every test
 │   ├── man.py               writes the manual page from the program's help
 │   ├── shaders.py           compiles the Vulkan shaders
+│   ├── v3dv/stale.c         the fault of the Raspberry Pi's graphics driver, without SmaLLM
+│   ├── v3dv/watch.c         shows which blocks of memory that driver names to the kernel
 │   └── reference/           makes the golden files from llama.cpp
 │       ├── ref.c            the llama.cpp side of the golden tests
 │       ├── golden.sh        runs ref over the models
