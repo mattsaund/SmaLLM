@@ -258,7 +258,7 @@ pub(super) mod tests {
         card: &OnCard,
         encode: &dyn Fn(&Projector, usize) -> Vec<f32>,
     ) {
-        let Some(info) = gpu::test_device(0) else {
+        let Some(info) = gpu::test_device_with_units(0) else {
             return;
         };
         let (cpu, there) = (open(), open());

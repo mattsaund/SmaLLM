@@ -741,7 +741,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn a_card_computes_what_the_cpu_does() {
-        let Some(info) = gpu::test_device(0) else {
+        let Some(info) = gpu::test_device_with_units(0) else {
             return;
         };
         for form in forms() {
@@ -792,7 +792,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn a_card_runs_the_ends_too() {
-        let Some(info) = gpu::test_device(0) else {
+        let Some(info) = gpu::test_device_with_units(0) else {
             return;
         };
         let forms = [
@@ -1009,7 +1009,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn a_card_may_run_some_of_the_blocks() {
-        let Some(info) = gpu::test_device(0) else {
+        let Some(info) = gpu::test_device_with_units(0) else {
             return;
         };
         let form = Form::qwen("Qwen");

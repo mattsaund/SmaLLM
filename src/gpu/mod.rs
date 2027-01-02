@@ -156,6 +156,18 @@ pub(crate) fn test_device(place: usize) -> Option<DeviceInfo> {
     devices().into_iter().find(|device| device.index == index)
 }
 
+/// The same for tests of encoders, which stay on the CPU beside a card that has no
+/// matrix units. Such a test would find nothing there to look at.
+#[cfg(test)]
+pub(crate) fn test_device_with_units(place: usize) -> Option<DeviceInfo> {
+    let device = test_device(place)?;
+    let units = open(&device).unwrap().multiplies_matrices();
+    if !units {
+        println!("skipped: {} has no matrix units", device.name);
+    }
+    units.then_some(device)
+}
+
 /// Opens a device that [`devices`] lists.
 pub(crate) fn open(device: &DeviceInfo) -> Result<Box<dyn Backend>> {
     #[cfg(target_os = "macos")]
