@@ -867,6 +867,43 @@ fn top_finds_the_most_likely_tokens() {
     }
 }
 
+/// A shader declares what it needs of a device. `Vulkan::open` has to switch that on, or
+/// the driver may do as it likes. Most drivers do not say anything then.
+#[test]
+fn shaders_need_what_is_switched_on() {
+    // Shaders at all, subgroups with sums, addresses of memory, Vulkan's memory model.
+    const ALL: [u32; 5] = [1, 61, 63, 5347, 5345];
+    // Half floats, bytes, 16-bit memory, sums over parts of a subgroup, matrices.
+    const WITH_MATRIX_UNITS: [u32; 5] = [9, 39, 4433, 67, 6022];
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/vulkan/spirv");
+    let mut shaders = 0;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|end| end != "bin") {
+            continue;
+        }
+        shaders += 1;
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        // Programs only have these where the device has matrix units.
+        let tiles = ["matmul", "attend_many", "delta_many"].contains(&name);
+        let words = words(&std::fs::read(&path).unwrap());
+        // After five words each instruction begins with its length and its number.
+        let mut at = 5;
+        while at < words.len() {
+            // OpCapability.
+            if words[at] & 0xffff == 17 {
+                let needs = words[at + 1];
+                assert!(
+                    ALL.contains(&needs) || (tiles && WITH_MATRIX_UNITS.contains(&needs)),
+                    "{name} needs capability {needs}"
+                );
+            }
+            at += (words[at] >> 16) as usize;
+        }
+    }
+    assert!(shaders > 30, "{shaders} shaders");
+}
+
 #[test]
 fn shaders_are_those_of_the_sources() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/vulkan");
