@@ -231,10 +231,13 @@ impl Program {
         self.steps.push(Step::Copy { from, to });
     }
 
-    /// Fills memory with zeros.
+    /// Fills memory with zeros. Nothing is done where there is none, such as for the states
+    /// of a model that has no recurrent ones: a fill of no bytes is an error for a card.
     pub fn clear(&mut self, span: Span) {
-        self.depend(&[], &[span]);
-        self.steps.push(Step::Fill(span, 0));
+        if span.bytes > 0 {
+            self.depend(&[], &[span]);
+            self.steps.push(Step::Fill(span, 0));
+        }
     }
 
     /// Fills memory with what is no number, neither as floats nor as half floats. What
@@ -319,5 +322,14 @@ mod tests {
         assert_eq!(barriers(&program), 2, "it overwrites an input");
         program.dispatch(step(&[], &[c]));
         assert_eq!(barriers(&program), 3, "it overwrites an output");
+    }
+
+    #[test]
+    fn nothing_is_filled_where_there_is_no_memory() {
+        let mut program = Program::new();
+        program.clear(span(16, 0));
+        assert!(program.steps.is_empty(), "a card takes no fill of no bytes");
+        program.clear(span(16, 4));
+        assert!(matches!(program.steps[..], [Step::Fill(at, 0)] if at.bytes == 4));
     }
 }
