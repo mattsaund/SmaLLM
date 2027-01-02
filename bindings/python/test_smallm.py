@@ -147,6 +147,8 @@ def check(model_path):
                 "json_schema": {"schema": {"type": "object", "properties": {"color": {"type": "string"}},
                                            "required": ["color"]}},
             },
+            # A model that thinks would reach the limit before it answers.
+            chat_template_kwargs={"enable_thinking": False},
             max_tokens=40,
             temperature=0,
         )
