@@ -31,8 +31,8 @@ not kept. Ollama ended LFM2.5's answers early, so that row has no number for it.
 | | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
 | Binary size | 4.87 to 10.48 MB (Linux x86-64 7.53, with GPUs 8.13, ARM64 5.71), no dependencies | 8.9 MB of CPU libraries, 29 MB with its server. 43 MB more for Vulkan, 231 MB and NVIDIA's 582 MB more for CUDA | 45 MB, with 65 MB of CPU libraries. 2.5 GB with its GPU libraries |
-| A server's own memory, Llama 3.2 1B | 29 MB | 695 MB | 1,041 MB |
-| A server's own memory, gpt-oss-20b | 64 MB | 9,957 MB | 11,810 MB |
+| A server's own memory, Llama 3.2 1B | 31 MB | 695 MB | 1,041 MB |
+| A server's own memory, gpt-oss-20b | 65 MB | 9,957 MB | 11,810 MB |
 | Prompt speed, 29 models and formats | The fastest on all 29 | SmaLLM is 1.57 times as fast on average, 1.55 times tuned | SmaLLM is 1.61 times as fast |
 | Generation speed | Ahead of llama.cpp on 27 and level on 1, of llama.cpp tuned on 22 and level on 1, of Ollama on 20 of 28 | SmaLLM is 1.17 times as fast on average, 1.04 times tuned | SmaLLM is 1.04 times as fast |
 | Four clients at once, Llama 3.2 1B | 174 tokens per second together | 169, 169 tuned | 155 |
@@ -84,20 +84,21 @@ library that measured it too slow, by 2 to 8 percent in generation and by up to
 What each engine's server holds in memory of its own (`RssAnon`) after one
 request of about 256 tokens and 64 generated, with a 4,096-token context and
 one request at a time, and in brackets with the pages of the model file it has
-mapped:
+mapped. SmaLLM is 0.8.5's published program with the graphics cards, run on the CPU
+on 2027-01-02:
 
 | Model | SmaLLM | llama.cpp | Ollama |
 |---|---|---|---|
-| SmolLM2 135M | 17 MB (125) | 142 MB (260) | 248 MB (294) |
-| Qwen3 0.6B | 53 MB (434) | 748 MB (1,138) | 924 MB (969) |
-| Llama 3.2 1B | 29 MB (802) | 695 MB (1,478) | 1,041 MB (1,087) |
-| OLMo 2 1B | 49 MB (836) | 1,098 MB (2,006) | 1,527 MB (1,572) |
-| Granite 4.0 H 1B | 128 MB (990) | 868 MB (1,741) | 1,113 MB (1,158) |
-| Gemma 2 2B | 51 MB (1,683) | 1,467 MB (3,111) | 2,190 MB (2,236) |
-| Gemma 3n E2B | 37 MB (1,475) | 1,378 MB (4,278) | 3,418 MB (3,464) |
-| Phi-4-mini 3.8B | 65 MB (2,444) | 1,883 MB (4,244) | 3,055 MB (3,101) |
-| gpt-oss-20b (MXFP4) | 64 MB (9,776) | 9,957 MB (21,510) | 11,810 MB (11,855) |
-| Inkling 2 Mini (UD-Q2_K_XL) | 165 MB (7,211) | 1,092 MB (9,567) | 9,506 MB (9,552) |
+| SmolLM2 135M | 15 MB (118) | 142 MB (260) | 248 MB (294) |
+| Qwen3 0.6B | 59 MB (440) | 748 MB (1,138) | 924 MB (969) |
+| Llama 3.2 1B | 31 MB (804) | 695 MB (1,478) | 1,041 MB (1,087) |
+| OLMo 2 1B | 58 MB (846) | 1,098 MB (2,006) | 1,527 MB (1,572) |
+| Granite 4.0 H 1B | 153 MB (1,015) | 868 MB (1,741) | 1,113 MB (1,158) |
+| Gemma 2 2B | 53 MB (1,685) | 1,467 MB (3,111) | 2,190 MB (2,236) |
+| Gemma 3n E2B | 44 MB (1,507) | 1,378 MB (4,278) | 3,418 MB (3,464) |
+| Phi-4-mini 3.8B | 73 MB (2,452) | 1,883 MB (4,244) | 3,055 MB (3,101) |
+| gpt-oss-20b (MXFP4) | 65 MB (9,702) | 9,957 MB (21,510) | 11,810 MB (11,855) |
+| Inkling 2 Mini (UD-Q2_K_XL) | 188 MB (7,259) | 1,092 MB (9,567) | 9,506 MB (9,552) |
 
 Mapped pages can be dropped and read again, and every process that maps the
 file shares them. [BENCHMARKS.md](BENCHMARKS.md#trade-offs) has the trade-offs.
@@ -300,12 +301,17 @@ to a token per second on all four.
 
 What a server holds after one request, with a 4,096-token context and one
 request at a time. The first number is memory of its own (`RssAnon`, on the M4
-`footprint`), the second the card's, on the RTX 5060 Ti:
+`footprint`), the second the card's, on the RTX 5060 Ti with SmaLLM 0.7.8:
 
 | | SmaLLM | llama.cpp CUDA | llama.cpp Vulkan | M4: SmaLLM | M4: llama.cpp |
 |---|---|---|---|---|---|
 | Llama 3.2 1B | 35 MB, 836 MiB | 304 MB, 1,112 MiB | 99 MB, 985 MiB | 126 MB | 270 MB |
 | Gemma 2 2B | 54 MB, 1,866 MiB | 309 MB, 2,272 MiB | 98 MB, 2,161 MiB | 204 MB | 581 MB |
+
+On the RTX 4070, Llama 3.2 1B takes 106 MB and 929 MiB with 0.8.5, 282 MB and
+1,144 MiB with CUDA and 166 MB and 986 MiB with Vulkan. Batches of 2,048 tokens,
+with which 0.8.5 reads long prompts, take 102 MiB of it. What the memory of its own
+comes to after many answers is in [BENCHMARKS.md](BENCHMARKS.md#how-it-works).
 
 In 0.7.0, Ollama reported 1,005 and 2,005 MB of the card's memory for the two.
 The first answer of Llama 3.2 1B comes 1.7 seconds after the start (CUDA 1.7,
