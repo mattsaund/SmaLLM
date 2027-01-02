@@ -98,7 +98,7 @@ SmaLLM/
 │   │   ├── low.rs           what the SIMD kernels of the low-bit formats share
 │   │   └── f16.rs           half-float conversion
 │   ├── sha256.rs            SHA-256, for downloads and to recognize vocabularies
-│   ├── memory.rs            how much memory is free for another model
+│   ├── memory.rs            how much memory is free for another model, and one pool for all threads beside a card
 │   ├── convert/             makes GGUF files of the models of Hugging Face
 │   │   ├── mod.rs           a new file from a folder, and the writing
 │   │   ├── family.rs        the families of models, and their usual settings

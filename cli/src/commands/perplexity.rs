@@ -14,7 +14,7 @@ use smallm::evaluate::saved::{Distance, Reader, Writer};
 use smallm::evaluate::{Surprise, score_chunk};
 use smallm::{Session, SessionConfig};
 
-use super::{Loaded, SESSION_SPECS, describe, load_model, session_config};
+use super::{Loaded, SESSION_SPECS, describe, load_to_run, session_config};
 use crate::args::{self, Args, Spec, switch, value};
 
 const SPECS: [Spec; 9] = [
@@ -177,7 +177,7 @@ fn predict(name: &str, text: &str, args: &Args) -> Result<(), String> {
     if chunk < 4 {
         return Err("--ctx is at least 4 here".into());
     }
-    let loaded = load_model(name, args)?;
+    let loaded = load_to_run(name, args)?;
     let mut session = session_of(&loaded, config, chunk)?;
     let model = &loaded.model;
     let tokens = model.tokenizer().encode(text, true, false);
@@ -235,7 +235,7 @@ fn compare(name: &str, path: &str, args: &Args) -> Result<(), String> {
     let file = BufReader::with_capacity(1 << 20, file);
     let mut saved = Reader::new(file).map_err(|error| failed(&error))?;
     let chunk = saved.chunk();
-    let loaded = load_model(name, args)?;
+    let loaded = load_to_run(name, args)?;
     let mut session = session_of(&loaded, session_config(args)?, chunk)?;
     let vocabulary = session.logits().len();
     if saved.vocabulary() != vocabulary {
@@ -304,7 +304,7 @@ fn ask(name: &str, (title, kind): (&str, Kind), file: &[u8], args: &Args) -> Res
         _ => usize::MAX,
     };
     let questions = kind.pick(questions, args.number("tasks")?.unwrap_or(all).max(1));
-    let loaded = load_model(name, args)?;
+    let loaded = load_to_run(name, args)?;
     let tokenizer = loaded.model.tokenizer();
     let texts: Vec<_> = questions.iter().map(|one| one.tokens(tokenizer)).collect();
     let longest = texts.iter().map(|texts| texts.longest()).max().unwrap_or(0);

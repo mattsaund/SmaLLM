@@ -26,7 +26,7 @@ use super::image::{self, IMAGE_SPECS, Sight};
 use super::sound::{self, Recording, SOUND_SPECS};
 use super::{
     CONTEXT_SPECS, DRAFT_SPECS, GRAMMAR_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, aloud,
-    chat_template, describe, load_model, sampler_config, stats_line,
+    chat_template, describe, load_to_run, sampler_config, stats_line,
 };
 use crate::args::{self, Args, Spec, switch, value};
 use crate::modelfile::Modelfile;
@@ -123,7 +123,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     };
 
     let grammar = super::grammar_option(&args)?;
-    let loaded = load_model(name, &args)?;
+    let loaded = load_to_run(name, &args)?;
     let model = &loaded.model;
     super::refuse_speech(model)?;
     let template = chat_template(&args, model)?;

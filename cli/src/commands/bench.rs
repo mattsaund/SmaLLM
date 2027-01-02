@@ -9,7 +9,7 @@ use smallm::Session;
 use smallm::model::{Layout, Media, Phase};
 use smallm::sampler::argmax;
 
-use super::{SESSION_SPECS, describe, load_model, session_config};
+use super::{SESSION_SPECS, describe, load_to_run, session_config};
 use crate::args::{self, Args, Spec, switch, value};
 use crate::models::human_bytes;
 
@@ -56,7 +56,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), String> {
     let n_gen: usize = args.number("gen-tokens")?.unwrap_or(128);
     let repeat: usize = args.number("repeat")?.unwrap_or(3).max(1);
 
-    let loaded = load_model(name, &args)?;
+    let loaded = load_to_run(name, &args)?;
     let model = &loaded.model;
     let memory_loaded = memory_in_use();
     let mut config = session_config(&args)?;

@@ -15,7 +15,7 @@ use smallm::sha256::Sha256;
 use super::embed::POOLING;
 use super::sound::{MMPROJ, MMPROJ_DEVICE, NO_MMPROJ_OFFLOAD};
 use super::{
-    CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, load_model, serve,
+    CONTEXT_SPECS, DRAFT_SPECS, SAMPLER_SPECS, SESSION_SPECS, TEMPLATE_SPECS, load_to_run, serve,
 };
 use crate::args::{self, Args, Spec, value};
 use crate::batch::request::{Line, Wanted};
@@ -233,7 +233,7 @@ pub fn main(raw: impl Iterator<Item = String>) -> Result<(), Failure> {
     }
     let time = opened.time();
     smallm::jinja::stop_clock_at(time as i64);
-    let loaded = load_model(name, &args)?;
+    let loaded = load_to_run(name, &args)?;
     let mut server = serve::open_model(&loaded.model, name, &args, true)?;
     server.made = found.made;
     server.model_id = id;
