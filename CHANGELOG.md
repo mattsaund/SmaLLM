@@ -9,10 +9,16 @@ Each version is a `v` tag, with ready-made binaries and libraries on its
   longer reads its messages filled the socket that SmaLLM sends from. Another one that
   took over its name heard nothing until the first was gone. A full socket is replaced
   now. systemd is not affected.
-- **A server on a graphics card holds 90 MB of its own in place of 300** on Linux, after
-  many answers with Llama 3.2 1B. NVIDIA's driver compiles shaders on several threads, and
-  glibc kept what it freed in a pool for each of them. All threads share one pool now where
-  a card is used. For 0.8.5, `MALLOC_ARENA_MAX=1` in the environment does the same.
+
+## 0.8.6 - 2027-01-02
+
+One fix, for servers on graphics cards.
+
+- **A server on an NVIDIA card no longer grows to 300 MB on Linux.** With 0.8.5 it came to
+  hold that much memory of its own after many answers, and now it holds 90 MB. NVIDIA's
+  driver compiles shaders on several threads, and glibc kept what it freed in a pool for
+  each of them. All threads share one pool now where a card is used. Answers and speed are
+  the same.
 
 ## 0.8.5 - 2027-01-02
 

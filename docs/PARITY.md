@@ -308,9 +308,9 @@ request at a time. The first number is memory of its own (`RssAnon`, on the M4
 | Llama 3.2 1B | 35 MB, 836 MiB | 304 MB, 1,112 MiB | 99 MB, 985 MiB | 126 MB | 270 MB |
 | Gemma 2 2B | 54 MB, 1,866 MiB | 309 MB, 2,272 MiB | 98 MB, 2,161 MiB | 204 MB | 581 MB |
 
-On the RTX 4070, Llama 3.2 1B takes 106 MB and 929 MiB with 0.8.5, 282 MB and
+On the RTX 4070, Llama 3.2 1B takes 79 MB and 929 MiB with 0.8.6, 282 MB and
 1,144 MiB with CUDA and 166 MB and 986 MiB with Vulkan. Batches of 2,048 tokens,
-with which 0.8.5 reads long prompts, take 102 MiB of it. What the memory of its own
+in which long prompts are read, take 102 MiB of it. What the memory of its own
 comes to after many answers is in [BENCHMARKS.md](BENCHMARKS.md#how-it-works).
 
 In 0.7.0, Ollama reported 1,005 and 2,005 MB of the card's memory for the two.
