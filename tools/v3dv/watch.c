@@ -97,7 +97,8 @@ static void look_at(const struct submit_csd *job, int result, int error, int cha
     if (missing > 0u) {
         bad++;
         if (bad <= TOLD) {
-            fprintf(stderr, "[watch] GPU job number %u names %u blocks of memory. %u of them do not exist.\n", runs, count, missing);
+            fprintf(stderr, "[watch] GPU job number %u names %u blocks of memory. %u of them %s not exist.\n", runs, count, missing,
+                    (missing == 1u) ? "does" : "do");
             for (i = 0; (last != NULL) && (i < last->count); i++) {
                 if (!exists(last->blocks[i]) && (last->blocks[i] < MOST_BLOCKS)) {
                     fprintf(stderr, "[watch]   When this same job ran before, it named block %u (%u KB). That one was freed since.\n",
@@ -191,9 +192,9 @@ int ioctl(int file, unsigned long request, ...)
 __attribute__((destructor)) static void sum(void)
 {
     if (runs > 0u) {
-        fprintf(stderr, "[watch] %u GPU jobs ran, %u blocks were freed, %u jobs named a block that does not exist.\n", runs, freed, bad);
+        fprintf(stderr, "[watch] GPU jobs: %u. Blocks that were freed: %u. Jobs that named a block that does not exist: %u.\n", runs, freed, bad);
         if (mended > 0u) {
-            fprintf(stderr, "[watch] The list of %u jobs was mended before the kernel saw it.\n", mended);
+            fprintf(stderr, "[watch] Jobs whose list was mended before the kernel saw it: %u.\n", mended);
         }
     }
 }
