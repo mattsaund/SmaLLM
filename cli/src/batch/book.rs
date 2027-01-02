@@ -102,6 +102,9 @@ struct Guard {
     took: Duration,
 }
 
+/// How long a program that was just killed may take to let go of the job.
+const ENDING: Duration = Duration::from_secs(3);
+
 /// A check takes as long as a token of a large model. The next one waits for this
 /// many times as long, so that they take 2 percent of the time at most.
 const REST: u32 = 50;
@@ -132,7 +135,7 @@ impl Book {
             .truncate(false)
             .open(&plan.results)
             .map_err(system)?;
-        let Some(mut results) = Locked::new(results) else {
+        let Some(mut results) = Locked::new(results, ENDING) else {
             return Err(Failure::later(format!(
                 "{name} is in use: another program works on this job"
             )));
