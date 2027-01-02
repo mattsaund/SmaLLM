@@ -73,8 +73,8 @@ shared bool let_in[MOST_GROUPS];
 // keys are written. Every invocation calls it.
 void keep_best_groups(uint lane, uint size) {
     uint members = count / groups;
-    // A group's experts are not all the invocation's own.
-    memoryBarrierShared();
+    // A group's experts are not all the invocation's own. A barrier also orders what
+    // invocations share.
     barrier();
     for (uint g = 0; g < groups; g++) {
         // The two best keys of the group: an invocation's own, then all.

@@ -672,6 +672,7 @@ impl Vulkan {
         features12.flags[feature::SCALAR_LAYOUT] = 1;
         features12.flags[feature::FLOAT_16] = description.cooperative.into();
         features12.flags[feature::INT_8] = description.cooperative.into();
+        // Without its part for the whole device. No shader needs that (`tests.rs`).
         features12.flags[feature::MEMORY_MODEL] = 1;
         features11.next = (&raw mut features12).cast();
         let mut end: *mut *mut c_void = &raw mut features12.next;

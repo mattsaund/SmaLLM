@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
 #include "common.glsl"
 
 // Sorts the pairs of a row and an expert by expert, for the matrix units.
@@ -40,6 +41,13 @@ shared uint counts[MOST];
 shared uint starts[MOST];
 shared uint used_tiles;
 
+// Counts one more pair of an expert, and returns how many there were. Only this workgroup
+// counts. Without that scope the whole device would be meant, which is not switched on
+// (`mod.rs`).
+uint count_one(uint expert) {
+    return atomicAdd(counts[expert], 1, gl_ScopeWorkgroup, 0, 0);
+}
+
 void main() {
     uint invocation = gl_LocalInvocationIndex;
     uint size = gl_WorkGroupSize.x;
@@ -48,7 +56,7 @@ void main() {
     }
     barrier();
     for (uint p = invocation; p < pairs; p += size) {
-        atomicAdd(counts[ids.at[p]], 1);
+        count_one(ids.at[p]);
     }
     barrier();
     if (invocation == 0) {
@@ -73,7 +81,7 @@ void main() {
     for (uint s = invocation; s < tiles * tile; s += size) {
         order.at[s] = NONE;
     }
-    memoryBarrierBuffer();
+    groupMemoryBarrier();
     barrier();
     for (uint e = invocation; e < count; e += size) {
         counts[e] = 0;
@@ -81,7 +89,7 @@ void main() {
     barrier();
     for (uint p = invocation; p < pairs; p += size) {
         uint expert = ids.at[p];
-        uint slot = starts[expert] + atomicAdd(counts[expert], 1);
+        uint slot = starts[expert] + count_one(expert);
         order.at[slot] = p;
         slot_of.at[p] = slot;
     }
