@@ -3,6 +3,13 @@
 Each version is a `v` tag, with ready-made binaries and libraries on its
 [release page](https://github.com/mattsaund/SmaLLM/releases).
 
+## Unreleased
+
+- **A second watcher is told while the first one hangs.** On Linux, a watcher that no
+  longer reads its messages filled the socket that SmaLLM sends from. Another one that
+  took over its name heard nothing until the first was gone. A full socket is replaced
+  now. systemd is not affected.
+
 ## 0.8.5 - 2027-01-02
 
 Jobs answer files of requests and go on after a power cut. SmaLLM makes GGUF files

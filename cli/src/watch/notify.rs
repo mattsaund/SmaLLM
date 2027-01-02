@@ -5,8 +5,9 @@
 //! socket as well, so this does not need systemd.
 //!
 //! A message that nobody takes is dropped, and the next one is tried again. So
-//! whoever watches may be started anew meanwhile, and one that hangs does not
-//! hold up the program.
+//! whoever watches may be started anew meanwhile. One that hangs does not hold
+//! up the program, and does not keep a second one under the same name from
+//! being told.
 
 use std::time::Duration;
 
@@ -27,10 +28,12 @@ mod sys {
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{SocketAddr, UnixDatagram};
+    use std::sync::Mutex;
 
     /// The way to whoever watches.
     pub struct Notifier {
-        socket: UnixDatagram,
+        /// Where the messages leave. A new one takes its place when it is full.
+        socket: Mutex<UnixDatagram>,
         to: SocketAddr,
     }
 
@@ -56,15 +59,37 @@ mod sys {
                 [b'@', name @ ..] => without_a_file(name)?,
                 _ => return Err(unknown("it has to begin with / or @")),
             };
-            let socket = UnixDatagram::unbound()?;
-            socket.set_nonblocking(true)?;
+            let socket = Mutex::new(new_socket()?);
             Ok(Notifier { socket, to })
         }
 
+        /// Sends a message, or drops it: one that is lost is followed by the next.
+        ///
+        /// Linux counts what a watcher has not read against the socket that it came
+        /// from. So one that hangs fills this socket, and then nothing gets from it to
+        /// any other watcher either, as long as the first one is there. A new socket is
+        /// empty.
         pub fn send(&self, message: &str) {
-            // One that is lost is followed by the next.
-            let _ = self.socket.send_to_addr(message.as_bytes(), &self.to);
+            let mut socket = self.socket.lock().unwrap_or_else(|held| held.into_inner());
+            let sent = socket.send_to_addr(message.as_bytes(), &self.to);
+            if sent.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                && replace(&mut socket)
+            {
+                let _ = socket.send_to_addr(message.as_bytes(), &self.to);
+            }
         }
+    }
+
+    /// Puts a new socket in the place of a full one. Says whether that worked.
+    fn replace(socket: &mut UnixDatagram) -> bool {
+        new_socket().map(|new| *socket = new).is_ok()
+    }
+
+    /// A socket to send from, which never waits.
+    fn new_socket() -> io::Result<UnixDatagram> {
+        let socket = UnixDatagram::unbound()?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -88,7 +113,31 @@ mod sys {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
+
+        /// Sends `message` until the watcher has one like it, as the program goes on to
+        /// send: any single one may be lost. Gives the others that came before it.
+        fn heard(notifier: &Notifier, watcher: &UnixDatagram, message: &str) -> Vec<String> {
+            let (begun, mut others, mut bytes) = (Instant::now(), Vec::new(), [0; 64]);
+            let wait = Some(Duration::from_millis(50));
+            watcher.set_read_timeout(wait).unwrap();
+            while begun.elapsed() < Duration::from_secs(60) {
+                notifier.send(message);
+                match watcher.recv(&mut bytes) {
+                    Ok(len) if bytes[..len] == *message.as_bytes() => return others,
+                    Ok(len) => others.push(bytes[..len].escape_ascii().to_string()),
+                    // Nothing came in time. Systems have two names for that.
+                    Err(error) => assert!(
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ),
+                        "{error}"
+                    ),
+                }
+            }
+            panic!("nothing was heard of {message} for a minute, but {others:?}");
+        }
 
         #[test]
         fn a_message_arrives_and_none_waits() {
@@ -118,23 +167,36 @@ mod sys {
             std::fs::remove_file(&path).unwrap();
             notifier.send("X_COUNT=4");
             let watcher = UnixDatagram::bind(&path).unwrap();
-            watcher
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
             // illumos may bring it messages that waited for the old one, up to as many as
             // were sent. The new ones follow.
-            let mut others = 0;
-            loop {
-                notifier.send("X_COUNT=5");
-                let len = watcher.recv(&mut message).unwrap();
-                if &message[..len] == b"X_COUNT=5" {
-                    break;
-                }
-                others += 1;
-                let text = message[..len].escape_ascii();
-                let may_wait = cfg!(not(target_os = "linux"));
-                assert!(may_wait && others <= sent, "{others}: {text}");
+            let others = heard(&notifier, &watcher, "X_COUNT=5");
+            let may_wait = cfg!(not(target_os = "linux"));
+            assert!(
+                others.is_empty() || (may_wait && others.len() <= sent),
+                "{}: {:?}",
+                others.len(),
+                others.first()
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+
+        /// One watcher hangs, with its socket full of messages. A second one takes over
+        /// its name.
+        #[cfg(not(target_os = "haiku"))]
+        #[test]
+        fn a_second_watcher_is_told_while_the_first_one_hangs() {
+            let folder = std::env::temp_dir();
+            let path = folder.join(format!("smallm-notify-two-{}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let hangs = UnixDatagram::bind(&path).unwrap();
+            let notifier = Notifier::to(path.as_os_str()).unwrap();
+            for _ in 0..10_000 {
+                notifier.send("X_COUNT=1");
             }
+            std::fs::remove_file(&path).unwrap();
+            let second = UnixDatagram::bind(&path).unwrap();
+            heard(&notifier, &second, "X_COUNT=2");
+            drop(hangs);
             let _ = std::fs::remove_file(&path);
         }
 
