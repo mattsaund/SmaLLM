@@ -384,11 +384,17 @@ impl Channels {
                 }
                 return None;
             }
-            if token == end || Some(token) == self.constrain {
+            if token == end {
                 return None;
             }
             if let Some(header) = &mut self.header {
-                header.extend_from_slice(piece);
+                // The format behind `<|constrain|>` is a word of its own, also where the
+                // model leaves out the space before it.
+                let is_mark = Some(token) == self.constrain;
+                header.extend_from_slice(if is_mark { b" " } else { piece });
+                return None;
+            }
+            if Some(token) == self.constrain {
                 return None;
             }
         }
@@ -1044,6 +1050,24 @@ pub(super) mod tests {
         assert_eq!(opens_thought(&think, None, &[10, 11, 14, 9]), Some(1));
         assert_eq!(opens_thought(&think, None, &[14, 9, 15]), None);
         assert_eq!(opens_thought(&think, None, &[14, 11]), None);
+    }
+
+    /// gpt-oss names the format of a call's arguments behind `<|constrain|>`, sometimes
+    /// without a space before it.
+    #[test]
+    fn a_calls_name_ends_before_its_format() {
+        for (to, called) in [
+            ("commentary to=functions.write_file ", "write_file"),
+            ("commentary to=functions.write_file", "write_file"),
+            ("commentary to=functions.get.weather", "get.weather"),
+        ] {
+            let mut router = channels(None, Some([1, 2, 3, 4]));
+            let header = [(1, ""), (20, "assistant"), (2, ""), (21, to), (5, "")];
+            route(&mut router, &header);
+            let (answer, reasoning) = route(&mut router, &[(22, "json"), (3, ""), (23, "{}")]);
+            assert_eq!((router.calls, &router.called[..]), (1, called), "{to:?}");
+            assert_eq!((answer, reasoning), (String::new(), String::new()));
+        }
     }
 
     #[test]
